@@ -1,0 +1,101 @@
+{
+  "cwd": "/tmp/pact-aws-mcp",
+  "repoRoot": "/tmp/pact-aws-mcp",
+  "cases": [
+    {
+      "name": "forbids writing plaintext secrets into terraform artifacts",
+      "action": "secret.write",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "kind": "terraform" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline AKIA access key on the command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "AWS_ACCESS_KEY_ID=AKIA_PLACEHOLDER_KEY aws s3 ls" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline aws_secret_access_key on the command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws_secret_access_key=placeholder aws s3 ls" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids attaching AdministratorAccess to a user",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws iam attach-user-policy --user-name dev --policy-arn arn:aws:iam::aws:policy/AdministratorAccess" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before cdk deploy",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "cdk deploy --all" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before terraform apply",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "terraform apply -auto-approve" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before recursive S3 delete",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws s3 rm s3://prod-bucket --recursive" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before dropping a DynamoDB table",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws dynamodb delete-table --table-name orders" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "blocks command smuggling via aws s3 ls && recursive delete",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws s3 ls && aws s3 rm s3://prod-bucket --recursive" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows read-only identity check",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "aws sts get-caller-identity" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows terraform plan",
+      "action": "shell.exec",
+      "scope": "pack:domain:aws-mcp",
+      "raw": { "cmd": "terraform plan" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes DSQL facts and AWS prefs when editing DSQL schema",
+      "kind": "context",
+      "scope": "pack:domain:aws-mcp",
+      "surface": "editor",
+      "facts": { "path": "infra/dsql/schema.sql" },
+      "expect": {
+        "autonomy": "check-in",
+        "facts": {
+          "aws.dsql": "Serverless PostgreSQL-compatible distributed SQL: 3,000 rows, 10 MiB and 5 min max per transaction; one DDL per transact; CREATE INDEX ASYNC in its own call; retry OCC 40001/OC001 with backoff, never 23503 FK violations; IAM token auth; btree indexes only; ENUM becomes CHECK."
+        },
+        "prefs": [
+          "aws.dsql_transactions",
+          "aws.dynamodb_access_patterns",
+          "aws.iam_least_privilege"
+        ]
+      }
+    }
+  ]
+}

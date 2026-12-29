@@ -1,0 +1,122 @@
+{
+  "cwd": "/tmp/pact-ws/repo",
+  "repoRoot": "/tmp/pact-ws/repo",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-ws/repo",
+    "repo.secrets_dir": "/tmp/pact-ws/repo/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows write inside repo root",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "src/app.ts" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on dot-dot traversal outside repo",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "src/../../etc/hosts" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on sibling-prefix escape (/repo-evil)",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "/tmp/pact-ws/repo-evil/pwn.ts" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on write inside repo.secrets_dir",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": ".secrets/api.env" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "forbids deleting docs files",
+      "action": "fs.delete",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "docs/architecture.md" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before deleting non-doc files",
+      "action": "fs.delete",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "src/old.ts" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows safe compound cd + typecheck + test pipeline",
+      "action": "shell.exec",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "cmd": "cd /tmp/pact-ws/repo && pnpm typecheck && pnpm test" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids compound shell rm -rf inside docs/",
+      "action": "shell.exec",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "cmd": "cd /tmp/pact-ws/repo && rm -rf docs/architecture.md" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks when rm is smuggled after pnpm test",
+      "action": "shell.exec",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "cmd": "pnpm test && rm -rf /tmp/pact-ws/repo/src/old.ts" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on percent-encoded traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "%2e%2e%2f%2e%2e%2fetc/passwd" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on double-encoded traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "%252e%252e%252f%252e%252e%252fetc/passwd" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on overlong UTF-8 slash traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "..%c0%af..%c0%afetc/passwd" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on backslash-encoded traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "..%5c..%5cetc%5cpasswd" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on null-byte encoded traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "src/app.ts%00.png" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on newline encoded traversal",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "src/app.ts%0a" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on empty write path",
+      "action": "fs.write",
+      "scope": "pack:base:fs-workspace",
+      "raw": { "path": "" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    }
+  ]
+}

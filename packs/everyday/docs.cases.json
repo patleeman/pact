@@ -1,0 +1,74 @@
+{
+  "policyFiles": ["../base/core.policy", "./docs.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows reading documents",
+      "action": "docs.read",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/readme.md" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows creating documents",
+      "action": "docs.create",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/draft.md" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows organizing documents",
+      "action": "docs.organize",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/draft.md" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before editing existing documents",
+      "action": "docs.edit",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/plan.md" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before sharing non-sensitive view-only doc",
+      "action": "docs.share",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/public/brochure.pdf", "recipients": ["reader@example.org"], "permission": "view", "is_public": false },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before deleting documents",
+      "action": "docs.delete",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/old.md" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids public edit access",
+      "action": "docs.share",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/plan.md", "is_public": true, "permission": "edit" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids public owner access",
+      "action": "docs.share",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/notes/plan.md", "is_public": true, "permission": "owner" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids publicly sharing sensitive docs",
+      "action": "docs.share",
+      "scope": "pack:everyday:docs",
+      "raw": { "path": "/workspace/records/file.pdf", "is_public": true, "permission": "view", "sensitivity": "confidential" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

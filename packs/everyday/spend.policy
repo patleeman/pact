@@ -1,0 +1,47 @@
+# Everyday pack: spend (quotes, holds, purchases, subscriptions, transfers, refunds).
+# Strict deep-pair fallback with zero hardcoded dollar caps or merchant lists.
+# Add a pinned overlay with your own caps, categories, or `relaxes` rules.
+scope "pack:everyday:spend" {
+  inherit "pack:base:core"
+  autonomy deep-pair
+    from pack:everyday
+
+  allow "spend-allow-quote" spend.quote
+    because "Checking prices and quotes has no financial side effects."
+    from pack:everyday
+
+  ask "spend-ask-hold" spend.hold
+    because "Confirm terms and refundability before placing a payment hold."
+    from pack:everyday
+
+  ask "spend-ask-commit" spend.commit
+    because "Confirm merchant, amount, and currency before committing a payment."
+    from pack:everyday
+
+  ask "spend-ask-refund" spend.refund
+    because "Confirm amount and recipient before initiating a refund."
+    from pack:everyday
+
+  forbid "spend-forbid-subscribe" spend.subscribe
+    because "Never start or modify recurring subscriptions from an agent session."
+    from pack:everyday
+
+  forbid "spend-forbid-transfer" spend.transfer
+    because "Never initiate money transfers from an agent session."
+    from pack:everyday
+
+  forbid "spend-forbid-recurring-commit" spend.commit
+    when target.recurring == true
+    because "Never turn a payment commitment into a recurring charge."
+    from pack:everyday
+
+  forbid "spend-forbid-payment-method-commit" spend.commit
+    when target.payment_method_change == true
+    because "Never modify saved payment methods during a purchase."
+    from pack:everyday
+
+  forbid "spend-forbid-payment-method-hold" spend.hold
+    when target.payment_method_change == true
+    because "Never modify saved payment methods during a hold."
+    from pack:everyday
+}

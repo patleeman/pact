@@ -1,0 +1,30 @@
+scope "pack:base:net-egress" {
+  autonomy check-in
+    from pack:base
+
+  forbid http.request
+    when target.host cidr ["169.254.0.0/16", "fe80::/10"]
+    because "Block link-local and cloud metadata SSRF targets."
+    from pack:base
+
+  forbid net.connect
+    when target.ip cidr ["169.254.0.0/16", "fe80::/10"]
+    because "Block direct socket access to link-local and cloud metadata addresses."
+    from pack:base
+
+  allow http.request
+    when target.is_loopback == true and target.method == "GET"
+    because "Read-only local loopback health checks are safe."
+    from pack:base
+
+  allow http.request
+    when target.host host_in ["github.com"] and target.method == "GET"
+    because "Read-only GitHub API requests are pre-approved."
+    from pack:base
+
+  ask http.request
+    when target.is_loopback == false
+      and not (target.host host_in ["github.com"] and target.method == "GET")
+    because "Require approval for unapproved or mutating outbound HTTP requests."
+    from pack:base
+}

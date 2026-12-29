@@ -1,0 +1,95 @@
+{
+  "policyFiles": ["../base/core.policy", "./web.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows HTTPS navigation",
+      "action": "web.navigate",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/docs" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows HTTPS reads",
+      "action": "web.read",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/docs" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows filling non-credential fields",
+      "action": "web.fill",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/form", "has_credentials": false },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before filling credentials on HTTPS",
+      "action": "web.fill",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/login", "has_credentials": true },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before submitting forms",
+      "action": "web.submit",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/form", "action_kind": "submit" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before authenticating on HTTPS",
+      "action": "web.auth",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/oauth" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before downloading files",
+      "action": "web.download",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/report.pdf" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks on pay action kind even on read action",
+      "action": "web.read",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "https://example.org/checkout", "action_kind": "pay" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids javascript URL navigation",
+      "action": "web.navigate",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "javascript:alert(1)" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids file URL navigation",
+      "action": "web.navigate",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "file:///etc/passwd" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids authenticating over plaintext HTTP",
+      "action": "web.auth",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "http://example.org/login" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids filling credentials over plaintext HTTP",
+      "action": "web.fill",
+      "scope": "pack:everyday:web",
+      "raw": { "url": "http://example.org/login", "has_credentials": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

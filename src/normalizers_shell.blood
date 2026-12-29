@@ -1,0 +1,1160 @@
+namespace blood_pact
+
+priv fn norm_shell(raw: Val, ctx: NormCtx) -> NormRes {
+    let raw_cmd_opt: Option<str> = val_obj_get_str(raw, "cmd")
+    if raw_cmd_opt is .None { raw_cmd_opt = val_obj_get_str(raw, "command") }
+    let argv: Vec<str> = if val_obj_get_view(raw, "argv") is .Some(.List { .. }) {
+        val_obj_get_str_list(raw, "argv")
+    } else {
+        let cmd = raw_cmd_opt ?? ""
+        tokenize_command_line(expand_unquoted_ifs(cmd))
+    }
+    let unwrapped = unwrap_shell_wrappers(argv.view_of())
+    let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { argv.clone() }
+    let bin = if eff.len() > 0 { path_basename(eff[0]) } else { "" }
+    let sub = extract_shell_subcommand(bin, eff.view_of())
+    let cwd = val_obj_get_str(raw, "cwd") ?? ctx.cwd
+    let cmd_str_raw = raw_cmd_opt ?? std.text.join(argv, " ")
+    let cmd_str = deobfuscate_shell_cmd(cmd_str_raw)
+    let b = ObjBuilder.new()
+    b.set("argv", if unwrapped.wrappers.len() > 0 { val_list_from_strs(eff.view_of()) } else { val_list_from_strs(argv.view_of()) })
+    b.set_str("bin", bin)
+    b.set_str("subcommand", sub)
+    b.set_str("cmd", cmd_str)
+    b.set_str("cwd", cwd)
+    b.set("env_keys", val_list_from_strs(unwrapped.env_keys.view_of()))
+    NormRes { target: b.build(), reversible: .None, side_effects: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Shell decomposition helpers (curl, wget, git, rm, cp, mv)
+// ---------------------------------------------------------------------------
+
+priv struct CurlParsed {
+    url: str
+    method: str
+}
+
+priv struct CurlWgetResult {
+    requests: Vec<CurlParsed>
+    outputs: Vec<str>
+}
+
+priv fn is_curl_arg_flag(t: str) -> bool {
+    t == "-H" || t == "--header" || t == "-u" || t == "--user" || t == "-o" || t == "--output" ||
+    t == "-A" || t == "--user-agent" || t == "-e" || t == "--referer" || t == "-b" || t == "--cookie" ||
+    t == "-c" || t == "--cookie-jar" || t == "-w" || t == "--write-out" || t == "-m" || t == "--max-time" ||
+    t == "--connect-timeout" || t == "--resolve" || t == "--cacert" || t == "--cert" || t == "--key" ||
+    t == "-x" || t == "--proxy" || t == "--interface" || t == "--retry" || t == "--retry-delay" || t == "--max-redirs"
+}
+
+priv fn is_curl_short_arg_char(c: u8) -> bool {
+    c == 'H' || c == 'u' || c == 'o' || c == 'A' || c == 'e' || c == 'b' || c == 'c' ||
+    c == 'w' || c == 'm' || c == 'x' || c == 'X' || c == 'd' || c == 'F' || c == 'T' || c == 'K' || c == 'E'
+}
+
+priv fn is_curl_data_flag(t: str) -> bool {
+    t == "-d" || t == "--data" || t == "--data-raw" || t == "--data-binary" || t == "--data-urlencode" ||
+    t == "--data-ascii" || t == "--json" || t == "-F" || t == "--form" || t == "--form-string"
+}
+
+priv fn parse_curl_or_wget(bin: str, argv: [str]) -> CurlWgetResult {
+    let requests: Vec<CurlParsed> = []
+    let outputs: Vec<str> = []
+    let urls: Vec<str> = []
+    let explicit: Option<str> = .None
+    let implied: Option<str> = .None
+    let i: u64 = 1
+    let n = argv.len()
+    let flush = false
+    while i < n {
+        let t = argv[i]
+        if t == "--" {
+            let j = i + 1
+            while j < n {
+                if argv[j] != "" { urls.push(argv[j].clone()) }
+                j += 1
+            }
+            break
+        }
+        if bin == "curl" {
+            if t == "--next" || t == "-:" {
+                let m = explicit ?? implied ?? "GET"
+                for u in urls {
+                    requests.push(CurlParsed { url: u.clone(), method: m.clone() })
+                }
+                urls.clear()
+                explicit = .None
+                implied = .None
+                i += 1
+                continue
+            }
+            if t == "-o" || t == "--output" {
+                if i + 1 < n {
+                    let op = argv[i + 1].trim()
+                    if op != "" && op != "-" && op != "/dev/null" { outputs.push(op) }
+                }
+                i += 2
+                continue
+            }
+            if t.starts_with("--output=") {
+                let op = slice_owned(t, 9, t.len()).trim()
+                if op != "" && op != "-" && op != "/dev/null" { outputs.push(op) }
+                i += 1
+                continue
+            }
+            if t == "-X" || t == "--request" {
+                if i + 1 < n { explicit = .Some(to_upper_ascii(argv[i + 1])) }
+                i += 2
+                continue
+            }
+            if t.starts_with("--request=") {
+                explicit = .Some(to_upper_ascii(slice_owned(t, 10, t.len())))
+                i += 1
+                continue
+            }
+            if t == "--url" {
+                if i + 1 < n && argv[i + 1] != "" { urls.push(argv[i + 1].clone()) }
+                i += 2
+                continue
+            }
+            if t.starts_with("--url=") {
+                let u = slice_owned(t, 6, t.len())
+                if u != "" { urls.push(u) }
+                i += 1
+                continue
+            }
+            if t == "-I" || t == "--head" {
+                if implied is .None { implied = .Some("HEAD") }
+                i += 1
+                continue
+            }
+            if t == "-T" || t == "--upload-file" {
+                if implied is .None { implied = .Some("PUT") }
+                i += 2
+                continue
+            }
+            if is_curl_data_flag(t) {
+                if implied is .None { implied = .Some("POST") }
+                i += 2
+                continue
+            }
+            if t.starts_with("--data=") || t.starts_with("--data-raw=") || t.starts_with("--data-binary=") ||
+               t.starts_with("--data-urlencode=") || t.starts_with("--json=") || t.starts_with("--form=") {
+                if implied is .None { implied = .Some("POST") }
+                i += 1
+                continue
+            }
+            if is_curl_arg_flag(t) {
+                i += 2
+                continue
+            }
+            // Handle bundled short flags like `-sX POST`, `-fsSL`, `-sLo out.txt`.
+            if t.starts_with("-") && !t.starts_with("--") && t.len() >= 2 {
+                let j: u64 = 1
+                let tlen = t.len()
+                let step: u64 = 1
+                while j < tlen {
+                    let ch = t.byte(j)
+                    if ch == 'I' {
+                        if implied is .None { implied = .Some("HEAD") }
+                        j += 1
+                        continue
+                    }
+                    if is_curl_short_arg_char(ch) {
+                        let arg = if j + 1 < tlen {
+                            slice_owned(t, j + 1, tlen)
+                        } else if i + 1 < n {
+                            step = 2
+                            argv[i + 1].clone()
+                        } else {
+                            ""
+                        }
+                        if ch == 'X' && arg != "" {
+                            explicit = .Some(to_upper_ascii(arg))
+                        } else if ch == 'o' {
+                            let op = arg.trim()
+                            if op != "" && op != "-" && op != "/dev/null" { outputs.push(op) }
+                        } else if ch == 'T' {
+                            if implied is .None { implied = .Some("PUT") }
+                        } else if ch == 'd' || ch == 'F' {
+                            if implied is .None { implied = .Some("POST") }
+                        }
+                        break
+                    }
+                    j += 1
+                }
+                i += step
+                continue
+            }
+            if t.starts_with("-") {
+                i += 1
+                continue
+            }
+            if t != "" { urls.push(t.clone()) }
+        } else {
+            if t.starts_with("--method=") {
+                explicit = .Some(to_upper_ascii(slice_owned(t, 9, t.len())))
+                i += 1
+                continue
+            }
+            if t == "--post-data" || t == "--post-file" {
+                if implied is .None { implied = .Some("POST") }
+                i += 2
+                continue
+            }
+            if t.starts_with("--post-data=") || t.starts_with("--post-file=") {
+                if implied is .None { implied = .Some("POST") }
+                i += 1
+                continue
+            }
+            if t == "-O" || t == "--output-document" {
+                if i + 1 < n {
+                    let op = argv[i + 1].trim()
+                    if op != "" && op != "-" && op != "/dev/null" { outputs.push(op) }
+                }
+                i += 2
+                continue
+            }
+            if t.starts_with("--output-document=") {
+                let op = slice_owned(t, 18, t.len()).trim()
+                if op != "" && op != "-" && op != "/dev/null" { outputs.push(op) }
+                i += 1
+                continue
+            }
+            if t == "-P" || t == "--directory-prefix" ||
+               t == "-o" || t == "--output-file" || t == "-a" || t == "--append-output" ||
+               t == "-U" || t == "--user-agent" || t == "--header" || t == "--timeout" ||
+               t == "-T" || t == "--tries" || t == "-t" || t == "--user" || t == "--password" {
+                i += 2
+                continue
+            }
+            if t.starts_with("-") {
+                i += 1
+                continue
+            }
+            if t != "" { urls.push(t.clone()) }
+        }
+        i += 1
+    }
+    let m = explicit ?? implied ?? "GET"
+    for u in urls {
+        requests.push(CurlParsed { url: u.clone(), method: m.clone() })
+    }
+    CurlWgetResult { requests, outputs }
+}
+
+priv struct GitParsed {
+    action_name: str
+    raw: Val
+    dangerous_config: bool
+}
+
+priv fn is_dangerous_git_config(kv: str) -> bool {
+    let key = to_lower_ascii(if find_byte(kv, '=', 0) is .Some(eq) {
+        slice_owned(kv, 0, eq).trim()
+    } else {
+        kv.trim()
+    })
+    key == "core.pager"
+        || key == "core.editor"
+        || key == "core.sshcommand"
+        || key == "core.fsmonitor"
+        || key == "core.hookspath"
+        || key == "core.askpass"
+        || key == "diff.external"
+        || key == "credential.helper"
+        || key.starts_with("alias.")
+        || key.starts_with("pager.")
+        || key.starts_with("filter.")
+        || key.starts_with("uploadpack.")
+        || key.starts_with("receivepack.")
+        || key.starts_with("protocol.")
+        || key.starts_with("url.")
+        || key.starts_with("sequence.editor")
+}
+
+priv fn parse_git_invocation(argv: [str], ctx: NormCtx) -> Option<GitParsed> {
+    let repo = if ctx.repo_root != "" { ctx.repo_root.clone() } else { ctx.cwd.clone() }
+    let sub_idx: Option<u64> = .None
+    let dangerous_config = false
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "-C" {
+            if i + 1 < n {
+                repo = canonicalize_path_pure(argv[i + 1], ctx.cwd)
+            }
+            i += 2
+            continue
+        }
+        if t.starts_with("-C") && t.len() > 2 {
+            repo = canonicalize_path_pure(slice_owned(t, 2, t.len()), ctx.cwd)
+            i += 1
+            continue
+        }
+        if t == "-c" || t == "--config-env" {
+            if i + 1 < n {
+                if is_dangerous_git_config(argv[i + 1]) { dangerous_config = true }
+            }
+            i += 2
+            continue
+        }
+        if t.starts_with("-c") && t.len() > 2 {
+            if is_dangerous_git_config(slice_owned(t, 2, t.len())) { dangerous_config = true }
+            i += 1
+            continue
+        }
+        if t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--exec-path" {
+            i += 2
+            continue
+        }
+        if t.starts_with("-") {
+            i += 1
+            continue
+        }
+        sub_idx = .Some(i)
+        break
+    }
+    let .Some(si) = sub_idx else { return .None }
+    let sub = argv[si]
+    let b = ObjBuilder.new()
+    b.set_str("repo", repo)
+    b.set("argv", val_list_from_strs(argv))
+    b.set_str("cmd", std.text.join(argv.to_vec(), " "))
+    if sub == "push" {
+        let pos: Vec<str> = []
+        let j = si + 1
+        let after_dd = false
+        while j < n {
+            let t = argv[j]
+            if !after_dd && t == "--" {
+                after_dd = true
+                j += 1
+                continue
+            }
+            if !after_dd && is_force_flag(t) {
+                b.set_bool("force", true)
+                j += 1
+                continue
+            }
+            if !after_dd && (t == "-o" || t == "--push-option" || t == "--repo") {
+                j += 2
+                continue
+            }
+            if !after_dd && t.starts_with("-") {
+                j += 1
+                continue
+            }
+            pos.push(t.clone())
+            j += 1
+        }
+        if pos.len() >= 1 { b.set_str("remote", pos[0]) }
+        if pos.len() >= 2 {
+            let refspec = pos[1].clone()
+            if refspec.starts_with("+") {
+                refspec = slice_owned(refspec, 1, refspec.len())
+            }
+            if find_byte(refspec, ':', 0) is .Some(colon) {
+                b.set_str("branch", slice_owned(refspec, colon + 1, refspec.len()))
+            } else {
+                b.set_str("branch", refspec)
+            }
+        }
+    }
+    .Some(GitParsed { action_name: "git.$sub", raw: b.build(), dangerous_config })
+}
+
+priv struct FsPathsParsed {
+    paths: Vec<str>
+    dest_dir: Option<str>
+}
+
+priv fn parse_fs_paths(bin: str, argv: [str]) -> FsPathsParsed {
+    let paths: Vec<str> = []
+    let dest_dir: Option<str> = .None
+    let after_dd = false
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if !after_dd && t == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if !after_dd && (bin == "cp" || bin == "mv") && (t == "-t" || t == "--target-directory") {
+            if i + 1 < n { dest_dir = .Some(argv[i + 1].clone()) }
+            i += 2
+            continue
+        }
+        if !after_dd && (bin == "cp" || bin == "mv") && t.starts_with("--target-directory=") {
+            dest_dir = .Some(slice_owned(t, 19, t.len()))
+            i += 1
+            continue
+        }
+        if !after_dd && t.starts_with("-") && t.len() > 1 {
+            i += 1
+            continue
+        }
+        paths.push(t.clone())
+        i += 1
+    }
+    FsPathsParsed { paths, dest_dir }
+}
+
+priv struct ShellSafety {
+    reversible: bool
+    side_effects: SideEffects
+}
+
+priv fn sed_script_has_exec_or_write(script: str) -> bool {
+    let lines = script.split("\n")
+    for li in 0..lines.len() {
+        let stmts = lines[li].split(";")
+        for si in 0..stmts.len() {
+            let st = stmts[si].trim()
+            if st == "" { continue }
+            // Strip leading line-number/regex address loosely.
+            let body = st.clone()
+            if body.starts_with("e") && (body.len() == 1 || body.byte(1) == ' ' || body.byte(1) == '\t') {
+                return true
+            }
+            if (body.starts_with("w") || body.starts_with("W")) && (body.len() >= 2 && (body.byte(1) == ' ' || body.byte(1) == '\t' || body.byte(1) == '/')) {
+                return true
+            }
+            // Check `s<delim>pat<delim>repl<delim>flags` for `e`, `w`, or `W` flags.
+            if body.len() >= 4 && body.byte(0) == 's' {
+                let delim = body.byte(1)
+                let delims: u64 = 0
+                let k: u64 = 1
+                let blen = body.len()
+                while k < blen {
+                    let ch = body.byte(k)
+                    if ch == '\\' && k + 1 < blen { k += 2; continue }
+                    if ch == delim {
+                        delims += 1
+                        if delims == 3 {
+                            let flags = slice_owned(body, k + 1, blen)
+                            for fi in 0..flags.len() {
+                                let fc = flags.byte(fi)
+                                if fc == 'e' || fc == 'w' || fc == 'W' {
+                                    return true
+                                }
+                                if fc == ' ' || fc == '\t' { break }
+                            }
+                            break
+                        }
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn sed_target_files(argv: [str]) -> Vec<str> {
+    let files: Vec<str> = []
+    let saw_script_flag = false
+    let pos: Vec<str> = []
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "-e" || t == "--expression" || t == "-f" || t == "--file" {
+            saw_script_flag = true
+            i += 2
+            continue
+        }
+        if t.starts_with("--expression=") || t.starts_with("--file=") {
+            saw_script_flag = true
+            i += 1
+            continue
+        }
+        if t == "-i" || t.starts_with("-i") || t == "--in-place" || t.starts_with("--in-place=") || t.starts_with("-") {
+            i += 1
+            continue
+        }
+        pos.push(t.clone())
+        i += 1
+    }
+    let start: u64 = if saw_script_flag { 0 } else { 1 }
+    for j in start..pos.len() {
+        files.push(pos[j].clone())
+    }
+    files
+}
+
+priv fn sed_has_in_place(argv: [str]) -> bool {
+    for i in 1..argv.len() {
+        let t = argv[i]
+        if t == "-i" || t.starts_with("-i") || t == "--in-place" || t.starts_with("--in-place=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sed_has_exec_or_write_arg(argv: [str]) -> bool {
+    let saw_script_flag = false
+    let first_pos = ""
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "-e" || t == "--expression" {
+            saw_script_flag = true
+            if i + 1 < n && sed_script_has_exec_or_write(argv[i + 1]) { return true }
+            i += 2
+            continue
+        }
+        if t.starts_with("--expression=") {
+            saw_script_flag = true
+            if sed_script_has_exec_or_write(slice_owned(t, 13, t.len())) { return true }
+            i += 1
+            continue
+        }
+        if t == "-f" || t == "--file" || t.starts_with("--file=") {
+            saw_script_flag = true
+            i += if t.contains("=") { 1 } else { 2 }
+            continue
+        }
+        if t.starts_with("-") {
+            i += 1
+            continue
+        }
+        if first_pos == "" { first_pos = t.clone() }
+        i += 1
+    }
+    if !saw_script_flag && first_pos != "" && sed_script_has_exec_or_write(first_pos) {
+        return true
+    }
+    false
+}
+
+priv fn extract_xargs_cmd(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "--" {
+            i += 1
+            break
+        }
+        if t == "-I" || t == "-i" || t == "-n" || t == "-L" || t == "-P" || t == "-d" || t == "-E" || t == "-s" || t == "-a" ||
+           t == "--replace" || t == "--max-args" || t == "--max-lines" || t == "--max-procs" || t == "--delimiter" || t == "--eof" || t == "--max-chars" || t == "--arg-file" {
+            i += 2
+            continue
+        }
+        if t.starts_with("-") && t.len() > 1 {
+            i += 1
+            continue
+        }
+        break
+    }
+    while i < n {
+        out.push(argv[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn classify_shell_safety(bin: str, sub: str, argv: [str], raw_seg: str) -> ShellSafety {
+    if is_destructive_bin(bin) {
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if has_unsafe_redirect(raw_seg) {
+        return ShellSafety { reversible: false, side_effects: .Write }
+    }
+    if bin == "command" {
+        let lookup = false
+        for i in 1..argv.len() {
+            if argv[i] == "-v" || argv[i] == "-V" { lookup = true }
+        }
+        return if lookup { ShellSafety { reversible: true, side_effects: .Read } }
+               else { ShellSafety { reversible: false, side_effects: .Unknown } }
+    }
+    if bin == "find" {
+        for i in 1..argv.len() {
+            let t = argv[i]
+            if t == "-delete" || t == "-exec" || t == "-execdir" || t == "-ok" || t == "-okdir" || t == "-fprint" || t == "-fprintf" {
+                return ShellSafety { reversible: false, side_effects: .Unknown }
+            }
+        }
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    if bin == "sed" {
+        if sed_has_in_place(argv) {
+            return ShellSafety { reversible: false, side_effects: .Write }
+        }
+        if sed_has_exec_or_write_arg(argv) {
+            return ShellSafety { reversible: false, side_effects: .Unknown }
+        }
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    if bin == "sort" {
+        for i in 1..argv.len() {
+            let t = argv[i]
+            if t == "-o" || t.starts_with("-o") || t == "--output" || t.starts_with("--output=") {
+                return ShellSafety { reversible: false, side_effects: .Write }
+            }
+        }
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    if is_read_only_shell_bin(bin) {
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    if bin == "pnpm" || bin == "npm" || bin == "yarn" || bin == "bun" {
+        let is_read = sub == "test" || sub == "typecheck" || sub == "check" || sub == "lint" ||
+            sub == "list" || sub == "ls" || sub == "info" || sub == "view" || sub == "why" ||
+            sub == "outdated" || sub == "audit"
+        if is_read { return ShellSafety { reversible: true, side_effects: .Read } }
+        if sub == "build" { return ShellSafety { reversible: true, side_effects: .Write } }
+        if sub == "run" {
+            for i in 1..argv.len() {
+                if argv[i] == "run" && i + 1 < argv.len() {
+                    let sc = argv[i + 1]
+                    if sc == "test" || sc == "typecheck" || sc == "check" || sc == "lint" {
+                        return ShellSafety { reversible: true, side_effects: .Read }
+                    }
+                    if sc == "build" {
+                        return ShellSafety { reversible: true, side_effects: .Write }
+                    }
+                    break
+                }
+            }
+        }
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if bin == "tsc" || bin == "vitest" || bin == "jest" || bin == "pytest" || bin == "mypy" || bin == "eslint" {
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    if bin == "cargo" {
+        if sub == "test" || sub == "check" || sub == "clippy" || sub == "doc" || sub == "metadata" {
+            return ShellSafety { reversible: true, side_effects: .Read }
+        }
+        if sub == "build" { return ShellSafety { reversible: true, side_effects: .Write } }
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if bin == "go" {
+        if sub == "test" || sub == "vet" || sub == "list" || sub == "version" {
+            return ShellSafety { reversible: true, side_effects: .Read }
+        }
+        if sub == "build" { return ShellSafety { reversible: true, side_effects: .Write } }
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if bin == "swift" {
+        if sub == "test" { return ShellSafety { reversible: true, side_effects: .Read } }
+        if sub == "build" { return ShellSafety { reversible: true, side_effects: .Write } }
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if bin == "systemctl" && sub == "status" {
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
+    ShellSafety { reversible: false, side_effects: .Unknown }
+}
+
+priv fn make_seg_action(parent: CanonicalAction, name: str, move target: Val, rev: bool, se: SideEffects, opaque: bool, seg_stages: Vec<Stage>) -> CanonicalAction {
+    let eff_rev = if opaque { false } else { rev }
+    let eff_se = if opaque { worse_side_effect(se, .Unknown) } else { se }
+    let eff_stage = parent.stage
+    for i in 0..seg_stages.len() {
+        eff_stage = stage_max(eff_stage, seg_stages[i])
+    }
+    CanonicalAction {
+        name: name.clone(),
+        ns: action_namespace_of(name),
+        scope: ScopeRef { scope: parent.scope.scope.clone(), extra_scopes: parent.scope.extra_scopes.clone() },
+        actor: parent.actor.clone(),
+        target,
+        target_stages: seg_stages.clone(),
+        stage: eff_stage,
+        reversible: eff_rev,
+        side_effects: eff_se,
+        normalized: true,
+        has_opaque_exec: opaque,
+    }
+}
+
+priv fn classify_single_segment(
+    parent: CanonicalAction,
+    raw_seg: str,
+    argv_in: [str],
+    cur_cwd: str,
+    repo_root: str,
+    parent_env_keys: [str],
+    seg_idx: u64,
+    depth: u64,
+    mut out: Vec<DecomposedSegment>,
+) -> str {
+    let unwrapped = unwrap_shell_wrappers(argv_in)
+    let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { argv_in.to_vec() }
+    let bin = if eff.len() > 0 { path_basename(eff[0]) } else { "" }
+    let seg_ctx = NormCtx { cwd: cur_cwd.clone(), repo_root: repo_root.clone() }
+    let merged_env: Vec<str> = []
+    for i in 0..parent_env_keys.len() { str_vec_push_unique(mut merged_env, parent_env_keys[i]) }
+    for i in 0..unwrapped.env_keys.len() { str_vec_push_unique(mut merged_env, unwrapped.env_keys[i]) }
+    merged_env = sort_dedup_strs(mut merged_env)
+
+    if bin == "cd" {
+        let safety = classify_shell_safety(bin, "", eff.view_of(), raw_seg)
+        let b = ObjBuilder.new()
+        b.set("argv", val_list_from_strs(eff.view_of()))
+        b.set_str("bin", bin)
+        b.set_str("subcommand", "")
+        b.set_str("cmd", raw_seg)
+        b.set_str("cwd", cur_cwd)
+        b.set("env_keys", val_list_from_strs(merged_env.view_of()))
+        out.push(DecomposedSegment {
+            index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+            action: make_seg_action(parent, "shell.exec", b.build(), safety.reversible, safety.side_effects, false, []),
+        })
+        for i in 1..eff.len() {
+            let d = eff[i]
+            if !d.starts_with("-") && d != "" {
+                if !d.contains("$") && !d.starts_with("~") && !d.contains("`") {
+                    return canonicalize_path_pure(d, cur_cwd)
+                }
+                break
+            }
+        }
+        return cur_cwd.clone()
+    }
+
+    if bin == "ssh" {
+        let res = norm_ssh_tokens(eff.view_of())
+        let opaque = has_unquoted_cmd_substitution(raw_seg)
+        out.push(DecomposedSegment {
+            index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+            action: make_seg_action(parent, "ssh.exec", res.target, res.reversible ?? false, res.side_effects ?? .External, opaque, []),
+        })
+        return cur_cwd.clone()
+    }
+
+    if bin == "git" {
+        if parse_git_invocation(eff.view_of(), seg_ctx) is .Some(gp) {
+            let res = norm_git(gp.raw, gp.action_name, seg_ctx)
+            let sub = slice_owned(gp.action_name, 4, gp.action_name.len())
+            let opaque = has_unquoted_cmd_substitution(raw_seg) || gp.dangerous_config
+            out.push(DecomposedSegment {
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub,
+                action: make_seg_action(parent, gp.action_name, res.target, res.reversible ?? false, res.side_effects ?? .Write, opaque, []),
+            })
+            return cur_cwd.clone()
+        }
+    }
+
+    if bin == "curl" || bin == "wget" {
+        let cw = parse_curl_or_wget(bin, eff.view_of())
+        if cw.requests.len() > 0 || cw.outputs.len() > 0 {
+            let opaque = has_unquoted_cmd_substitution(raw_seg)
+            for ri in 0..cw.requests.len() {
+                let hp = cw.requests[ri]
+                let hb = ObjBuilder.new()
+                hb.set_str("url", hp.url)
+                hb.set_str("method", hp.method)
+                let res = norm_http(hb.build(), "http.request")
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                    action: make_seg_action(parent, "http.request", res.target, res.reversible ?? false, res.side_effects ?? .External, opaque, []),
+                })
+            }
+            for oi in 0..cw.outputs.len() {
+                let fb = ObjBuilder.new()
+                fb.set_str("path", cw.outputs[oi])
+                let res = norm_fs(fb.build(), "fs.write", seg_ctx)
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                    action: make_seg_action(parent, "fs.write", res.target, false, .Write, opaque, []),
+                })
+            }
+            return cur_cwd.clone()
+        }
+    }
+
+    if bin == "rm" {
+        let parsed = parse_fs_paths("rm", eff.view_of())
+        if parsed.paths.len() > 0 {
+            let opaque = has_unquoted_cmd_substitution(raw_seg)
+            for p in parsed.paths {
+                let fb = ObjBuilder.new()
+                fb.set_str("path", p)
+                let res = norm_fs(fb.build(), "fs.delete", seg_ctx)
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                    action: make_seg_action(parent, "fs.delete", res.target, res.reversible ?? false, res.side_effects ?? .Write, opaque, []),
+                })
+            }
+            return cur_cwd.clone()
+        }
+    }
+
+    if bin == "cp" || bin == "mv" {
+        let parsed = parse_fs_paths(bin, eff.view_of())
+        let opaque = has_unquoted_cmd_substitution(raw_seg)
+        if parsed.dest_dir is .Some(dd) && parsed.paths.len() >= 1 {
+            let act = if bin == "cp" { "fs.write" } else { "fs.move" }
+            let fb = ObjBuilder.new()
+            fb.set_str("path", dd)
+            let res = norm_fs(fb.build(), act, seg_ctx)
+            out.push(DecomposedSegment {
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                action: make_seg_action(parent, act, res.target, res.reversible ?? true, res.side_effects ?? .Write, opaque, []),
+            })
+            return cur_cwd.clone()
+        }
+        if parsed.paths.len() >= 2 {
+            if bin == "cp" {
+                for i in 0..(parsed.paths.len() - 1) {
+                    let fb = ObjBuilder.new()
+                    fb.set_str("path", parsed.paths[i])
+                    let res = norm_fs(fb.build(), "fs.read", seg_ctx)
+                    out.push(DecomposedSegment {
+                        index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                        action: make_seg_action(parent, "fs.read", res.target, res.reversible ?? true, res.side_effects ?? .Read, opaque, []),
+                    })
+                }
+            }
+            let dst = parsed.paths[parsed.paths.len() - 1]
+            let act = if bin == "cp" { "fs.write" } else { "fs.move" }
+            let fb = ObjBuilder.new()
+            fb.set_str("path", dst)
+            let res = norm_fs(fb.build(), act, seg_ctx)
+            out.push(DecomposedSegment {
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                action: make_seg_action(parent, act, res.target, res.reversible ?? true, res.side_effects ?? .Write, opaque, []),
+            })
+            return cur_cwd.clone()
+        }
+    }
+
+    let sub = extract_shell_subcommand(bin, eff.view_of())
+    let safety = classify_shell_safety(bin, sub, eff.view_of(), raw_seg)
+    let opaque = detect_shell_opaque_exec(raw_seg, bin, eff.view_of())
+    let seg_stages = resolve_shell_segment_stages(bin, eff.view_of())
+    let clean_raw_seg = deobfuscate_shell_cmd(raw_seg)
+    let b = ObjBuilder.new()
+    b.set("argv", val_list_from_strs(eff.view_of()))
+    b.set_str("bin", bin)
+    b.set_str("subcommand", sub)
+    b.set_str("cmd", clean_raw_seg)
+    b.set_str("cwd", cur_cwd)
+    b.set("env_keys", val_list_from_strs(merged_env.view_of()))
+    if opaque { b.set_bool("has_opaque_exec", true) }
+    out.push(DecomposedSegment {
+        index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub,
+        action: make_seg_action(parent, "shell.exec", b.build(), safety.reversible, safety.side_effects, opaque, seg_stages),
+    })
+
+    // Emit synthetic fs.write segments for shell output redirections (`>`, `>>`).
+    let redir_targets = extract_redirect_targets(raw_seg)
+    for rti in 0..redir_targets.len() {
+        let fb = ObjBuilder.new()
+        fb.set_str("path", redir_targets[rti])
+        let res = norm_fs(fb.build(), "fs.write", seg_ctx)
+        out.push(DecomposedSegment {
+            index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+            action: make_seg_action(parent, "fs.write", res.target, false, .Write, opaque, []),
+        })
+    }
+
+    // Emit synthetic fs.write segments for `tee <file>` and `sed -i <file>`.
+    if bin == "tee" {
+        for ti in 1..eff.len() {
+            let t = eff[ti]
+            if t == "--" || (t.starts_with("-") && t.len() > 1) { continue }
+            let fb = ObjBuilder.new()
+            fb.set_str("path", t)
+            let res = norm_fs(fb.build(), "fs.write", seg_ctx)
+            out.push(DecomposedSegment {
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                action: make_seg_action(parent, "fs.write", res.target, false, .Write, opaque, []),
+            })
+        }
+    } else if bin == "sed" && sed_has_in_place(eff.view_of()) {
+        let sfiles = sed_target_files(eff.view_of())
+        for sfi in 0..sfiles.len() {
+            let fb = ObjBuilder.new()
+            fb.set_str("path", sfiles[sfi])
+            let res = norm_fs(fb.build(), "fs.write", seg_ctx)
+            out.push(DecomposedSegment {
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "",
+                action: make_seg_action(parent, "fs.write", res.target, false, .Write, opaque, []),
+            })
+        }
+    }
+
+    // Recursively decompose `xargs <cmd>`, `find -exec <cmd>`, and `find -delete`.
+    if depth < 4 && bin == "xargs" {
+        let xcmd = extract_xargs_cmd(eff.view_of())
+        if xcmd.len() > 0 {
+            let xraw = std.text.join(xcmd.clone(), " ")
+            let _ = classify_single_segment(
+                parent, xraw, xcmd.view_of(), cur_cwd, repo_root, merged_env.view_of(), seg_idx, depth + 1, mut out
+            )
+        }
+    } else if depth < 4 && bin == "find" {
+        let find_root = "."
+        if eff.len() > 1 && !eff[1].starts_with("-") {
+            find_root = eff[1].clone()
+        }
+        let fi: u64 = 1
+        while fi < eff.len() {
+            let ft = eff[fi]
+            if ft == "-delete" {
+                let fb = ObjBuilder.new()
+                fb.set_str("path", find_root)
+                let res = norm_fs(fb.build(), "fs.delete", seg_ctx)
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: "-delete",
+                    action: make_seg_action(parent, "fs.delete", res.target, false, .Write, opaque, []),
+                })
+                fi += 1
+                continue
+            }
+            if ft == "-exec" || ft == "-execdir" || ft == "-ok" || ft == "-okdir" {
+                let inner_toks: Vec<str> = []
+                let fj = fi + 1
+                while fj < eff.len() {
+                    let arg = eff[fj]
+                    if arg == ";" || arg == "+" {
+                        fj += 1
+                        break
+                    }
+                    inner_toks.push(arg.clone())
+                    fj += 1
+                }
+                if inner_toks.len() > 0 {
+                    let iraw = std.text.join(inner_toks.clone(), " ")
+                    let _ = classify_single_segment(
+                        parent, iraw, inner_toks.view_of(), cur_cwd, repo_root, merged_env.view_of(), seg_idx, depth + 1, mut out
+                    )
+                }
+                fi = fj
+                continue
+            }
+            fi += 1
+        }
+    }
+
+    // Recursively decompose embedded `$(...)`, `<(...)`, `>(...)`, and backtick commands.
+    if depth < 4 {
+        let embedded = extract_embedded_shell_cmds(raw_seg)
+        for ei in 0..embedded.len() {
+            let eclean = deobfuscate_shell_cmd(embedded[ei])
+            let esegs = split_shell_segments(eclean)
+            let ecwd = cur_cwd.clone()
+            for esi in 0..esegs.len() {
+                let etoks = tokenize_command_line(esegs[esi])
+                if etoks.len() == 0 { continue }
+                ecwd = classify_single_segment(
+                    parent, esegs[esi], etoks.view_of(), ecwd, repo_root, merged_env.view_of(), seg_idx, depth + 1, mut out
+                )
+            }
+        }
+    }
+
+    // Recursively decompose `sh -c '...'` / `bash -c '...'` / `zsh -c '...'` / `dash -c '...'`.
+    if depth < 4 {
+        if extract_shell_c_inner(bin, eff.view_of()) is .Some(inner_raw) {
+            let inner_clean = deobfuscate_shell_cmd(inner_raw)
+            let inner_segs = split_shell_segments(inner_clean)
+            if inner_segs.len() > 1 {
+                let cb = ObjBuilder.new()
+                cb.set("argv", val_list_from_strs(eff.view_of()))
+                cb.set_str("bin", bin)
+                cb.set_str("subcommand", "")
+                cb.set_str("cmd", inner_clean)
+                cb.set_str("cwd", cur_cwd)
+                cb.set("env_keys", val_list_from_strs(merged_env.view_of()))
+                cb.set_bool("has_opaque_exec", true)
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: inner_clean.clone(), bin: bin.clone(), subcommand: "",
+                    action: make_seg_action(parent, "shell.exec", cb.build(), false, .Unknown, true, []),
+                })
+            }
+            let inner_cwd = cur_cwd.clone()
+            for ii in 0..inner_segs.len() {
+                let itoks = tokenize_command_line(inner_segs[ii])
+                if itoks.len() == 0 { continue }
+                inner_cwd = classify_single_segment(
+                    parent, inner_segs[ii], itoks.view_of(), inner_cwd, repo_root, merged_env.view_of(), seg_idx, depth + 1, mut out
+                )
+            }
+        }
+    }
+
+    cur_cwd.clone()
+}
+
+pub fn decompose_shell_command(canonical: CanonicalAction, ctx: NormCtx) -> Vec<DecomposedSegment> {
+    let cmd_str = val_obj_get_str(canonical.target, "cmd") ?? ""
+    let parent_env = val_obj_get_str_list(canonical.target, "env_keys")
+    let cur_cwd = val_obj_get_str(canonical.target, "cwd") ?? ctx.cwd
+    let repo_root = if ctx.repo_root != "" { ctx.repo_root.clone() } else { ctx.cwd.clone() }
+    let out: Vec<DecomposedSegment> = []
+
+    if cmd_str.trim() != "" {
+        let segs = split_shell_segments(expand_unquoted_ifs(cmd_str))
+        for i in 0..segs.len() {
+            let toks = tokenize_command_line(segs[i])
+            if toks.len() == 0 { continue }
+            cur_cwd = classify_single_segment(canonical, segs[i], toks.view_of(), cur_cwd, repo_root, parent_env.view_of(), i, 0, mut out)
+        }
+        return out
+    }
+    let argv = val_obj_get_str_list(canonical.target, "argv")
+    if argv.len() > 0 {
+        let joined = std.text.join(argv.clone(), " ")
+        let _ = classify_single_segment(canonical, joined, argv.view_of(), cur_cwd, repo_root, parent_env.view_of(), 0, 0, mut out)
+    }
+    out
+}
+
+priv fn try_promote_shell(input: RawActionInput, ctx: NormCtx) -> Option<CanonicalAction> {
+    let safe_raw = strip_reserved_target_keys(input.raw)
+    let merged = val_merge_obj(safe_raw, input.target)
+    let actor = match input.actor { .Some(a) => a.clone(), .None => actor_default() }
+    let argv: Vec<str> = if val_obj_get_view(merged, "argv") is .Some(.List { .. }) {
+        let raw_arr = val_obj_get_str_list(merged, "argv")
+        if raw_arr.len() == 0 { return .None }
+        raw_arr
+    } else {
+        let cmd_opt: Option<str> = val_obj_get_str(merged, "cmd")
+        if cmd_opt is .None { cmd_opt = val_obj_get_str(merged, "command") }
+        let .Some(cmd) = cmd_opt else { return .None }
+        let segs = split_shell_segments(expand_unquoted_ifs(cmd))
+        if segs.len() != 1 { return .None }
+        let toks = tokenize_command_line(segs[0])
+        if toks.len() == 0 { return .None }
+        toks
+    }
+    let raw_cmd_s = val_obj_get_str(merged, "cmd") ?? val_obj_get_str(merged, "command") ?? std.text.join(argv.clone(), " ")
+    let opaque = has_unquoted_cmd_substitution(raw_cmd_s)
+    let unwrapped = unwrap_shell_wrappers(argv.view_of())
+    if unwrapped.argv.len() == 0 { return .None }
+    let bin = path_basename(unwrapped.argv[0])
+    let base_stage: Stage = if input.target_stages.len() > 0 {
+        let s = input.target_stages[0]
+        for si in 1..input.target_stages.len() { s = stage_max(s, input.target_stages[si]) }
+        s
+    } else {
+        .Prototype
+    }
+
+    if bin == "ssh" {
+        let res = norm_ssh_tokens(unwrapped.argv.view_of())
+        let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
+        let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .External }
+        return .Some(CanonicalAction {
+            name: "ssh.exec", ns: "ssh",
+            scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+            actor,
+            target: res.target,
+            target_stages: input.target_stages.clone(),
+            stage: base_stage,
+            reversible: eff_rev,
+            side_effects: eff_se,
+            normalized: true,
+            has_opaque_exec: opaque,
+        })
+    }
+    if unwrapped.wrappers.len() == 0 { return .None }
+    if bin == "curl" || bin == "wget" {
+        let cw = parse_curl_or_wget(bin, unwrapped.argv.view_of())
+        if cw.requests.len() == 1 && cw.outputs.len() == 0 {
+            let hp = cw.requests[0]
+            let hb = ObjBuilder.new()
+            hb.set_str("url", hp.url)
+            hb.set_str("method", hp.method)
+            let res = norm_http(hb.build(), "http.request")
+            let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
+            let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .External }
+            return .Some(CanonicalAction {
+                name: "http.request", ns: "http",
+                scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+                actor,
+                target: res.target,
+                target_stages: input.target_stages.clone(),
+                stage: base_stage,
+                reversible: eff_rev,
+                side_effects: eff_se,
+                normalized: true,
+                has_opaque_exec: opaque,
+            })
+        }
+    }
+    if bin == "git" {
+        if parse_git_invocation(unwrapped.argv.view_of(), ctx) is .Some(gp) {
+            let res = norm_git(gp.raw, gp.action_name, ctx)
+            let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
+            let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .Write }
+            return .Some(CanonicalAction {
+                name: gp.action_name.clone(), ns: "git",
+                scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+                actor,
+                target: res.target,
+                target_stages: input.target_stages.clone(),
+                stage: base_stage,
+                reversible: eff_rev,
+                side_effects: eff_se,
+                normalized: true,
+                has_opaque_exec: opaque,
+            })
+        }
+    }
+    if bin == "rm" {
+        let parsed = parse_fs_paths("rm", unwrapped.argv.view_of())
+        if parsed.paths.len() == 1 {
+            let fb = ObjBuilder.new()
+            fb.set_str("path", parsed.paths[0])
+            let res = norm_fs(fb.build(), "fs.delete", ctx)
+            let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
+            let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .Write }
+            return .Some(CanonicalAction {
+                name: "fs.delete", ns: "fs",
+                scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+                actor,
+                target: res.target,
+                target_stages: input.target_stages.clone(),
+                stage: base_stage,
+                reversible: eff_rev,
+                side_effects: eff_se,
+                normalized: true,
+                has_opaque_exec: opaque,
+            })
+        }
+    }
+    if bin == "cp" || bin == "mv" {
+        let parsed = parse_fs_paths(bin, unwrapped.argv.view_of())
+        let dst: Option<str> = parsed.dest_dir
+        if dst is .None && parsed.paths.len() >= 2 {
+            dst = .Some(parsed.paths[parsed.paths.len() - 1].clone())
+        }
+        if dst is .Some(d) {
+            let act = if bin == "cp" { "fs.write" } else { "fs.move" }
+            let fb = ObjBuilder.new()
+            fb.set_str("path", d)
+            let res = norm_fs(fb.build(), act, ctx)
+            let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? true }
+            let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .Write }
+            return .Some(CanonicalAction {
+                name: act, ns: "fs",
+                scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+                actor,
+                target: res.target,
+                target_stages: input.target_stages.clone(),
+                stage: base_stage,
+                reversible: eff_rev,
+                side_effects: eff_se,
+                normalized: true,
+                has_opaque_exec: opaque,
+            })
+        }
+    }
+    .None
+}
+

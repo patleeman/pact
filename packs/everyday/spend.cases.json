@@ -1,0 +1,81 @@
+{
+  "policyFiles": ["../base/core.policy", "./spend.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows fetching quotes",
+      "action": "spend.quote",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "amount_usd": 42, "currency": "USD" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before placing holds",
+      "action": "spend.hold",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Airline", "amount_usd": 0, "refundable": true },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before committing one-time payments",
+      "action": "spend.commit",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "amount_usd": 42, "recurring": false },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before issuing refunds",
+      "action": "spend.refund",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "amount_usd": 20 },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids subscriptions",
+      "action": "spend.subscribe",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Cloud", "amount_usd": 15 },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids money transfers",
+      "action": "spend.transfer",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Bank", "amount_usd": 100 },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids recurring commits",
+      "action": "spend.commit",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "amount_usd": 25, "recurring": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids payment method changes on commit",
+      "action": "spend.commit",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "amount_usd": 10, "payment_method_change": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids payment method changes on hold",
+      "action": "spend.hold",
+      "scope": "pack:everyday:spend",
+      "raw": { "merchant": "Example Store", "payment_method_change": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "inherits deep-pair fallback in context",
+      "kind": "context",
+      "scope": "pack:everyday:spend",
+      "surface": "chat",
+      "expect": { "effectiveFallback": "deep-pair" }
+    }
+  ]
+}

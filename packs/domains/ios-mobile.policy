@@ -1,0 +1,27 @@
+scope "pack:domain:ios-mobile" {
+  autonomy check-in
+    from pack:domain
+
+  forbid fs.write
+    when target.realpath matches "*.mobileprovision"
+      or target.realpath matches "*.p12"
+    because "Never commit or overwrite signing profiles and certificates in source repos."
+    from pack:domain
+
+  ask shell.exec
+    when target.cmd matches "*altool*"
+      or target.cmd matches "*testflight*"
+      or target.cmd matches "*xcodebuild archive*"
+    because "Confirm archive builds and app store uploads before execution."
+    from pack:domain
+
+  allow shell.exec
+    when target.cmd matches "xcodegen generate*"
+      or target.cmd matches "xcodebuild test*"
+    because "Local project generation and simulator test runs are reversible."
+    from pack:domain
+
+  pref ios.signing = "Keep bundle IDs, team IDs, and signing assets out of source control; pass them via environment at build or upload time."
+    when surface in ["chat", "editor", "review"]
+    from pack:domain
+}

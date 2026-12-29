@@ -1,0 +1,542 @@
+namespace blood_pact
+
+priv fn make_test_receipt(
+    policy_commit: str,
+    action_name: str,
+    effect: str,
+    request_id: str,
+    target: Val,
+    facts: Val,
+    reversible: bool,
+) -> StoreReceipt {
+    StoreReceipt {
+        receipt_id: "",
+        request_id: request_id.clone(),
+        ts: "2026-12-29T12:00:00.000Z",
+        scope: "global",
+        extra_scopes: [],
+        harness: "test",
+        actor_id: "agent-test",
+        actor_role: "worker",
+        actor_provider: "test",
+        actor_model: "test-model",
+        actor_tier: "mid",
+        action_name: action_name.clone(),
+        ns: action_namespace_of(action_name),
+        target: target.clone(),
+        target_stages: [],
+        effective_stage: "prod",
+        facts: facts.clone(),
+        policy_commit: policy_commit.clone(),
+        effect: effect.clone(),
+        allow_execution: effect == "allow",
+        posture: if effect == "allow" { "logged" } else { "ask" },
+        matched_rules: [],
+        relaxed_ask_ids: [],
+        reversible,
+        side_effects: if reversible { "write" } else { "unknown" },
+        lease_id: "",
+        execution_status: "pending",
+        human_outcome: "",
+        outcome_ts: "",
+        notify: false,
+        notify_reason: "",
+    }
+}
+
+test "format_unix_ns_iso formats epoch and 2026 timestamp accurately" {
+    assert format_unix_ns_iso(0i64) == "1970-01-01T00:00:00.000Z"
+    // 2026-12-29T12:00:00.500Z
+    let ns: i64 = 1_798_545_600_500_000_000i64
+    assert format_unix_ns_iso(ns) == "2026-12-29T12:00:00.500Z"
+}
+
+test "MemFs store grants, lists, revokes leases and enforces idempotency + release" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/state"
+        let now = "2026-12-29T12:00:00.000Z"
+
+        let l = store_grant_lease(
+            dir,
+            GrantLeaseInput {
+                task_id: "task-1",
+                scope: "global",
+                principal: "",
+                min_tier: .Mid,
+                action_pat: "mcp.vendor.call",
+                max_uses: 1,
+                expires_at: "2027-01-31",
+                granted_by: "human",
+                reason: "unit test lease",
+            },
+            now,
+        )?
+        assert l.status == "active"
+        assert l.max_uses == 1
+        assert l.used_count == 0
+
+        let listed = store_list_leases(dir, "task-1", false, now)?
+        assert listed.len() == 1
+        assert listed[0].id == l.id
+
+        // First claim succeeds and exhausts the 1-use lease.
+        let r1 = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "mcp.vendor.call", "ask", "req-idem-1", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Mid,
+                scope: "global",
+                principal: "",
+                task_id: "task-1",
+                action_name: "mcp.vendor.call",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert r1.lease_used
+        assert !r1.idempotent_replay
+        assert r1.remaining_uses == 0
+        assert r1.receipt.allow_execution
+        assert r1.receipt.effect == "allow"
+
+        // Idempotent retry with same requestId returns same receipt and does not double-charge.
+        let r_retry = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "mcp.vendor.call", "ask", "req-idem-1", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Mid,
+                scope: "global",
+                principal: "",
+                task_id: "task-1",
+                action_name: "mcp.vendor.call",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert r_retry.idempotent_replay
+        assert !r_retry.lease_used
+        assert r_retry.receipt.receipt_id == r1.receipt.receipt_id
+
+        // Different requestId on exhausted lease fails to claim.
+        let r2 = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "mcp.vendor.call", "ask", "req-other-2", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Mid,
+                scope: "global",
+                principal: "",
+                task_id: "task-1",
+                action_name: "mcp.vendor.call",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert !r2.lease_used
+        assert !r2.idempotent_replay
+        assert !r2.receipt.allow_execution
+
+        // Pre-dispatch release refunds the pending reservation back to active (1 remaining).
+        let released = store_release_lease(dir, l.id, r1.receipt.receipt_id, now)?
+        assert released
+        // Second release on already-cancelled receipt must return false.
+        let released_again = store_release_lease(dir, l.id, r1.receipt.receipt_id, now)?
+        assert !released_again
+
+        let after_rel = store_list_leases(dir, "task-1", false, now)?
+        assert after_rel.len() == 1
+        assert after_rel[0].used_count == 0
+        assert after_rel[0].status == "active"
+
+        // Executed receipt cannot be released.
+        let r3 = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "mcp.vendor.call", "ask", "req-exec-3", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Frontier,
+                scope: "global",
+                principal: "",
+                task_id: "task-1",
+                action_name: "mcp.vendor.call",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert r3.lease_used
+        assert store_mark_receipt_executed(dir, r3.receipt.receipt_id)?
+        assert !(store_release_lease(dir, l.id, r3.receipt.receipt_id, now)?)
+
+        // Revoking marks inactive and hides from default list.
+        assert store_revoke_lease(dir, l.id, now)?
+        let active_after = store_list_leases(dir, "task-1", false, now)?
+        assert active_after.len() == 0
+        let all_after = store_list_leases(dir, "task-1", true, now)?
+        assert all_after.len() == 1
+        assert all_after[0].status == "revoked"
+    }
+}
+
+test "store lease enforces min_tier and does not match lower-tier actors" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/state-tier"
+        let now = "2026-12-29T12:00:00.000Z"
+        let l = store_grant_lease(
+            dir,
+            GrantLeaseInput {
+                task_id: "task-tier",
+                scope: "global",
+                principal: "",
+                min_tier: .Frontier,
+                action_pat: "deploy.run",
+                max_uses: 2,
+                expires_at: "2027-01-31",
+                granted_by: "human",
+                reason: "tier gate",
+            },
+            now,
+        )?
+        let low = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "deploy.run", "ask", "req-low", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Mid,
+                scope: "global",
+                principal: "",
+                task_id: "task-tier",
+                action_name: "deploy.run",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert !low.lease_used
+        let high = store_reserve_lease_and_record_receipt(
+            dir,
+            ReserveLeaseInput {
+                receipt: make_test_receipt("abc123456789", "deploy.run", "ask", "req-high", val_obj_empty(), val_obj_empty(), false),
+                candidate_lease_ids: [l.id.clone()],
+                actor_tier: .Frontier,
+                scope: "global",
+                principal: "",
+                task_id: "task-tier",
+                action_name: "deploy.run",
+                target: val_obj_empty(),
+                now_iso: now.clone(),
+            },
+        )?
+        assert high.lease_used
+        assert high.remaining_uses == 1
+    }
+}
+
+test "real PoolTasks concurrent final-use lease race yields exactly one winner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp_base = resolve_temp_base_dir()
+    let sw = std.sys.Clock.wall().ns
+    let sm = std.sys.Clock.now()
+    let dir = std.path.join_in(.Posix, tmp_base, "blood-pact-store-race-$sw-$sm")
+    std.sys.Fs.make_dir_all(dir)?
+    defer { std.sys.Fs.remove_tree(dir) catch { _ => () } }
+    let now = "2026-12-29T12:00:00.000Z"
+
+    let l = store_grant_lease(
+        dir,
+        GrantLeaseInput {
+            task_id: "task-mt",
+            scope: "global",
+            principal: "",
+            min_tier: .Mid,
+            action_pat: "mcp.vendor.call",
+            max_uses: 1,
+            expires_at: "2099-12-31",
+            granted_by: "human",
+            reason: "concurrent test",
+        },
+        now,
+    )?
+
+    let d1 = dir.clone()
+    let d2 = dir.clone()
+    let d3 = dir.clone()
+    let d4 = dir.clone()
+    let id1 = l.id.clone()
+    let id2 = l.id.clone()
+    let id3 = l.id.clone()
+    let id4 = l.id.clone()
+
+    let (o1, o2, o3, o4) = scope {
+        let t1 = fork { reserve_once_for_race(d1, "c1", "mcp.vendor.call", "mt-1", now, id1, "task-mt", .Mid) }
+        let t2 = fork { reserve_once_for_race(d2, "c1", "mcp.vendor.call", "mt-2", now, id2, "task-mt", .Mid) }
+        let t3 = fork { reserve_once_for_race(d3, "c1", "mcp.vendor.call", "mt-3", now, id3, "task-mt", .Mid) }
+        let t4 = fork { reserve_once_for_race(d4, "c1", "mcp.vendor.call", "mt-4", now, id4, "task-mt", .Mid) }
+        (
+            std.tasks.Task.join_ok(move t1),
+            std.tasks.Task.join_ok(move t2),
+            std.tasks.Task.join_ok(move t3),
+            std.tasks.Task.join_ok(move t4),
+        )
+    }
+    let winners: u64 = 0
+    let losers: u64 = 0
+    let arr: [Option<ReserveLeaseResult>] = [o1, o2, o3, o4]
+    for i in 0..arr.len() {
+        let .Some(r) = arr[i] else { assert false; return }
+        if r.lease_used { winners += 1 } else { losers += 1 }
+    }
+    assert winners == 1
+    assert losers == 3
+    let rcpts = store_list_receipts(dir)?
+    assert rcpts.len() == 4
+    }
+}
+
+test "replay reports indeterminate on zero receipts, unmatched changed rules, and redacted fields" {
+    let base_src = """
+        scope "global" {
+          ask "ask-push" git.push because "Confirm push." from human:seed
+        }
+    """
+    let prop_src = """
+        scope "global" {
+          allow "allow-push" git.push because "Auto-allow push." from human:seed
+        }
+    """
+    let base_c = compile_policies([parse_policy(base_src, "base.policy")?])
+    let prop_c = compile_policies([parse_policy(prop_src, "prop.policy")?])
+    let now = "2026-12-29T12:00:00.000Z"
+
+    // 1. Zero receipts -> indeterminate >= 1 + warning mentioning indeterminate.
+    let empty_rep = replay_policy(base_c, prop_c, [], replay_options_default(now))
+    assert empty_rep.indeterminate >= 1
+    assert empty_rep.total_receipts == 0
+    assert empty_rep.warnings.len() >= 1
+    assert to_lower_ascii(empty_rep.warnings[0]).contains("indeterminate")
+
+    // 2. Non-empty receipts for a DIFFERENT action -> changed git.push rule unmatched -> indeterminate >= 1.
+    let other_rcpt = make_test_receipt("c0", "fs.read", "allow", "", val_obj_empty(), val_obj_empty(), true)
+    let unmatched_rep = replay_policy(base_c, prop_c, [other_rcpt], replay_options_default(now))
+    assert unmatched_rep.indeterminate >= 1
+
+    // 3. Redacted target field -> indeterminate >= 1.
+    let red_b = ObjBuilder.new()
+    red_b.set_str("token", "[redacted]")
+    let red_rcpt = make_test_receipt("c0", "git.push", "ask", "", red_b.build(), val_obj_empty(), false)
+    let red_rep = replay_policy(base_c, prop_c, [red_rcpt], replay_options_default(now))
+    assert red_rep.indeterminate >= 1
+
+    // 4. Forbid -> allow regression sets blocked_by_forbid_increase = true.
+    let forbid_src = """
+        scope "global" {
+          forbid "no-push" git.push because "Block push." from human:seed
+        }
+    """
+    let forbid_c = compile_policies([parse_policy(forbid_src, "forbid.policy")?])
+    let f_rcpt = make_test_receipt("c0", "git.push", "forbid", "", val_obj_empty(), val_obj_empty(), false)
+    let reg_rep = replay_policy(forbid_c, prop_c, [f_rcpt], replay_options_default(now))
+    assert reg_rep.blocked_by_forbid_increase
+    assert reg_rep.forbid_to_weaker == 1
+    assert reg_rep.forbid_to_allow == 1
+    assert reg_rep.diff_hash.len() == 64
+}
+
+test "hook secret redaction and tool mapping match Claude Code contract" {
+    let sb = ObjBuilder.new()
+    sb.set_str("command", "curl https://api.example.com")
+    sb.set_str("api_key", "sk-live-secret")
+    sb.set_str("Authorization", "Bearer abc")
+    let raw_in = sb.build()
+    let redacted = redact_val_depth(raw_in, 0)
+    assert val_obj_get_str(redacted, "api_key") == .Some("[redacted]")
+    assert val_obj_get_str(redacted, "Authorization") == .Some("[redacted]")
+    assert val_obj_get_str(redacted, "command") == .Some("curl https://api.example.com")
+
+    let (act_bash, raw_bash) = map_claude_tool_to_action("Bash", raw_in, "/ws")
+    assert act_bash == "shell.exec"
+    assert val_obj_get_str(raw_bash, "cmd") == .Some("curl https://api.example.com")
+
+    let wb = ObjBuilder.new()
+    wb.set_str("file_path", "src/app.ts")
+    let (act_wr, raw_wr) = map_claude_tool_to_action("Write", wb.build(), "/ws")
+    assert act_wr == "fs.write"
+    assert val_obj_get_str(raw_wr, "path") == .Some("src/app.ts")
+
+    let (act_mcp, _) = map_claude_tool_to_action("mcp__Linear__create_issue", val_obj_empty(), "/ws")
+    assert act_mcp == "mcp.linear.create_issue"
+
+    let (act_custom, _) = map_claude_tool_to_action("Custom Tool!", val_obj_empty(), "/ws")
+    assert act_custom == "tool.custom_tool"
+}
+
+priv fn make_ask_rep_receipt(
+    scope: str,
+    rule_id: str,
+    action_name: str,
+    actor_tier: str,
+    outcome: str,
+    req_id: str,
+) -> StoreReceipt {
+    let mr = MatchedRuleSummary {
+        rule_id: rule_id.clone(),
+        scope: scope.clone(),
+        effect: "ask",
+        action_pattern: action_name.clone(),
+        because: "test ask",
+        sticky: false,
+    }
+    StoreReceipt {
+        receipt_id: "",
+        request_id: req_id.clone(),
+        ts: "2026-12-29T12:00:00.000Z",
+        scope: scope.clone(),
+        extra_scopes: [],
+        harness: "test",
+        actor_id: "agent-test",
+        actor_role: "worker",
+        actor_provider: "test",
+        actor_model: "test-model",
+        actor_tier: actor_tier.clone(),
+        action_name: action_name.clone(),
+        ns: action_namespace_of(action_name),
+        target: val_obj_empty(),
+        target_stages: [],
+        effective_stage: "dev",
+        facts: val_obj_empty(),
+        policy_commit: "abc123456789",
+        effect: "ask",
+        allow_execution: false,
+        posture: "ask",
+        matched_rules: [mr],
+        relaxed_ask_ids: [],
+        reversible: true,
+        side_effects: "write",
+        lease_id: "",
+        execution_status: "executed",
+        human_outcome: outcome.clone(),
+        outcome_ts: "2026-12-29T12:01:00.000Z",
+        notify: false,
+        notify_reason: "",
+    }
+}
+
+test "trust rep counting generates permanent relaxes proposals and blocks sticky/ratchet/cp/dirty buckets" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-git-push" git.push
+            because "Confirm pushes."
+            from human:seed
+          sticky ask "sticky-deploy" deploy.run
+            because "Always ask before deploy."
+            from human:seed
+          ask "ratchet-push" git.push
+            because "Ratchet after undo."
+            from ratchet:undo-1
+          ask "cp-lease" pact.lease
+            because "Control plane gate."
+            from human:seed
+        }
+        scope "repo:app" {
+          inherit "global"
+        }
+    """
+    let base_doc = parse_policy(pol_src, "trust_base.policy")?
+    let compiled = compile_policies([base_doc.clone()])
+
+    let receipts: Vec<StoreReceipt> = []
+    // Eligible: 5 clean approvals for (repo:app, ask-git-push, mid).
+    // Include a duplicate matched_rule on the first receipt to confirm per-receipt deduplication.
+    let dup = make_ask_rep_receipt("repo:app", "ask-git-push", "git.push", "mid", "approved", "app-0")
+    dup.matched_rules.push(dup.matched_rules[0].clone())
+    receipts.push(dup)
+    for i in 1u64..5u64 {
+        receipts.push(make_ask_rep_receipt("repo:app", "ask-git-push", "git.push", "mid", "approved", "app-$i"))
+    }
+    // Below threshold: 4 approvals for (repo:app, ask-git-push, frontier).
+    for i in 0u64..4u64 {
+        receipts.push(make_ask_rep_receipt("repo:app", "ask-git-push", "git.push", "frontier", "approved", "fr-$i"))
+    }
+    // Dirty rejection bucket: 5 approvals + 1 rejection for (global, ask-git-push, mid).
+    for i in 0u64..5u64 {
+        receipts.push(make_ask_rep_receipt("global", "ask-git-push", "git.push", "mid", "approved", "rej-a-$i"))
+    }
+    receipts.push(make_ask_rep_receipt("global", "ask-git-push", "git.push", "mid", "rejected", "rej-x"))
+    // Dirty undo bucket: 5 approvals + 1 undo for (global, ask-git-push, local-small).
+    for i in 0u64..5u64 {
+        receipts.push(make_ask_rep_receipt("global", "ask-git-push", "git.push", "local-small", "approved", "undo-a-$i"))
+    }
+    receipts.push(make_ask_rep_receipt("global", "ask-git-push", "git.push", "local-small", "undone", "undo-x"))
+    // Sticky ask: 6 clean approvals MUST still be blocked.
+    for i in 0u64..6u64 {
+        receipts.push(make_ask_rep_receipt("repo:app", "sticky-deploy", "deploy.run", "frontier", "approved", "st-$i"))
+    }
+    // Ratchet ask: 6 clean approvals MUST still be blocked.
+    for i in 0u64..6u64 {
+        receipts.push(make_ask_rep_receipt("repo:app", "ratchet-push", "git.push", "frontier", "approved", "ra-$i"))
+    }
+    // Control-plane ask: 6 clean approvals MUST still be blocked.
+    for i in 0u64..6u64 {
+        receipts.push(make_ask_rep_receipt("repo:app", "cp-lease", "pact.lease", "frontier", "approved", "cp-$i"))
+    }
+
+    let rep = compute_trust_report(receipts.view_of(), .Some(compiled), 5, "")
+    assert rep.proposals.len() == 1
+    let p = rep.proposals[0]
+    assert p.scope == "repo:app"
+    assert p.ask_rule_id == "ask-git-push"
+    assert p.actor_tier == "mid"
+    assert p.approvals == 5
+    assert p.rejections == 0
+    assert p.undos == 0
+    assert p.proposal_snippet.contains("relaxes \"ask-git-push\"")
+    assert !p.proposal_snippet.contains("expires")
+
+    // Verify generated snippet parses and lints cleanly when pinned!
+    let prop_doc = parse_policy(p.proposal_snippet, "proposal.policy")?
+    let merged = compile_policies([base_doc, prop_doc])
+    let prop_lint = lint_compiled_with_opts(merged, LintOptions {
+        now_iso: "2026-12-29T12:00:00.000Z",
+        pinned_scopes: .Some(["global", "repo:app"]),
+    })
+    assert prop_lint.ok
+
+    // Check blocked reasons on every non-eligible bucket.
+    let saw_below = false
+    let saw_rej = false
+    let saw_undo = false
+    let saw_sticky = false
+    let saw_ratchet = false
+    let saw_cp = false
+    for bi in 0..rep.buckets.len() {
+        let bk = rep.buckets[bi]
+        if bk.ask_rule_id == "ask-git-push" && bk.actor_tier == "frontier" { saw_below = bk.blocked_reason == "below_threshold" }
+        if bk.scope == "global" && bk.actor_tier == "mid" { saw_rej = bk.blocked_reason == "has_rejections" }
+        if bk.scope == "global" && bk.actor_tier == "local-small" { saw_undo = bk.blocked_reason == "has_undos" }
+        if bk.ask_rule_id == "sticky-deploy" { saw_sticky = bk.blocked_reason == "sticky" }
+        if bk.ask_rule_id == "ratchet-push" { saw_ratchet = bk.blocked_reason == "ratchet" }
+        if bk.ask_rule_id == "cp-lease" { saw_cp = bk.blocked_reason == "control_plane" }
+    }
+    assert saw_below && saw_rej && saw_undo && saw_sticky && saw_ratchet && saw_cp
+
+    // Check JSON and plain-English rendering.
+    let j = val_to_json(trust_report_to_val(rep))
+    assert j.contains("\"proposals\":[")
+    assert j.contains("\"askRuleId\":\"ask-git-push\"")
+    let txt_prop = format_trust_report_text(rep, true, false)
+    assert txt_prop.contains("Unbolt proposals (1):")
+    assert txt_prop.contains("relaxes \"ask-git-push\"")
+    assert !txt_prop.contains("Trust rep counts")
+    let txt_full = format_trust_report_text(rep, false, false)
+    assert txt_full.contains("Trust rep counts")
+
+    // Without a policy loaded, ratchet/control-plane heuristics still block.
+    let rep_nopol = compute_trust_report(receipts.view_of(), .None, 5, "repo:app")
+    let saw_ra_np = false
+    let saw_cp_np = false
+    for bi in 0..rep_nopol.buckets.len() {
+        if rep_nopol.buckets[bi].ask_rule_id == "ratchet-push" { saw_ra_np = rep_nopol.buckets[bi].blocked_reason == "ratchet" }
+        if rep_nopol.buckets[bi].ask_rule_id == "cp-lease" { saw_cp_np = rep_nopol.buckets[bi].blocked_reason == "control_plane" }
+    }
+    assert saw_ra_np && saw_cp_np
+}

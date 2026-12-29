@@ -1,0 +1,483 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Everyday normalizers (purely objective mechanical facts; no hardcoded org/social enums)
+// ---------------------------------------------------------------------------
+
+priv fn everyday_canonical_addr(raw: str) -> str {
+    let s = raw.trim()
+    if s == "" { return "" }
+    if find_byte(s, '<', 0) is .Some(lt) {
+        if find_byte(s, '>', lt + 1) is .Some(gt) {
+            s = slice_owned(s, lt + 1, gt).trim()
+        }
+    }
+    to_lower_ascii(s)
+}
+
+priv fn everyday_collect_addrs(raw: Val, keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if val_obj_get_view(raw, keys[i]) is .Some(v) {
+            match v {
+                .List { items } => {
+                    for j in 0..items.len() {
+                        if items[j] is .Str(s) {
+                            let c = everyday_canonical_addr(s)
+                            if c != "" { str_vec_push_unique(mut out, c) }
+                        }
+                    }
+                }
+                .Str(s) => {
+                    let s_owned = s.clone()
+                    let parts = s_owned.split(",")
+                    for j in 0..parts.len() {
+                        let c = everyday_canonical_addr(parts[j])
+                        if c != "" { str_vec_push_unique(mut out, c) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    sort_dedup_strs(mut out)
+}
+
+priv fn everyday_domains_from_addrs(addrs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..addrs.len() {
+        if rfind_byte(addrs[i], '@') is .Some(at) {
+            let d = strip_trailing_dots(to_lower_ascii(slice_owned(addrs[i], at + 1, addrs[i].len()).trim()))
+            if d != "" && !d.contains("@") {
+                str_vec_push_unique(mut out, d)
+            }
+        }
+    }
+    sort_dedup_strs(mut out)
+}
+
+priv fn everyday_is_public_from(raw: Val, default_val: bool) -> bool {
+    if val_obj_get_bool(raw, "is_public") is .Some(b) { return b }
+    if val_obj_get_bool(raw, "isPublic") is .Some(b) { return b }
+    if val_obj_get_str(raw, "visibility") is .Some(vis) {
+        let vl = to_lower_ascii(vis.trim())
+        if vl == "public" || vl == "anyone_with_link" { return true }
+        if vl == "private" || vl == "self" { return false }
+    }
+    default_val
+}
+
+priv fn everyday_valid_nonneg_num(n: f64) -> bool {
+    n >= 0.0 && n == n && n < 1.0e308
+}
+
+priv fn everyday_parse_iso_hour(s: str) -> Option<f64> {
+    let t = s.trim()
+    let sep_pos: Option<u64> = find_byte(t, 'T', 0)
+    if sep_pos is .None { sep_pos = find_byte(t, ' ', 0) }
+    let .Some(sp) = sep_pos else { return .None }
+    if sp + 5 > t.len() { return .None }
+    if t.byte(sp + 3) != ':' { return .None }
+    let hh_s = slice_owned(t, sp + 1, sp + 3)
+    let mm_s = slice_owned(t, sp + 4, sp + 6)
+    let .Some(hh) = parse_u64_strict(hh_s) else { return .None }
+    let .Some(mm) = parse_u64_strict(mm_s) else { return .None }
+    if hh > 23 || mm > 59 { return .None }
+    if mm == 0 {
+        .Some(hh.to_f64())
+    } else {
+        .Some(hh.to_f64() + (mm.to_f64() / 60.0))
+    }
+}
+
+priv fn everyday_parse_iso_epoch_ms(s: str) -> Option<i64> {
+    let t = s.trim()
+    let n = t.len()
+    if n < 16 { return .None }
+    let d10 = slice_owned(t, 0, 10)
+    let .Some(days) = iso_date_to_days(d10) else { return .None }
+    let sep = t.byte(10)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    if t.byte(13) != ':' { return .None }
+    let .Some(hh_u) = parse_u64_strict(slice_owned(t, 11, 13)) else { return .None }
+    let .Some(mm_u) = parse_u64_strict(slice_owned(t, 14, 16)) else { return .None }
+    if hh_u > 23 || mm_u > 59 { return .None }
+    let hh = hh_u.to_i64()
+    let mm = mm_u.to_i64()
+    let ss: i64 = 0
+    let ms: i64 = 0
+    let pos: u64 = 16
+    if pos < n && t.byte(pos) == ':' {
+        if pos + 3 > n { return .None }
+        let .Some(ss_u) = parse_u64_strict(slice_owned(t, pos + 1, pos + 3)) else { return .None }
+        if ss_u > 59 { return .None }
+        ss = ss_u.to_i64()
+        pos += 3
+        if pos < n && t.byte(pos) == '.' {
+            pos += 1
+            let digits: u64 = 0
+            let scale: i64 = 100
+            while pos < n && is_digit_b(t.byte(pos)) {
+                if digits < 3 {
+                    ms = ms + (t.byte(pos) - '0').to_i64() * scale
+                    scale = scale / 10
+                    digits += 1
+                }
+                pos += 1
+            }
+        }
+    }
+    let tz_offset_ms: i64 = 0
+    if pos < n {
+        let tc = t.byte(pos)
+        if tc == 'Z' || tc == 'z' {
+            if pos + 1 != n { return .None }
+        } else if tc == '+' || tc == '-' {
+            let sign: i64 = if tc == '+' { 1 } else { -1 }
+            pos += 1
+            if pos + 2 > n { return .None }
+            let .Some(oh_u) = parse_u64_strict(slice_owned(t, pos, pos + 2)) else { return .None }
+            if oh_u > 23 { return .None }
+            pos += 2
+            let om_u: u64 = 0
+            if pos < n {
+                if t.byte(pos) == ':' {
+                    if pos + 3 != n { return .None }
+                    let .Some(om_parsed) = parse_u64_strict(slice_owned(t, pos + 1, pos + 3)) else { return .None }
+                    om_u = om_parsed
+                } else {
+                    if pos + 2 != n { return .None }
+                    let .Some(om_parsed) = parse_u64_strict(slice_owned(t, pos, pos + 2)) else { return .None }
+                    om_u = om_parsed
+                }
+                if om_u > 59 { return .None }
+            }
+            tz_offset_ms = sign * (oh_u.to_i64() * 60 + om_u.to_i64()) * 60000
+        } else {
+            return .None
+        }
+    }
+    let day_ms: i64 = 86400000
+    let tod_ms: i64 = (hh * 3600 + mm * 60 + ss) * 1000 + ms
+    .Some(days * day_ms + tod_ms - tz_offset_ms)
+}
+
+priv fn everyday_amount_usd(raw: Val, currency: str) -> Option<f64> {
+    let usd_keys: [str] = ["amount_usd", "amountUsd", "total_usd", "totalUsd"]
+    for i in 0..usd_keys.len() {
+        if val_obj_get_num(raw, usd_keys[i]) is .Some(n) {
+            if everyday_valid_nonneg_num(n) { return .Some(n) }
+            return .None
+        }
+    }
+    if currency == "" || currency == "USD" {
+        if val_obj_get_num(raw, "amount") is .Some(n) {
+            if everyday_valid_nonneg_num(n) { return .Some(n) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn url_has_userinfo(url_in: str) -> bool {
+    let s = url_in.trim()
+    let rest = if (try s.find("://")).ok() is .Some(pos) {
+        slice_owned(s, pos + 3, s.len())
+    } else {
+        s.clone()
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = slice_owned(rest, 0, auth_end)
+    rfind_byte(auth, '@') is .Some(_)
+}
+
+priv fn norm_comms(raw: Val, action_name: str) -> NormRes {
+    let channel = to_lower_ascii((val_obj_get_str(raw, "channel") ?? "").trim())
+    let recipients = everyday_collect_addrs(raw, ["recipients", "recipient", "to", "cc", "bcc"])
+    let domains = everyday_domains_from_addrs(recipients.view_of())
+    let is_public = everyday_is_public_from(raw, action_name == "comms.post")
+    let has_attachments = (val_obj_get_bool(raw, "has_attachments") ?? val_obj_get_bool(raw, "hasAttachments") ?? false)
+    if !has_attachments {
+        if val_obj_get_view(raw, "attachments") is .Some(.List { items }) {
+            if items.len() > 0 { has_attachments = true }
+        }
+    }
+    let thread_id = (val_obj_get_str(raw, "thread_id") ?? val_obj_get_str(raw, "threadId") ?? "").trim()
+
+    let b = ObjBuilder.new()
+    b.set_str("channel", channel)
+    b.set("recipients", val_list_from_strs(recipients.view_of()))
+    b.set("domains", val_list_from_strs(domains.view_of()))
+    b.set_u64("recipient_count", recipients.len())
+    b.set_bool("is_public", is_public)
+    b.set_bool("has_attachments", has_attachments)
+    b.set_str("thread_id", thread_id)
+
+    match action_name {
+        "comms.read" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "comms.draft" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "comms.send" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "comms.post" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "comms.create" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "comms.update" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "comms.delete" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv fn norm_calendar(raw: Val, action_name: str) -> NormRes {
+    let attendees = everyday_collect_addrs(raw, ["attendees", "attendee", "guests", "invitees"])
+    let domains = everyday_domains_from_addrs(attendees.view_of())
+    let is_public = everyday_is_public_from(raw, false)
+    let calendar_name = (val_obj_get_str(raw, "calendar_name")
+        ?? val_obj_get_str(raw, "calendarName")
+        ?? val_obj_get_str(raw, "calendar")
+        ?? "").trim()
+
+    let s_raw = val_obj_get_str(raw, "start")
+        ?? val_obj_get_str(raw, "start_time")
+        ?? val_obj_get_str(raw, "startTime")
+        ?? ""
+    let e_raw = val_obj_get_str(raw, "end")
+        ?? val_obj_get_str(raw, "end_time")
+        ?? val_obj_get_str(raw, "endTime")
+        ?? ""
+
+    let dur_opt: Option<f64> = .None
+    if val_obj_get_num(raw, "duration_minutes") is .Some(n) {
+        if everyday_valid_nonneg_num(n) { dur_opt = .Some(n) }
+    } else if val_obj_get_num(raw, "durationMinutes") is .Some(n) {
+        if everyday_valid_nonneg_num(n) { dur_opt = .Some(n) }
+    } else if s_raw != "" && e_raw != "" {
+        if everyday_parse_iso_epoch_ms(s_raw) is .Some(start_ms) {
+            if everyday_parse_iso_epoch_ms(e_raw) is .Some(end_ms) {
+                if end_ms >= start_ms {
+                    let rounded_mins = (end_ms - start_ms + 30000) / 60000
+                    dur_opt = .Some(rounded_mins.to_f64())
+                }
+            }
+        }
+    }
+
+    let start_h_opt: Option<f64> = .None
+    if val_obj_get_num(raw, "start_hour") is .Some(n) {
+        if n >= 0.0 && n <= 24.0 && n == n { start_h_opt = .Some(n) }
+    } else if val_obj_get_num(raw, "startHour") is .Some(n) {
+        if n >= 0.0 && n <= 24.0 && n == n { start_h_opt = .Some(n) }
+    } else if s_raw != "" {
+        start_h_opt = everyday_parse_iso_hour(s_raw)
+    }
+
+    let end_h_opt: Option<f64> = .None
+    if val_obj_get_num(raw, "end_hour") is .Some(n) {
+        if n >= 0.0 && n <= 24.0 && n == n { end_h_opt = .Some(n) }
+    } else if val_obj_get_num(raw, "endHour") is .Some(n) {
+        if n >= 0.0 && n <= 24.0 && n == n { end_h_opt = .Some(n) }
+    } else if e_raw != "" {
+        end_h_opt = everyday_parse_iso_hour(e_raw)
+    }
+
+    let b = ObjBuilder.new()
+    b.set("attendees", val_list_from_strs(attendees.view_of()))
+    b.set("domains", val_list_from_strs(domains.view_of()))
+    b.set_u64("attendee_count", attendees.len())
+    if dur_opt is .Some(dm) { b.set_num("duration_minutes", dm) }
+    b.set_bool("is_public", is_public)
+    if start_h_opt is .Some(sh) { b.set_num("start_hour", sh) }
+    if end_h_opt is .Some(eh) { b.set_num("end_hour", eh) }
+    b.set_str("calendar_name", calendar_name)
+
+    match action_name {
+        "calendar.read" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "calendar.create" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "calendar.update" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "calendar.respond" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.External) }
+        "calendar.delete" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+        "calendar.share" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv fn norm_spend(raw: Val, action_name: str) -> NormRes {
+    let currency = to_upper_ascii((val_obj_get_str(raw, "currency") ?? "").trim())
+    let amt_opt = everyday_amount_usd(raw, currency)
+    let recurring = (val_obj_get_bool(raw, "recurring")
+        ?? val_obj_get_bool(raw, "is_recurring")
+        ?? val_obj_get_bool(raw, "isRecurring")
+        ?? false)
+        || action_name == "spend.subscribe"
+    let merchant = to_lower_ascii((val_obj_get_str(raw, "merchant")
+        ?? val_obj_get_str(raw, "vendor")
+        ?? val_obj_get_str(raw, "payee")
+        ?? "").trim())
+    let category = to_lower_ascii((val_obj_get_str(raw, "category") ?? "").trim())
+    let refundable = val_obj_get_bool(raw, "refundable") ?? false
+    let pm_change = val_obj_get_bool(raw, "payment_method_change")
+        ?? val_obj_get_bool(raw, "paymentMethodChange")
+        ?? false
+
+    let b = ObjBuilder.new()
+    // Omit amount_usd when missing/invalid so numeric rules fail closed.
+    if amt_opt is .Some(amt) { b.set_num("amount_usd", amt) }
+    b.set_str("currency", currency)
+    b.set_bool("recurring", recurring)
+    b.set_str("merchant", merchant)
+    b.set_str("category", category)
+    b.set_bool("refundable", refundable)
+    b.set_bool("payment_method_change", pm_change)
+
+    match action_name {
+        "spend.quote" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "spend.hold" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "spend.commit" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "spend.subscribe" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "spend.transfer" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "spend.refund" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "spend.dispute" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv fn norm_docs(raw: Val, action_name: str, ctx: NormCtx) -> NormRes {
+    let raw_path = (val_obj_get_str(raw, "path") ?? val_obj_get_str(raw, "doc_path") ?? val_obj_get_str(raw, "docPath") ?? "").trim()
+    let canon_path = if raw_path != "" { canonicalize_path_pure(raw_path, ctx.cwd) } else { "" }
+    let folder = if canon_path != "" {
+        std.path.parent_in(.Posix, canon_path) catch { _ => "" }
+    } else {
+        let rf = (val_obj_get_str(raw, "folder") ?? "").trim()
+        if rf != "" { canonicalize_path_pure(rf, ctx.cwd) } else { "" }
+    }
+    let recipients = everyday_collect_addrs(raw, ["recipients", "recipient", "shared_with", "sharedWith", "to"])
+    let domains = everyday_domains_from_addrs(recipients.view_of())
+    let is_public = everyday_is_public_from(raw, false)
+    let permission = to_lower_ascii((val_obj_get_str(raw, "permission") ?? val_obj_get_str(raw, "role") ?? "").trim())
+    let sensitivity = to_lower_ascii((val_obj_get_str(raw, "sensitivity") ?? val_obj_get_str(raw, "classification") ?? "").trim())
+
+    let b = ObjBuilder.new()
+    b.set_str("path", canon_path)
+    b.set_str("folder", folder)
+    b.set("recipients", val_list_from_strs(recipients.view_of()))
+    b.set("domains", val_list_from_strs(domains.view_of()))
+    b.set_bool("is_public", is_public)
+    b.set_str("permission", permission)
+    b.set_str("sensitivity", sensitivity)
+
+    match action_name {
+        "docs.read" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "docs.create" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "docs.edit" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "docs.organize" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "docs.share" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "docs.delete" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv fn norm_web(raw: Val, action_name: str) -> NormRes {
+    let url = (val_obj_get_str(raw, "url") ?? val_obj_get_str(raw, "href") ?? "").trim()
+    let raw_host = (val_obj_get_str(raw, "host") ?? "").trim()
+    // Prefer host parsed from url so raw host cannot spoof the actual navigation target.
+    let host = if url != "" {
+        let parsed = parse_url_simple(url)
+        normalize_host(parsed.host)
+    } else if raw_host != "" {
+        canonicalize_ip_host(normalize_host(raw_host))
+    } else {
+        ""
+    }
+    let default_kind = if find_byte(action_name, '.', 0) is .Some(dot) {
+        slice_owned(action_name, dot + 1, action_name.len())
+    } else {
+        action_name.clone()
+    }
+    let action_kind = to_lower_ascii((val_obj_get_str(raw, "action_kind")
+        ?? val_obj_get_str(raw, "actionKind")
+        ?? val_obj_get_str(raw, "button_intent")
+        ?? val_obj_get_str(raw, "buttonIntent")
+        ?? default_kind).trim())
+    let default_pub = if host != "" {
+        !(is_loopback_ip(host) || is_private_ip(host))
+    } else {
+        true
+    }
+    let is_public = everyday_is_public_from(raw, default_pub)
+    let field_type = to_lower_ascii((val_obj_get_str(raw, "field_type") ?? val_obj_get_str(raw, "fieldType") ?? "").trim())
+    let cred_field = field_type == "password" || field_type == "credential" ||
+        field_type == "secret" || field_type == "token" || field_type == "otp" ||
+        field_type == "ssn" || field_type == "api_key"
+    let has_credentials = (val_obj_get_bool(raw, "has_credentials")
+        ?? val_obj_get_bool(raw, "hasCredentials")
+        ?? false)
+        || action_name == "web.auth"
+        || cred_field
+        || (url != "" && url_has_userinfo(url))
+
+    let b = ObjBuilder.new()
+    b.set_str("host", host)
+    b.set_str("url", url)
+    b.set_str("action_kind", action_kind)
+    b.set_bool("is_public", is_public)
+    b.set_bool("has_credentials", has_credentials)
+
+    match action_name {
+        "web.navigate" => NormRes { target: b.build(), reversible: .Some(!is_public), side_effects: .Some(.Read) }
+        "web.read" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "web.fill" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "web.submit" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "web.download" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "web.auth" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv fn norm_crm(raw: Val, action_name: str) -> NormRes {
+    let object_type = to_lower_ascii((val_obj_get_str(raw, "object_type")
+        ?? val_obj_get_str(raw, "objectType")
+        ?? val_obj_get_str(raw, "entity")
+        ?? val_obj_get_str(raw, "record_type")
+        ?? val_obj_get_str(raw, "recordType")
+        ?? "").trim())
+    let raw_fields = agent_non_empty_strings(raw, ["field_names", "fieldNames", "fields"])
+    let field_names: Vec<str> = []
+    for i in 0..raw_fields.len() {
+        str_vec_push_unique(mut field_names, to_lower_ascii(raw_fields[i]))
+    }
+    if val_obj_get_view(raw, "fields") is .Some(.Obj { keys: fkeys, .. }) {
+        for i in 0..fkeys.len() {
+            let k = fkeys[i].trim()
+            if k != "" {
+                str_vec_push_unique(mut field_names, to_lower_ascii(k))
+            }
+        }
+    }
+    field_names = sort_dedup_strs(mut field_names)
+    let currency = to_upper_ascii((val_obj_get_str(raw, "currency") ?? "").trim())
+    let amt_opt = everyday_amount_usd(raw, currency)
+    let is_public = everyday_is_public_from(raw, false)
+    let owner = everyday_canonical_addr(val_obj_get_str(raw, "owner") ?? "")
+
+    let b = ObjBuilder.new()
+    b.set_str("object_type", object_type)
+    b.set("field_names", val_list_from_strs(field_names.view_of()))
+    // Omit amount_usd when missing/invalid so numeric rules fail closed.
+    if amt_opt is .Some(amt) { b.set_num("amount_usd", amt) }
+    b.set_bool("is_public", is_public)
+    b.set_str("owner", owner)
+
+    match action_name {
+        "crm.read" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "crm.note" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "crm.update" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "crm.stage_change" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "crm.delete" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+

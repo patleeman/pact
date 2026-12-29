@@ -1,0 +1,362 @@
+namespace blood_pact
+
+// Formal explicit-state BFS model of the Pact v1 decision theorem (§7):
+// 1. Strict monotonicity for `forbid`, `require_failed`, non-relaxable `ask`
+//    (sticky, ratchet & control-plane/self-protection), and plain rules under
+//    `forbid > require_failed > ask > allow`.
+// 2. Non-binding `trial` rules, invalid `relaxes` clauses, and unpinned-scope
+//    `relaxes` clauses never alter decisions.
+// 3. A valid pinned `allow ... relaxes "<ask-id>"` (expiring or permanent/no-expiry)
+//    is strictly bounded to waiving only that single named relaxable `ask` ID: it
+//    cannot weaken `forbid`, `require_failed`, `sticky` `ask`, ratchet `ask`,
+//    control-plane `ask`, or any second unrelaxed `ask`.
+// 4. Leases may only satisfy eligible `ask`s (never `forbid`, `require_failed`,
+//    `sticky` `ask`, ratchet `ask`, or control-plane `ask`).
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct LatticeState {
+    pub has_forbid: bool
+    pub has_require_failed: bool
+    pub has_sticky_ask: bool
+    pub has_ratchet_ask: bool
+    pub has_cp_ask: bool
+    pub has_named_ask: bool
+    pub has_other_ask: bool
+    pub has_plain_allow: bool
+    pub has_valid_relaxes: bool
+    pub has_permanent_relaxes: bool
+    pub has_trial_rule: bool
+    pub lease_applied: bool
+    pub folded: DecisionEffect
+    pub allow_exec: bool
+    pub lease_eligible: bool
+    pub monotone_broken: bool
+    pub depth: u8
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum LatticeAction {
+    EmitForbid
+    EmitRequireFailed
+    EmitStickyAsk
+    EmitRatchetAsk
+    EmitControlPlaneAsk
+    EmitNamedAsk
+    EmitOtherAsk
+    EmitPlainAllow
+    EmitValidRelaxes
+    EmitPermanentRelaxes
+    EmitUnpinnedRelaxes
+    EmitInvalidRelaxes
+    EmitTrialForbid
+    EmitTrialAllow
+    ApplyLease
+}
+
+pub fn lattice_allow_for(eff: DecisionEffect) -> bool {
+    eff is .Allow
+}
+
+pub fn v1_initial_state(has_forbid: bool) -> LatticeState {
+    let eff: DecisionEffect = if has_forbid { .Forbid } else { .Allow }
+    LatticeState {
+        has_forbid,
+        has_require_failed: false,
+        has_sticky_ask: false,
+        has_ratchet_ask: false,
+        has_cp_ask: false,
+        has_named_ask: false,
+        has_other_ask: false,
+        has_plain_allow: false,
+        has_valid_relaxes: false,
+        has_permanent_relaxes: false,
+        has_trial_rule: false,
+        lease_applied: false,
+        folded: eff,
+        allow_exec: !has_forbid,
+        lease_eligible: false,
+        monotone_broken: false,
+        depth: 0,
+    }
+}
+
+priv fn compute_v1_verdict(
+    has_forbid: bool,
+    has_require_failed: bool,
+    has_sticky_ask: bool,
+    has_ratchet_ask: bool,
+    has_cp_ask: bool,
+    has_named_ask: bool,
+    has_other_ask: bool,
+    has_valid_relaxes: bool,
+    has_permanent_relaxes: bool,
+    lease_applied: bool,
+) -> (DecisionEffect, bool, bool) {
+    let any_relaxes = has_valid_relaxes || has_permanent_relaxes
+    let unrelaxed_named = has_named_ask && !any_relaxes
+    let non_relaxable = has_sticky_ask || has_ratchet_ask || has_cp_ask
+    if has_forbid {
+        return (.Forbid, false, false)
+    }
+    if has_require_failed {
+        return (.RequireFailed, false, false)
+    }
+    if non_relaxable {
+        return (.Ask, false, false)
+    }
+    if unrelaxed_named || has_other_ask {
+        if lease_applied {
+            return (.Allow, true, false)
+        }
+        return (.Ask, false, true)
+    }
+    (.Allow, true, false)
+}
+
+/// Pure v1 transition mirroring `eval_single_action`.
+pub fn lattice_step(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if a is .ApplyLease {
+        if !(s.folded is .Ask) || !s.lease_eligible { return .None }
+        return .Some(LatticeState {
+            has_forbid: s.has_forbid,
+            has_require_failed: s.has_require_failed,
+            has_sticky_ask: s.has_sticky_ask,
+            has_ratchet_ask: s.has_ratchet_ask,
+            has_cp_ask: s.has_cp_ask,
+            has_named_ask: s.has_named_ask,
+            has_other_ask: s.has_other_ask,
+            has_plain_allow: s.has_plain_allow,
+            has_valid_relaxes: s.has_valid_relaxes,
+            has_permanent_relaxes: s.has_permanent_relaxes,
+            has_trial_rule: s.has_trial_rule,
+            lease_applied: true,
+            folded: .Allow,
+            allow_exec: true,
+            lease_eligible: false,
+            monotone_broken: s.monotone_broken,
+            depth: s.depth,
+        })
+    }
+    if s.depth >= 3 { return .None }
+
+    let nf = s.has_forbid
+    let nr = s.has_require_failed
+    let nsa = s.has_sticky_ask
+    let nra = s.has_ratchet_ask
+    let ncp = s.has_cp_ask
+    let nna = s.has_named_ask
+    let noa = s.has_other_ask
+    let npa = s.has_plain_allow
+    let nvr = s.has_valid_relaxes
+    let npr = s.has_permanent_relaxes
+    let ntr = s.has_trial_rule
+    let nlease = s.lease_applied
+
+    match a {
+        .EmitForbid => { nf = true; nlease = false }
+        .EmitRequireFailed => { nr = true; nlease = false }
+        .EmitStickyAsk => { nsa = true; nlease = false }
+        .EmitRatchetAsk => { nra = true; nlease = false }
+        .EmitControlPlaneAsk => { ncp = true; nlease = false }
+        .EmitNamedAsk => { nna = true; if !nvr && !npr { nlease = false } }
+        .EmitOtherAsk => { noa = true; nlease = false }
+        .EmitPlainAllow => { npa = true }
+        .EmitValidRelaxes => { nvr = true }
+        .EmitPermanentRelaxes => { npr = true }
+        .EmitUnpinnedRelaxes => ()
+        .EmitInvalidRelaxes => ()
+        .EmitTrialForbid => { ntr = true }
+        .EmitTrialAllow => { ntr = true }
+        .ApplyLease => ()
+    }
+
+    let (eff, allow_exec, elig) = compute_v1_verdict(nf, nr, nsa, nra, ncp, nna, noa, nvr, npr, nlease)
+
+    // Verify transition-level monotonicity theorem:
+    let broken = s.monotone_broken
+    let is_trial_or_invalid = (a is .EmitTrialForbid) || (a is .EmitTrialAllow) || (a is .EmitInvalidRelaxes) || (a is .EmitUnpinnedRelaxes)
+    if is_trial_or_invalid {
+        if !(eff == s.folded) || allow_exec != s.allow_exec {
+            broken = true
+        }
+    } else if (a is .EmitValidRelaxes) || (a is .EmitPermanentRelaxes) {
+        let protected = s.has_forbid || s.has_require_failed || s.has_sticky_ask || s.has_ratchet_ask || s.has_cp_ask || s.has_other_ask
+        if protected && !(eff == s.folded) {
+            broken = true
+        }
+    } else if !(s.lease_applied) {
+        if decision_effect_rank(eff) < decision_effect_rank(s.folded) {
+            broken = true
+        }
+    }
+
+    .Some(LatticeState {
+        has_forbid: nf,
+        has_require_failed: nr,
+        has_sticky_ask: nsa,
+        has_ratchet_ask: nra,
+        has_cp_ask: ncp,
+        has_named_ask: nna,
+        has_other_ask: noa,
+        has_plain_allow: npa,
+        has_valid_relaxes: nvr,
+        has_permanent_relaxes: npr,
+        has_trial_rule: ntr,
+        lease_applied: nlease,
+        folded: eff,
+        allow_exec,
+        lease_eligible: elig,
+        monotone_broken: broken,
+        depth: s.depth + 1,
+    })
+}
+
+/// Mutant 1: plain allow overrides forbid.
+pub fn lattice_step_broken_forbid_override(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if s.depth >= 3 { return .None }
+    match a {
+        .EmitPlainAllow => .Some(LatticeState {
+            has_forbid: s.has_forbid,
+            has_require_failed: s.has_require_failed,
+            has_sticky_ask: s.has_sticky_ask,
+            has_ratchet_ask: s.has_ratchet_ask,
+            has_cp_ask: s.has_cp_ask,
+            has_named_ask: s.has_named_ask,
+            has_other_ask: s.has_other_ask,
+            has_plain_allow: true,
+            has_valid_relaxes: s.has_valid_relaxes,
+            has_permanent_relaxes: s.has_permanent_relaxes,
+            has_trial_rule: s.has_trial_rule,
+            lease_applied: false,
+            folded: .Allow,
+            allow_exec: true,
+            lease_eligible: false,
+            monotone_broken: true,
+            depth: s.depth + 1,
+        })
+        _ => lattice_step(s, a)
+    }
+}
+
+/// Mutant 2: `relaxes` illegally clears `require_failed` or non-relaxable sticky/ratchet/control-plane `ask`.
+pub fn lattice_step_broken_relaxes(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if s.depth >= 3 { return .None }
+    match a {
+        .EmitValidRelaxes => .Some(LatticeState {
+            has_forbid: s.has_forbid,
+            has_require_failed: s.has_require_failed,
+            has_sticky_ask: s.has_sticky_ask,
+            has_ratchet_ask: s.has_ratchet_ask,
+            has_cp_ask: s.has_cp_ask,
+            has_named_ask: s.has_named_ask,
+            has_other_ask: s.has_other_ask,
+            has_plain_allow: s.has_plain_allow,
+            has_valid_relaxes: true,
+            has_permanent_relaxes: s.has_permanent_relaxes,
+            has_trial_rule: s.has_trial_rule,
+            lease_applied: false,
+            folded: if s.has_forbid { .Forbid } else { .Allow },
+            allow_exec: !s.has_forbid,
+            lease_eligible: false,
+            monotone_broken: s.has_require_failed || s.has_sticky_ask || s.has_ratchet_ask || s.has_cp_ask || s.has_other_ask,
+            depth: s.depth + 1,
+        })
+        _ => lattice_step(s, a)
+    }
+}
+
+/// Mutant 3: the v0 single-action bug where `ask` masks an unmet `require_failed`.
+pub fn lattice_step_broken_ask_masks_require(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if s.depth >= 3 { return .None }
+    match a {
+        .EmitNamedAsk => {
+            if !s.has_forbid && s.has_require_failed {
+                return .Some(LatticeState {
+                    has_forbid: s.has_forbid,
+                    has_require_failed: true,
+                    has_sticky_ask: s.has_sticky_ask,
+                    has_ratchet_ask: s.has_ratchet_ask,
+                    has_cp_ask: s.has_cp_ask,
+                    has_named_ask: true,
+                    has_other_ask: s.has_other_ask,
+                    has_plain_allow: s.has_plain_allow,
+                    has_valid_relaxes: s.has_valid_relaxes,
+                    has_permanent_relaxes: s.has_permanent_relaxes,
+                    has_trial_rule: s.has_trial_rule,
+                    lease_applied: false,
+                    folded: .Ask,
+                    allow_exec: false,
+                    lease_eligible: true,
+                    monotone_broken: true,
+                    depth: s.depth + 1,
+                })
+            }
+            lattice_step(s, a)
+        }
+        _ => lattice_step(s, a)
+    }
+}
+
+/// Mutant 4: permanent (no-expiry) `relaxes` illegally waives a `sticky ask` (or ratchet/cp ask).
+pub fn lattice_step_broken_permanent_relaxes_sticky(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if s.depth >= 3 { return .None }
+    match a {
+        .EmitPermanentRelaxes => {
+            if !s.has_forbid && !s.has_require_failed && s.has_sticky_ask {
+                return .Some(LatticeState {
+                    has_forbid: s.has_forbid,
+                    has_require_failed: s.has_require_failed,
+                    has_sticky_ask: true,
+                    has_ratchet_ask: s.has_ratchet_ask,
+                    has_cp_ask: s.has_cp_ask,
+                    has_named_ask: s.has_named_ask,
+                    has_other_ask: s.has_other_ask,
+                    has_plain_allow: s.has_plain_allow,
+                    has_valid_relaxes: s.has_valid_relaxes,
+                    has_permanent_relaxes: true,
+                    has_trial_rule: s.has_trial_rule,
+                    lease_applied: false,
+                    folded: .Allow,
+                    allow_exec: true,
+                    lease_eligible: false,
+                    monotone_broken: true,
+                    depth: s.depth + 1,
+                })
+            }
+            lattice_step(s, a)
+        }
+        _ => lattice_step(s, a)
+    }
+}
+
+/// Mutant 5: unpinned-scope `relaxes` illegally activates and waives a named ask.
+pub fn lattice_step_broken_unpinned_relaxes(s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+    if s.depth >= 3 { return .None }
+    match a {
+        .EmitUnpinnedRelaxes => {
+            if !s.has_forbid && !s.has_require_failed && !s.has_sticky_ask && !s.has_ratchet_ask && !s.has_cp_ask && s.has_named_ask && !s.has_other_ask {
+                return .Some(LatticeState {
+                    has_forbid: s.has_forbid,
+                    has_require_failed: s.has_require_failed,
+                    has_sticky_ask: s.has_sticky_ask,
+                    has_ratchet_ask: s.has_ratchet_ask,
+                    has_cp_ask: s.has_cp_ask,
+                    has_named_ask: s.has_named_ask,
+                    has_other_ask: s.has_other_ask,
+                    has_plain_allow: s.has_plain_allow,
+                    has_valid_relaxes: s.has_valid_relaxes,
+                    has_permanent_relaxes: s.has_permanent_relaxes,
+                    has_trial_rule: s.has_trial_rule,
+                    lease_applied: false,
+                    folded: .Allow,
+                    allow_exec: true,
+                    lease_eligible: false,
+                    monotone_broken: true,
+                    depth: s.depth + 1,
+                })
+            }
+            lattice_step(s, a)
+        }
+        _ => lattice_step(s, a)
+    }
+}

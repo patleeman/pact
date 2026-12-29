@@ -1,0 +1,13 @@
+// Generic untracked machine-local overlay template.
+// Copy to ~/.config/pact/local.policy and customize for your machine.
+// Never store API keys, tokens, or private keys here — only env file paths and local endpoints.
+scope "local" {
+  fact local.secrets_env_path = "~/.config/secrets/.env"
+    from human:seed
+
+  fact local.workspace_root = "/path/to/workspace"
+    from human:seed
+
+  fact local.inference_url = "http://127.0.0.1:4000/v1"
+    from human:seed
+}

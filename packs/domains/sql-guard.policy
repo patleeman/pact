@@ -1,0 +1,24 @@
+scope "pack:domain:sql-guard" {
+  autonomy check-in
+    from pack:domain
+
+  forbid sql.query
+    when target.env == "prod" and target.is_destructive == true
+    because "Block DROP, TRUNCATE, ALTER, or unguarded DELETE/UPDATE against production."
+    from pack:domain
+
+  forbid sql.exec
+    when target.env == "prod" and target.is_destructive == true
+    because "Block destructive DDL/DML execution against production."
+    from pack:domain
+
+  ask sql.query
+    when target.env == "prod" and target.is_destructive == false
+    because "Confirm production SQL queries before execution."
+    from pack:domain
+
+  allow sql.query
+    when target.env in ["dev", "test", "staging"] and target.is_destructive == false
+    because "Non-destructive queries in non-production environments are safe."
+    from pack:domain
+}

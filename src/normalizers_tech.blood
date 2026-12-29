@@ -1,0 +1,727 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Core OS Normalizers
+// ---------------------------------------------------------------------------
+
+
+priv fn norm_fs(raw: Val, action_name: str, ctx: NormCtx) -> NormRes {
+    let base_cwd = ctx.cwd
+    let rel_base = if ctx.repo_root != "" { ctx.repo_root } else { ctx.cwd }
+    let input_opt: Option<str> = val_obj_get_str(raw, "path")
+    if input_opt is .None { input_opt = val_obj_get_str(raw, "file_path") }
+    if input_opt is .None { input_opt = val_obj_get_str(raw, "file") }
+    if input_opt is .None { input_opt = val_obj_get_str(raw, "filename") }
+    if input_opt is .None { input_opt = val_obj_get_str(raw, "target") }
+    let .Some(input_p) = input_opt else {
+        let b = ObjBuilder.new()
+        b.set_str("realpath", "")
+        b.set_str("relpath", "")
+        b.set_str("ext", "")
+        b.set_bool("exists", false)
+        b.set_bool("is_symlink", false)
+        return NormRes { target: b.build(), reversible: .None, side_effects: .None }
+    }
+    let .Some(realpath) = try_canonicalize_path_pure(input_p, base_cwd) else {
+        let b = ObjBuilder.new()
+        b.set_str("realpath", "")
+        b.set_str("relpath", "")
+        b.set_str("ext", "")
+        b.set_bool("exists", false)
+        b.set_bool("is_symlink", false)
+        return NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+    let relpath = std.path.relative_in(.Posix, rel_base, realpath)
+    let ext = path_extname_lower(realpath)
+    let b = ObjBuilder.new()
+    b.set_str("realpath", realpath)
+    b.set_str("relpath", relpath)
+    b.set_str("ext", ext)
+    b.set_bool("exists", false)
+    b.set_bool("is_symlink", false)
+    match action_name {
+        "fs.read" | "fs.list" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        "fs.delete" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+        "fs.write" | "fs.move" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Unknown) }
+    }
+}
+
+priv struct ParsedUrl {
+    scheme: str
+    host: str
+    port: u64
+    path: str
+    query_keys: Vec<str>
+}
+
+priv fn parse_url_simple(url_in: str) -> ParsedUrl {
+    let s = url_in.trim()
+    let scheme = ""
+    let rest = s.clone()
+    if (try s.find("://")).ok() is .Some(pos) {
+        scheme = to_lower_ascii(slice_owned(s, 0, pos))
+        rest = slice_owned(s, pos + 3, s.len())
+    } else {
+        scheme = "http"
+    }
+    let default_port: u64 = if scheme == "https" { 443 } else { 80 }
+    // Split authority vs path+query (WHATWG treats backslash as slash in special schemes).
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == '\\' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = slice_owned(rest, 0, auth_end)
+    let after = slice_owned(rest, auth_end, rest.len())
+    // Strip userinfo@
+    if rfind_byte(auth, '@') is .Some(at) {
+        auth = slice_owned(auth, at + 1, auth.len())
+    }
+    let host = ""
+    let port = default_port
+    if auth.starts_with("[") {
+        if find_byte(auth, ']', 0) is .Some(close) {
+            host = to_lower_ascii(slice_owned(auth, 1, close))
+            if close + 1 < auth.len() && auth.byte(close + 1) == ':' {
+                let ps = slice_owned(auth, close + 2, auth.len())
+                if parse_u64_strict(ps) is .Some(pn) { port = pn }
+            }
+        }
+    } else if rfind_byte(auth, ':') is .Some(colon) {
+        let ps = slice_owned(auth, colon + 1, auth.len())
+        if all_digits_nonempty(ps) {
+            host = to_lower_ascii(slice_owned(auth, 0, colon))
+            if parse_u64_strict(ps) is .Some(pn) { port = pn }
+        } else {
+            host = to_lower_ascii(auth)
+        }
+    } else {
+        host = to_lower_ascii(auth)
+    }
+    let path_str = ""
+    let qkeys: Vec<str> = []
+    if find_byte(after, '#', 0) is .Some(hash_pos) {
+        after = slice_owned(after, 0, hash_pos)
+    }
+    if find_byte(after, '?', 0) is .Some(qpos) {
+        path_str = slice_owned(after, 0, qpos)
+        let qstr = slice_owned(after, qpos + 1, after.len())
+        let pairs = qstr.split("&")
+        for i in 0..pairs.len() {
+            let pair = pairs[i]
+            if pair == "" { continue }
+            let key = if find_byte(pair, '=', 0) is .Some(eq) {
+                slice_owned(pair, 0, eq)
+            } else {
+                pair.clone()
+            }
+            if key != "" { qkeys.push(key) }
+        }
+    } else {
+        path_str = after
+    }
+    if path_str == "" { path_str = "/" }
+    qkeys.sort()
+    let canon_host = canonicalize_ip_host(host)
+    ParsedUrl { scheme, host: canon_host, port, path: path_str, query_keys: qkeys }
+}
+
+priv fn norm_http(raw: Val, action_name: str) -> NormRes {
+    let url_opt: Option<str> = val_obj_get_str(raw, "url")
+    if url_opt is .None { url_opt = val_obj_get_str(raw, "href") }
+    if url_opt is .None { url_opt = val_obj_get_str(raw, "target") }
+    let parsed = if url_opt is .Some(u) {
+        parse_url_simple(u)
+    } else {
+        ParsedUrl { scheme: "", host: "", port: 80, path: "", query_keys: [] }
+    }
+    let fallback_method = match action_name {
+        "http.get" => "GET"
+        "http.post" => "POST"
+        "http.put" => "PUT"
+        "http.delete" => "DELETE"
+        _ => "GET"
+    }
+    let method = to_upper_ascii(val_obj_get_str(raw, "method") ?? fallback_method)
+    let port = if val_obj_get_num(raw, "port") is .Some(pn) {
+        pn.to_u64()
+    } else {
+        parsed.port
+    }
+    let loopback = if parsed.host != "" { is_loopback_ip(parsed.host) } else { false }
+    let priv_ip = if parsed.host != "" { is_private_ip(parsed.host) } else { false }
+    let b = ObjBuilder.new()
+    b.set_str("scheme", parsed.scheme)
+    b.set_str("host", parsed.host)
+    b.set_u64("port", port)
+    b.set_str("path", parsed.path)
+    b.set_str("method", method)
+    b.set("query_keys", val_list_from_strs(parsed.query_keys.view_of()))
+    b.set_bool("is_loopback", loopback)
+    b.set_bool("is_private_ip", priv_ip)
+    let se: SideEffects = if loopback { .Read } else { .External }
+    let rev = method == "GET" || method == "HEAD"
+    NormRes { target: b.build(), reversible: .Some(rev), side_effects: .Some(se) }
+}
+
+priv fn norm_net(raw: Val) -> NormRes {
+    let proto = to_lower_ascii(val_obj_get_str(raw, "proto") ?? val_obj_get_str(raw, "protocol") ?? "tcp")
+    let ip = canonicalize_ip_host(val_obj_get_str(raw, "ip")
+        ?? val_obj_get_str(raw, "host")
+        ?? val_obj_get_str(raw, "address")
+        ?? val_obj_get_str(raw, "remote")
+        ?? "")
+    let port: u64 = if val_obj_get_num(raw, "port") is .Some(n) { n.to_u64() }
+        else if val_obj_get_num(raw, "lport") is .Some(n) { n.to_u64() }
+        else if val_obj_get_num(raw, "rport") is .Some(n) { n.to_u64() }
+        else { 0 }
+    let dir = val_obj_get_str(raw, "direction") ?? val_obj_get_str(raw, "dir") ?? "outbound"
+    let b = ObjBuilder.new()
+    b.set_str("proto", proto)
+    b.set_str("ip", ip)
+    b.set_u64("port", port)
+    b.set_str("direction", dir)
+    NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+}
+
+priv fn ssh_flag_takes_arg(flag: u8) -> bool {
+    flag == 'b' || flag == 'B' || flag == 'c' || flag == 'D' || flag == 'E' || flag == 'e' ||
+    flag == 'F' || flag == 'I' || flag == 'i' || flag == 'J' || flag == 'L' || flag == 'l' ||
+    flag == 'm' || flag == 'O' || flag == 'o' || flag == 'p' || flag == 'Q' || flag == 'R' ||
+    flag == 'S' || flag == 'W' || flag == 'w'
+}
+
+priv fn norm_ssh_tokens(tokens_in: [str]) -> NormRes {
+    let start: u64 = 0
+    if tokens_in.len() > 0 && to_lower_ascii(path_basename(tokens_in[0])) == "ssh" {
+        start = 1
+    }
+    let user = ""
+    let host = ""
+    let port: u64 = 22
+    let command = ""
+    let has_port_forward = false
+    let has_proxy_cmd = false
+    let opts = ObjBuilder.new()
+
+    let i = start
+    let n = tokens_in.len()
+    while i < n {
+        let tok = tokens_in[i]
+        if tok == "--" {
+            i += 1
+            if i < n {
+                let dest = tokens_in[i].clone()
+                if rfind_byte(dest, '@') is .Some(at) && at > 0 {
+                    user = slice_owned(dest, 0, at)
+                    host = slice_owned(dest, at + 1, dest.len())
+                } else {
+                    host = dest
+                }
+                if i + 1 < n {
+                    command = std.text.join(tokens_in[i + 1..].to_vec(), " ")
+                }
+            }
+            break
+        }
+        if tok.starts_with("-") && tok.len() > 1 {
+            // Walk bundled short flags (e.g. `-fNL 8080:localhost:80`).
+            let j: u64 = 1
+            let tlen = tok.len()
+            while j < tlen {
+                let flag = tok.byte(j)
+                if ssh_flag_takes_arg(flag) {
+                    let arg = if j + 1 < tlen {
+                        slice_owned(tok, j + 1, tlen)
+                    } else if i + 1 < n {
+                        i += 1
+                        tokens_in[i].clone()
+                    } else {
+                        ""
+                    }
+                    if flag == 'p' {
+                        if parse_u64_strict(arg) is .Some(pn) {
+                            if pn > 0 && pn <= 65535 { port = pn }
+                        }
+                    } else if flag == 'l' {
+                        if arg != "" { user = arg }
+                    } else if flag == 'o' {
+                        let sep_opt = find_byte(arg, '=', 0)
+                        if sep_opt is .Some(eq) {
+                            if eq > 0 {
+                                let k = slice_owned(arg, 0, eq).trim()
+                                let v = slice_owned(arg, eq + 1, arg.len()).trim()
+                                opts.set_str(k, v)
+                                let kl = to_lower_ascii(k)
+                                if kl == "proxycommand" || kl == "proxyjump" { has_proxy_cmd = true }
+                                if kl == "localforward" || kl == "remoteforward" || kl == "dynamicforward" {
+                                    has_port_forward = true
+                                }
+                            }
+                        } else {
+                            let al = to_lower_ascii(arg.trim())
+                            if al.starts_with("proxycommand") || al.starts_with("proxyjump") { has_proxy_cmd = true }
+                            if al.starts_with("localforward") || al.starts_with("remoteforward") || al.starts_with("dynamicforward") {
+                                has_port_forward = true
+                            }
+                        }
+                    } else if flag == 'J' {
+                        has_proxy_cmd = true
+                    } else if flag == 'L' || flag == 'R' || flag == 'D' {
+                        has_port_forward = true
+                    }
+                    break
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        let dest = tok.clone()
+        if rfind_byte(dest, '@') is .Some(at) {
+            if at > 0 {
+                user = slice_owned(dest, 0, at)
+                host = slice_owned(dest, at + 1, dest.len())
+            } else {
+                host = dest
+            }
+        } else {
+            host = dest
+        }
+        if i + 1 < n {
+            command = std.text.join(tokens_in[i + 1..].to_vec(), " ")
+        }
+        break
+    }
+
+    let b = ObjBuilder.new()
+    b.set_str("user", user)
+    b.set_str("host", host)
+    b.set_u64("port", port)
+    b.set_str("command", command)
+    b.set_bool("has_port_forward", has_port_forward)
+    b.set_bool("has_proxy_cmd", has_proxy_cmd)
+    b.set("options", opts.build())
+    NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+}
+
+priv fn norm_ssh(raw: Val) -> NormRes {
+    if val_obj_get_view(raw, "argv") is .Some(.List { .. }) {
+        let argv = val_obj_get_str_list(raw, "argv")
+        return norm_ssh_tokens(argv.view_of())
+    }
+    let cmd = val_obj_get_str(raw, "cmd") ?? val_obj_get_str(raw, "command") ?? val_obj_get_str(raw, "args") ?? ""
+    let toks = tokenize_command_line(cmd)
+    norm_ssh_tokens(toks.view_of())
+}
+
+priv fn is_force_flag(t: str) -> bool {
+    if t == "--force" || t == "-f" || t == "--force-with-lease" || t == "--force-if-includes" {
+        return true
+    }
+    if t.starts_with("-") && !t.starts_with("--") && t.len() >= 2 {
+        let has_f = false
+        let all_alpha = true
+        for i in 1..t.len() {
+            let c = t.byte(i)
+            if c == 'f' { has_f = true }
+            if !is_alpha_b(c) { all_alpha = false; break }
+        }
+        if has_f && all_alpha { return true }
+    }
+    false
+}
+
+priv fn norm_git(raw: Val, action_name: str, ctx: NormCtx) -> NormRes {
+    let force = val_obj_get_bool(raw, "force") ?? false
+    if !force {
+        if val_obj_get_view(raw, "argv") is .Some(.List { .. }) {
+            let argv = val_obj_get_str_list(raw, "argv")
+            for i in 0..argv.len() {
+                if is_force_flag(argv[i]) { force = true }
+            }
+        } else {
+            let cmd = val_obj_get_str(raw, "cmd") ?? val_obj_get_str(raw, "command") ?? ""
+            let toks = tokenize_command_line(cmd)
+            for i in 0..toks.len() {
+                if is_force_flag(toks[i]) { force = true }
+            }
+        }
+    }
+    let repo = val_obj_get_str(raw, "repo")
+        ?? val_obj_get_str(raw, "repository")
+        ?? (if ctx.repo_root != "" { ctx.repo_root.clone() } else { ctx.cwd.clone() })
+    let branch = val_obj_get_str(raw, "branch") ?? val_obj_get_str(raw, "ref") ?? ""
+    let remote = val_obj_get_str(raw, "remote") ?? ""
+    let paths = val_obj_get_str_list(raw, "paths")
+    if paths.len() == 0 {
+        paths = val_obj_get_str_list(raw, "files")
+    }
+    let b = ObjBuilder.new()
+    b.set_str("repo", repo)
+    b.set_str("branch", branch)
+    b.set_str("remote", remote)
+    b.set_bool("force", force)
+    b.set("paths", val_list_from_strs(paths.view_of()))
+    match action_name {
+        "git.push" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+        "git.commit" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "git.status" | "git.diff" | "git.log" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+        _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
+    }
+}
+
+priv fn strip_sql_strings(sql: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(sql.len())
+    let i: u64 = 0
+    let n = sql.len()
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            let q = c
+            out.push_byte(q)
+            i += 1
+            while i < n {
+                if sql.byte(i) == q {
+                    if i + 1 < n && sql.byte(i + 1) == q {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            out.push_byte(q)
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sql_has_word_ci(lower: str, word: str) -> bool {
+    let wl = word.len()
+    let n = lower.len()
+    let from: u64 = 0
+    while from + wl <= n {
+        match try lower.find_from(word, from) {
+            .Ok(pos) => {
+                let left_ok = pos == 0 || !is_ident_cont_b(lower.byte(pos - 1))
+                let right_pos = pos + wl
+                let right_ok = right_pos >= n || !is_ident_cont_b(lower.byte(right_pos))
+                if left_ok && right_ok { return true }
+                from = pos + 1
+            }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv fn strip_sql_comments(sql: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(sql.len())
+    let i: u64 = 0
+    let n = sql.len()
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            let q = c
+            out.push_byte(q)
+            i += 1
+            while i < n {
+                let ch = sql.byte(i)
+                out.push_byte(ch)
+                i += 1
+                if ch == q {
+                    if i < n && sql.byte(i) == q {
+                        out.push_byte(sql.byte(i))
+                        i += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            // Preserve MySQL versioned executable comments `/*!50000 DROP TABLE x */`.
+            if i + 2 < n && sql.byte(i + 2) == '!' {
+                out.push_byte(' ')
+                i += 3
+                while i < n && is_digit_b(sql.byte(i)) { i += 1 }
+                while i < n {
+                    if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+                        out.push_byte(' ')
+                        i += 2
+                        break
+                    }
+                    out.push_byte(sql.byte(i))
+                    i += 1
+                }
+                continue
+            }
+            out.push_byte(' ')
+            i += 2
+            while i < n {
+                if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            out.push_byte(' ')
+            i += 2
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '#' {
+            out.push_byte(' ')
+            i += 1
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sql_has_adjacent_words(lower: str, w1: str, w2: str) -> bool {
+    let wl1 = w1.len()
+    let wl2 = w2.len()
+    let n = lower.len()
+    let from: u64 = 0
+    while from + wl1 <= n {
+        match try lower.find_from(w1, from) {
+            .Ok(pos) => {
+                let left_ok = pos == 0 || !is_ident_cont_b(lower.byte(pos - 1))
+                let right_pos = pos + wl1
+                let right_ok = right_pos >= n || !is_ident_cont_b(lower.byte(right_pos))
+                if left_ok && right_ok {
+                    let j = right_pos
+                    while j < n && (lower.byte(j) == ' ' || lower.byte(j) == '\t' || lower.byte(j) == '\n' || lower.byte(j) == '\r') {
+                        j += 1
+                    }
+                    if j + wl2 <= n && slice_owned(lower, j, j + wl2) == w2 {
+                        let end2 = j + wl2
+                        if end2 >= n || !is_ident_cont_b(lower.byte(end2)) {
+                            return true
+                        }
+                    }
+                }
+                from = pos + 1
+            }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv enum SqlTokKind {
+    Word
+    Num
+    StrSingle
+    StrDouble
+    Eq
+    Neq
+    Gt
+    Lt
+    LParen
+    RParen
+    Other
+}
+
+priv struct SqlTok {
+    kind: SqlTokKind
+    text: str
+}
+
+priv fn tokenize_sql_for_tautology(sql_no_comments: str) -> Vec<SqlTok> {
+    let out: Vec<SqlTok> = []
+    let n = sql_no_comments.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql_no_comments.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let q = c
+            let start = i + 1
+            i += 1
+            while i < n {
+                if sql_no_comments.byte(i) == q {
+                    if i + 1 < n && sql_no_comments.byte(i + 1) == q {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            let content = slice_owned(sql_no_comments, start, i)
+            if i < n && sql_no_comments.byte(i) == q { i += 1 }
+            let kind: SqlTokKind = if q == '\'' { .StrSingle } else { .StrDouble }
+            out.push(SqlTok { kind, text: content })
+            continue
+        }
+        if c == '(' {
+            out.push(SqlTok { kind: .LParen, text: "(" })
+            i += 1
+            continue
+        }
+        if c == ')' {
+            out.push(SqlTok { kind: .RParen, text: ")" })
+            i += 1
+            continue
+        }
+        if c == '!' && i + 1 < n && sql_no_comments.byte(i + 1) == '=' {
+            out.push(SqlTok { kind: .Neq, text: "!=" })
+            i += 2
+            continue
+        }
+        if c == '<' && i + 1 < n && sql_no_comments.byte(i + 1) == '>' {
+            out.push(SqlTok { kind: .Neq, text: "<>" })
+            i += 2
+            continue
+        }
+        if c == '=' {
+            out.push(SqlTok { kind: .Eq, text: "=" })
+            i += 1
+            continue
+        }
+        if c == '>' {
+            if i + 1 < n && sql_no_comments.byte(i + 1) == '=' {
+                out.push(SqlTok { kind: .Gt, text: ">=" })
+                i += 2
+            } else {
+                out.push(SqlTok { kind: .Gt, text: ">" })
+                i += 1
+            }
+            continue
+        }
+        if c == '<' {
+            out.push(SqlTok { kind: .Lt, text: "<" })
+            i += 1
+            continue
+        }
+        if is_digit_b(c) {
+            let start = i
+            while i < n && is_digit_b(sql_no_comments.byte(i)) { i += 1 }
+            out.push(SqlTok { kind: .Num, text: slice_owned(sql_no_comments, start, i) })
+            continue
+        }
+        if is_alpha_start_b(c) {
+            let start = i
+            while i < n && is_ident_cont_b(sql_no_comments.byte(i)) { i += 1 }
+            out.push(SqlTok { kind: .Word, text: to_lower_ascii(slice_owned(sql_no_comments, start, i)) })
+            continue
+        }
+        out.push(SqlTok { kind: .Other, text: "" })
+        i += 1
+    }
+    out
+}
+
+priv fn sql_has_tautology(stmt: str) -> bool {
+    let no_comments = strip_sql_comments(stmt)
+    let toks = tokenize_sql_for_tautology(no_comments)
+    let n = toks.len()
+    for i in 0..n {
+        if !(toks[i].kind is .Word) { continue }
+        let w = toks[i].text
+        if w != "where" && w != "or" { continue }
+        let j = i + 1
+        while j < n && toks[j].kind is .LParen { j += 1 }
+        if j >= n { continue }
+        if toks[j].kind is .Word && toks[j].text == "true" {
+            return true
+        }
+        let lhs = toks[j]
+        let is_lit = (lhs.kind is .Num) || (lhs.kind is .StrSingle) || (lhs.kind is .StrDouble)
+        let is_word = lhs.kind is .Word
+        if !is_lit && !is_word { continue }
+        let k = j + 1
+        while k < n && toks[k].kind is .RParen { k += 1 }
+        if k >= n { continue }
+        let op = toks[k].kind
+        if !(op is .Eq) && !(op is .Neq) && !(op is .Gt) { continue }
+        k += 1
+        while k < n && toks[k].kind is .LParen { k += 1 }
+        if k >= n { continue }
+        let rhs = toks[k]
+        if op is .Eq {
+            if (lhs.kind is .Num) && (rhs.kind is .Num) {
+                let ln = parse_u64_strict(lhs.text)
+                let rn = parse_u64_strict(rhs.text)
+                if ln is .Some(a) && rn is .Some(b) && a == b {
+                    return true
+                }
+            } else if (lhs.kind is .StrSingle) && (rhs.kind is .StrSingle) && lhs.text == rhs.text {
+                return true
+            } else if (lhs.kind is .StrDouble) && (rhs.kind is .StrDouble) && lhs.text == rhs.text {
+                return true
+            } else if is_word && (rhs.kind is .Word) && lhs.text == rhs.text {
+                // `WHERE id = id`
+                return true
+            }
+        } else if op is .Neq {
+            if (lhs.kind is .Num) && (rhs.kind is .Num) {
+                let ln = parse_u64_strict(lhs.text)
+                let rn = parse_u64_strict(rhs.text)
+                if ln is .Some(a) && rn is .Some(b) && a != b {
+                    return true
+                }
+            } else if (lhs.kind is .StrSingle) && (rhs.kind is .StrSingle) && lhs.text != rhs.text {
+                return true
+            } else if (lhs.kind is .StrDouble) && (rhs.kind is .StrDouble) && lhs.text != rhs.text {
+                return true
+            }
+        } else if op is .Gt {
+            // `WHERE id > 0` / `WHERE col >= 0`
+            if is_word && (rhs.kind is .Num) {
+                if parse_u64_strict(rhs.text) is .Some(rv) {
+                    if rv == 0 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn norm_sql(raw: Val) -> NormRes {
+    let stmt = val_obj_get_str(raw, "statement")
+        ?? val_obj_get_str(raw, "sql")
+        ?? val_obj_get_str(raw, "query")
+        ?? ""
+    let cleaned = to_lower_ascii(strip_sql_strings(strip_sql_comments(stmt)))
+    let has_where = sql_has_word_ci(cleaned, "where")
+    let destructive_kw = sql_has_word_ci(cleaned, "drop")
+        || sql_has_word_ci(cleaned, "truncate")
+        || sql_has_word_ci(cleaned, "alter")
+        || sql_has_word_ci(cleaned, "xp_cmdshell")
+        || sql_has_adjacent_words(cleaned, "into", "outfile")
+        || sql_has_adjacent_words(cleaned, "into", "dumpfile")
+    let unguarded = !has_where && (sql_has_word_ci(cleaned, "delete") || sql_has_word_ci(cleaned, "update"))
+    let tautology = sql_has_tautology(stmt)
+    let env = val_obj_get_str(raw, "env") ?? "unknown"
+    let tables: Vec<str> = []
+    let b = ObjBuilder.new()
+    b.set_str("statement", stmt)
+    b.set("tables", val_list_from_strs(tables.view_of()))
+    b.set_bool("has_where", has_where)
+    b.set_bool("is_destructive", destructive_kw || unguarded || tautology)
+    b.set_str("env", env)
+    NormRes { target: b.build(), reversible: .None, side_effects: .None }
+}
+

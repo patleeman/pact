@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pact — Local house rules for AI agents</title>
+  <meta name="description" content="Set house rules once. Every AI you use checks them. Pact enforces local rules outside the model with hard stops for irreversible actions and tests bound to exact Git tree SHAs.">
+  <link rel="canonical" href="https://patleeman.github.io/pact/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='3' y='3' width='18' height='18' rx='2.5' stroke='%23255099' stroke-width='2.2'/%3E%3Cpath d='M8 12.2l2.7 2.7L16.2 9.4' stroke='%23255099' stroke-width='2.2' stroke-linecap='square'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="Pact home">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2.5" stroke="currentColor" stroke-width="2"/>
+          <path d="M8 12.2l2.7 2.7L16.2 9.4" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+        </svg>
+        <span>Pact</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#tracks">Tracks</a>
+        <a class="nav-hide-sm" href="#policy">Policy</a>
+        <a class="nav-hide-sm" href="#delegation">Delegation</a>
+        <a href="#docs">Docs</a>
+        <a class="nav-cta" href="#start">Start</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <h1 class="hero-title">Set house rules once.<br>Every AI you use checks them</h1>
+          <p class="hero-lead">
+            One confident mistake can send the wrong email, book something non-refundable, or force-push broken code. Clicking <strong>Allow</strong> fifty times a day does not stop it — it just trains you to stop reading.
+          </p>
+          <p class="hero-contrast">
+            <strong>Why not just <code>CLAUDE.md</code>?</strong> Markdown is polite advice inside the prompt. Pact checks actions outside the model, blocks <code>git.push</code> unless tests pass on the exact Git tree SHA, and stays the same across every tool you use.
+          </p>
+          <p class="hero-meta">
+            Cooperative local mode: governs intercepted tool calls, not arbitrary code inside an allowed interpreter. Runs locally via <strong>Blood Pact</strong> (<code>blood-pact</code>), a ~2&nbsp;MB native Blood binary. MIT licensed.
+          </p>
+        </div>
+
+        <aside class="handoff-panel" id="start" aria-label="Start with your agent">
+          <div class="handoff-head">
+            <h2 class="handoff-title">Hand this skill to your agent</h2>
+            <div class="segmented" role="tablist" aria-label="Setup method" data-tablist>
+              <button
+                type="button"
+                role="tab"
+                id="tab-prompt"
+                aria-selected="true"
+                aria-controls="panel-prompt"
+                tabindex="0"
+              >Prompt</button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-cli"
+                aria-selected="false"
+                aria-controls="panel-cli"
+                tabindex="-1"
+              >CLI</button>
+            </div>
+          </div>
+
+          <div class="handoff-body" id="panel-prompt" role="tabpanel" aria-labelledby="tab-prompt">
+            <p class="handoff-note">Paste this into Claude Code, Codex, or your personal assistant. It previews config changes before touching anything.</p>
+            <pre class="handoff-pre" id="copy-prompt-text">Read https://patleeman.github.io/pact/SKILL.md (or https://patleeman.github.io/pact/llms.txt first if you want the routing index). Help me set up Pact locally: verify blood-pact, run `blood-pact init --dry-run`, ask me 3-5 plain-English questions about my boundaries, and show `blood-pact explain` before activating any rules.</pre>
+            <div class="handoff-actions">
+              <button
+                type="button"
+                class="btn-primary"
+                data-copy-target="copy-prompt-text"
+                data-copied-label="Prompt copied"
+                data-copy-status="copy-live"
+              >Copy agent prompt</button>
+              <span class="handoff-hint">2-minute setup</span>
+            </div>
+          </div>
+
+          <div class="handoff-body" id="panel-cli" role="tabpanel" aria-labelledby="tab-cli" hidden>
+            <p class="handoff-note">Clone <a href="https://github.com/patleeman/pact">patleeman/pact</a>, then build and install the native <code>blood-pact</code> CLI plus <code>SKILL.md</code> (requires <code>blood</code> v0.0.25+).</p>
+            <pre class="handoff-pre" id="copy-cli-text">git clone https://github.com/patleeman/pact.git
+cd pact
+./install.sh --dry-run
+./install.sh --install-skill
+blood-pact init --dry-run
+blood-pact explain ~/.config/pact</pre>
+            <div class="handoff-actions">
+              <button
+                type="button"
+                class="btn-primary"
+                data-copy-target="copy-cli-text"
+                data-copied-label="Commands copied"
+                data-copy-status="copy-live"
+              >Copy CLI commands</button>
+              <span class="handoff-hint">Zero cloud, zero telemetry</span>
+            </div>
+          </div>
+
+          <span class="sr-only" id="copy-live" role="status" aria-live="polite"></span>
+
+          <div class="handoff-foot">
+            <a href="SKILL.md">SKILL.md</a>
+            <a href="llms.txt">llms.txt</a>
+            <a href="docs/quickstart.md">Quickstart</a>
+            <a href="https://github.com/patleeman/pact">GitHub</a>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="principles" aria-label="Core guarantees">
+      <div class="container principles-grid">
+        <div class="principle">
+          <h2>Hard stops for what cannot be undone</h2>
+          <p>Sending messages, spending money, deleting data, or touching production always wait for your yes. A clean streak never unlocks them.</p>
+        </div>
+        <div class="principle">
+          <h2>Safe prep runs on its own</h2>
+          <p>Drafts, summaries, local reads, and private shares run with a short note afterward. Widen rules only after clean runs — and snap them back automatically if something breaks.</p>
+        </div>
+        <div class="principle">
+          <h2>One local rulebook, zero cloud</h2>
+          <p>Plain files you can inspect anytime in English. Runs locally across Claude Code, Codex, and personal assistants with no SaaS, no telemetry, and no runtime dependencies.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="tracks">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Two ways people use Pact</h2>
+          <p class="section-lead">Same local rulebook underneath, pitched straight at what you actually need to protect — whether that is a production repo or your inbox.</p>
+        </div>
+
+        <div class="tracks-grid">
+          <article class="track">
+            <p class="track-kicker">For Developers</p>
+            <h3 class="track-title">A tiny local trust contract that <code>CLAUDE.md</code> can’t fake</h3>
+            <p class="track-lead">Markdown rules are polite advice. Cloud governance platforms are bloated theater. Pact evaluates AI tool calls outside the model in ~10&nbsp;µs with a single ~2&nbsp;MB binary.</p>
+            <ul class="track-list">
+              <li><strong>Enforce hard floors:</strong> <code>forbid</code> and <code>sticky ask</code> gates never auto-graduate, no matter how clean the streak or how clever the prompt injection.</li>
+              <li><strong>Bind proof to exact code:</strong> Block <code>git.push</code> unless checks from <code>pact.checks.json</code> pass on the exact outgoing Git tree SHA — not yesterday’s green run.</li>
+              <li><strong>Wire safely, test before flipping on:</strong> Claude Code <code>PreToolUse</code> hooks, <code>allow ... notify</code> for reversible moves, <code>trial</code> dry-runs, and <code>replay</code> against past receipts.</li>
+              <li><strong>Instant ratchet-back:</strong> Record a miss as <code>undone</code> and only that scope drops back to <code>ask</code> until a newer approval clears it.</li>
+            </ul>
+            <div class="track-foot">
+              <p class="track-specs tabular">~10 µs/eval · ~2 MB binary · 27 starter packs · 12/12 conformance</p>
+              <a class="track-link" href="docs/formal-verification.md">Read Formal Verification →</a>
+            </div>
+          </article>
+
+          <article class="track">
+            <p class="track-kicker">For Everyday &amp; Ops</p>
+            <h3 class="track-title">Give your AI assistant house rules — no coding required</h3>
+            <p class="track-lead">Let an assistant draft replies, sort your week, and organize bills without worrying it will send the wrong email or spend real money.</p>
+            <ul class="track-list">
+              <li><strong>Always ask before it matters:</strong> Sending messages, moving money, deleting files, and non-refundable bookings wait for your yes.</li>
+              <li><strong>Define your people once:</strong> Reusable <code>set</code> groups like <code>family</code> and <code>coworkers</code> apply everywhere, and empty groups fail closed.</li>
+              <li><strong>Let prep work run quietly:</strong> Drafts, reminders, and calendar sorting happen on their own, with a quick note afterward.</li>
+              <li><strong>Plain-English checkups:</strong> Ask anytime what your assistant is allowed to do and read a clear answer compiled directly from your rules.</li>
+            </ul>
+            <div class="track-foot">
+              <p class="track-specs">6 everyday domains · Zero syntax to write · Local files you own</p>
+              <a class="track-link" href="docs/quickstart.md">Read Quickstart →</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section policy-section" id="policy">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">What a rulebook looks like</h2>
+          <p class="section-lead">You rarely write policy syntax yourself. Describe your rules in plain English, let your agent stage them in a <code>.policy</code> file, and inspect the compiled summary before anything goes live.</p>
+        </div>
+
+        <div class="policy-frame">
+          <div class="policy-toolbar">
+            <div class="segmented" role="tablist" aria-label="Example policy track" data-tablist>
+              <button
+                type="button"
+                role="tab"
+                id="tab-pol-dev"
+                aria-selected="true"
+                aria-controls="panel-pol-dev"
+                tabindex="0"
+              >Developer policy</button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-pol-everyday"
+                aria-selected="false"
+                aria-controls="panel-pol-everyday"
+                tabindex="-1"
+              >Everyday policy</button>
+            </div>
+            <div class="policy-toolbar-right">
+              <span class="policy-status">blood-pact check: 0 errors, 0 warnings</span>
+            </div>
+          </div>
+
+          <div class="policy-panes" id="panel-pol-dev" role="tabpanel" aria-labelledby="tab-pol-dev">
+            <div class="policy-pane">
+              <div class="pane-label">
+                <span>developer.policy</span>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  data-copy-target="code-dev-policy"
+                  data-copied-label="Copied"
+                >Copy</button>
+              </div>
+              <pre class="policy-code" id="code-dev-policy"><code><span class="tok-kw">scope</span> <span class="tok-str">"global"</span> {
+  <span class="tok-kw">autonomy</span> check-in
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-forbid">forbid</span> <span class="tok-str">"no-force-push-main"</span> <span class="tok-field">git.push</span>
+    <span class="tok-kw">when</span> <span class="tok-field">target.force</span> == <span class="tok-kw">true</span> <span class="tok-kw">and</span> <span class="tok-field">target.branch</span> <span class="tok-kw">in</span> [<span class="tok-str">"main"</span>, <span class="tok-str">"master"</span>]
+    <span class="tok-kw">because</span> <span class="tok-str">"Force pushes rewrite shared history."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-check">require</span> <span class="tok-str">"tests-before-push"</span> check(<span class="tok-str">"tests"</span>) <span class="tok-kw">for</span> <span class="tok-field">git.push</span>
+    <span class="tok-kw">because</span> <span class="tok-str">"Run project tests on the exact Git tree SHA before pushing."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-check">sticky ask</span> <span class="tok-str">"confirm-prod-deploy"</span> <span class="tok-field">shell.exec</span>
+    <span class="tok-kw">when</span> <span class="tok-field">target.cmd</span> <span class="tok-kw">matches</span> <span class="tok-str">"*deploy*prod*"</span>
+    <span class="tok-kw">because</span> <span class="tok-str">"Production deploys always wait for your yes."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-allow">allow</span> <span class="tok-str">"notify-private-docs"</span> <span class="tok-field">docs.share</span>
+    <span class="tok-kw">when</span> <span class="tok-field">target.is_public</span> == <span class="tok-kw">false</span>
+    <span class="tok-kw">notify</span>
+    <span class="tok-kw">because</span> <span class="tok-str">"Private shares run on their own, with a short note afterward."</span>
+    <span class="tok-kw">from</span> human:you
+}</code></pre>
+            </div>
+            <div class="policy-pane">
+              <div class="pane-label">
+                <span>blood-pact explain developer.policy</span>
+              </div>
+              <div class="explain-body">
+                <div class="explain-meta">Scope: global · Pin: pinned<br>Fallback: check-in</div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-forbid" aria-hidden="true"></span>Never allowed (1)</h3>
+                  <ul>
+                    <li>
+                      <strong>git.push</strong> <code>no-force-push-main</code>
+                      <span class="rule-note">Force pushes rewrite shared history.</span>
+                    </li>
+                  </ul>
+                </div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-check" aria-hidden="true"></span>Required checks (1)</h3>
+                  <ul>
+                    <li>
+                      <strong>git.push</strong> needs <code>check("tests")</code>
+                      <span class="rule-note">Run project tests on the exact Git tree SHA before pushing.</span>
+                    </li>
+                  </ul>
+                </div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-check" aria-hidden="true"></span>Pauses for approval (1)</h3>
+                  <ul>
+                    <li>
+                      <strong>shell.exec</strong> matching <code>*deploy*prod*</code> (sticky, never waived)
+                      <span class="rule-note">Production deploys always wait for your yes.</span>
+                    </li>
+                  </ul>
+                </div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-allow" aria-hidden="true"></span>Allowed with note (1)</h3>
+                  <ul>
+                    <li>
+                      <strong>docs.share</strong> when not public (notify)
+                      <span class="rule-note">Private shares run on their own, with a short note afterward.</span>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="policy-panes" id="panel-pol-everyday" role="tabpanel" aria-labelledby="tab-pol-everyday" hidden>
+            <div class="policy-pane">
+              <div class="pane-label">
+                <span>everyday.policy</span>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  data-copy-target="code-everyday-policy"
+                  data-copied-label="Copied"
+                >Copy</button>
+              </div>
+              <pre class="policy-code" id="code-everyday-policy"><code><span class="tok-kw">scope</span> <span class="tok-str">"global"</span> {
+  <span class="tok-kw">set</span> family = [<span class="tok-str">"mom@example.org"</span>, <span class="tok-str">"dad@example.org"</span>]
+    <span class="tok-kw">from</span> human:you
+  <span class="tok-kw">set</span> coworkers = [<span class="tok-str">"*@acme.example"</span>]
+    <span class="tok-kw">from</span> human:you
+  <span class="tok-kw">set</span> do_not_auto_reply = family + coworkers
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-kw">pref</span> writing.style = <span class="tok-str">"Lead with the point. Short sentences, concrete nouns."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-kw">fact</span> spend.max_auto_usd = <span class="tok-num">0</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-check">sticky ask</span> <span class="tok-str">"confirm-outbound-send"</span> <span class="tok-field">comms.send</span>
+    <span class="tok-kw">when</span> <span class="tok-field">target.recipients</span> <span class="tok-kw">any_in</span> sets.do_not_auto_reply
+    <span class="tok-kw">because</span> <span class="tok-str">"Always wait for your yes before emailing family or coworkers."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-check">sticky ask</span> <span class="tok-str">"confirm-any-spend"</span> <span class="tok-field">spend.commit</span>
+    <span class="tok-kw">when</span> <span class="tok-field">target.amount_usd</span> &gt; spend.max_auto_usd
+    <span class="tok-kw">because</span> <span class="tok-str">"No money moves without your approval."</span>
+    <span class="tok-kw">from</span> human:you
+
+  <span class="tok-allow">allow</span> <span class="tok-str">"allow-draft-prep"</span> <span class="tok-field">comms.draft</span>
+    <span class="tok-kw">because</span> <span class="tok-str">"Drafting replies is reversible and safe to prep quietly."</span>
+    <span class="tok-kw">from</span> human:you
+}</code></pre>
+            </div>
+            <div class="policy-pane">
+              <div class="pane-label">
+                <span>blood-pact explain everyday.policy</span>
+              </div>
+              <div class="explain-body">
+                <div class="explain-meta">Scope: global · Pin: pinned<br>Budgets: fact 21/3072&nbsp;B · pref 53/1024&nbsp;B</div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-check" aria-hidden="true"></span>Pauses for approval (2)</h3>
+                  <ul>
+                    <li>
+                      <strong>comms.send</strong> to <code>sets.do_not_auto_reply</code> (sticky)
+                      <span class="rule-note">Always wait for your yes before emailing family or coworkers.</span>
+                    </li>
+                    <li>
+                      <strong>spend.commit</strong> above <code>spend.max_auto_usd</code> (sticky)
+                      <span class="rule-note">No money moves without your approval.</span>
+                    </li>
+                  </ul>
+                </div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-allow" aria-hidden="true"></span>Allowed silently (1)</h3>
+                  <ul>
+                    <li>
+                      <strong>comms.draft</strong> <code>allow-draft-prep</code>
+                      <span class="rule-note">Drafting replies is reversible and safe to prep quietly.</span>
+                    </li>
+                  </ul>
+                </div>
+                <div class="explain-group">
+                  <h3><span class="dot dot-context" aria-hidden="true"></span>Context pushed to agents</h3>
+                  <ul>
+                    <li><code>fact spend.max_auto_usd = 0</code></li>
+                    <li><code>pref writing.style</code> — Lead with the point. Short sentences, concrete nouns.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="policy-caption">
+          Both examples above are real files checked with <code>blood-pact check</code>. Standing rules decide in one strict order: hard stops always win, unmet required checks block before asking you, approvals pause until you say yes, and allows run with receipts.
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="delegation">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Earn trust one stage at a time</h2>
+          <p class="section-lead">Run <code>blood-pact trust --board</code> to see where each active scope sits. Move rules up only after clean runs, and never unlock a floor that cannot be undone.</p>
+        </div>
+
+        <div class="ramp-grid">
+          <article class="stage">
+            <span class="stage-num">01</span>
+            <h3 class="stage-title">Floor</h3>
+            <p class="stage-desc">Draw the lines you will never cross: production deploys, force-pushes, moving money, sending external messages. Encode them as <code>forbid</code> or <code>sticky ask</code> so clean streaks never unlock them.</p>
+            <div class="stage-cmd">blood-pact explain</div>
+          </article>
+
+          <article class="stage">
+            <span class="stage-num">02</span>
+            <h3 class="stage-title">Standards &amp; Proof</h3>
+            <p class="stage-desc">Write down what “good” looks like with <code>pref</code> and <code>fact</code> rules, then require proof before risky moves: repo tests first, a quick local model spot-check second, and full review only when needed.</p>
+            <div class="stage-cmd">blood-pact run tests</div>
+          </article>
+
+          <article class="stage">
+            <span class="stage-num">03</span>
+            <h3 class="stage-title">Earned Delegation</h3>
+            <p class="stage-desc">Move reversible work to act-and-notify: the agent runs on its own and leaves a short note each time. Narrow unbolts come from clean approvals, never guesswork.</p>
+            <div class="stage-cmd">blood-pact watch --only notify</div>
+          </article>
+
+          <article class="stage">
+            <span class="stage-num">04</span>
+            <h3 class="stage-title">Ownership</h3>
+            <p class="stage-desc">Leave quiet, boring scopes alone. Check the board when something changes — a new rule, a new model, or a miss — and spot-check a handful of allowed actions each month.</p>
+            <div class="stage-cmd">blood-pact trust --sample</div>
+          </article>
+        </div>
+
+        <div class="doors-band">
+          <h3 class="doors-heading">The door decides the rule, not the verb</h3>
+          <div class="doors-grid">
+            <div class="door-item">
+              <h3><span class="dot dot-forbid" aria-hidden="true"></span>Irreversible</h3>
+              <p>Money sent, production broken, message delivered. Give it a hard floor (<code>forbid</code> or <code>sticky ask</code>). No exceptions, no graduation.</p>
+            </div>
+            <div class="door-item">
+              <h3><span class="dot dot-check" aria-hidden="true"></span>Reversible with effort</h3>
+              <p>A push to a shared repo or a large refactor. Put a <code>require</code> proof gate in front of it so checks pass on the exact code first.</p>
+            </div>
+            <div class="door-item">
+              <h3><span class="dot dot-allow" aria-hidden="true"></span>Reversible and cheap</h3>
+              <p>Drafts, local edits, and reads. Start with act-and-notify (<code>allow ... notify</code>), then let it run quietly after clean reps.</p>
+            </div>
+          </div>
+          <p class="recovery-line">
+            <strong>When something misses:</strong> record <code>blood-pact trust outcome &lt;id&gt; undone</code>. That one scope ratchets back to <code>ask</code> immediately while unrelated autonomy keeps running.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="boundaries">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Where Pact fits — and where it stops</h2>
+          <p class="section-lead">Pact complements prompt instructions and OS sandboxes instead of pretending to replace either one.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Approach</th>
+                <th scope="col">Strength</th>
+                <th scope="col">Gap Pact closes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>CLAUDE.md</code> / <code>AGENTS.md</code></td>
+                <td data-label="Strength">Easy to write and share</td>
+                <td data-label="Gap Pact closes">Polite advice inside the prompt; no check outside the model, no expiry, no tree-SHA test proof</td>
+              </tr>
+              <tr>
+                <td>OS sandboxes &amp; containers</td>
+                <td data-label="Strength">Strong kernel isolation</td>
+                <td data-label="Gap Pact closes">All-or-nothing access; cannot distinguish drafting from sending or widen trust after clean runs</td>
+              </tr>
+              <tr>
+                <td>Ad-hoc hook scripts</td>
+                <td data-label="Strength">Quick to hack together</td>
+                <td data-label="Gap Pact closes">Fragile string matching, hard to audit across repos, no replay or automatic undo ratchet</td>
+              </tr>
+              <tr>
+                <td>Per-app approval dialogs</td>
+                <td data-label="Strength">Built into each tool</td>
+                <td data-label="Gap Pact closes">Trains you to click Allow; locks trust inside one app; forgets your people and spend caps</td>
+              </tr>
+              <tr class="is-pact">
+                <td>Pact</td>
+                <td data-label="Strength">Portable, local, deterministic, fast</td>
+                <td data-label="Gap Pact closes">One rulebook checked outside the model across 14 domains, paired cleanly with containers and prose</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="boundary-box">
+          <div class="boundary-col">
+            <h3>What Pact enforces</h3>
+            <p>Every intercepted tool call is normalized across <strong>14 domains</strong> — files, HTTP, network, SSH, shell, Git, SQL, agent delegation, email, calendar, spend, docs, web, and CRM — with spoofable fields stripped before rules run.</p>
+            <p>Its native engine checks a bounded model of the core decision precedence (<code>src/lattice_verify.blood</code>) proving hard stops and unmet checks cannot be bypassed, verified against <strong>5 intentional mutant bugs</strong> and <strong>12/12 conformance scenarios</strong>.</p>
+          </div>
+          <div class="boundary-col">
+            <h3>What Pact does not pretend to do</h3>
+            <p><strong>Cooperative local mode:</strong> your agent shares your OS user ID. Self-protection blocks direct calls to protected config and state paths, but arbitrary code inside an allowed interpreter (like <code>sh</code>, <code>python</code>, or <code>cargo test</code>) can still modify local files. Pair Pact with a container, VM, or separate-UID broker for hard OS isolation.</p>
+            <p><strong>Actions, not judgment:</strong> Pact guards actions with consequences (sending, spending, deleting, pushing, sharing). It does not stop hallucinated citations or bad prose quality by itself.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="metrics-band" aria-label="Measured engine checks">
+      <div class="container metrics-grid">
+        <div class="metric">
+          <span class="metric-value">~10 µs</span>
+          <span class="metric-label">per evaluation across 28 bundled policy files</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">~2 MB</span>
+          <span class="metric-label">standalone native Blood binary, no runtime deps</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">27</span>
+          <span class="metric-label">tested starter packs (362 / 362 cases passing)</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">12 / 12</span>
+          <span class="metric-label">Pact v1 cross-engine conformance scenarios</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">5 / 5</span>
+          <span class="metric-label">intentional mutant bugs caught by proof</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="docs">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Documentation &amp; agent files</h2>
+          <p class="section-lead">Plain-English guides for humans, compact token-efficient specs for agents. Every link works standalone from this folder.</p>
+        </div>
+
+        <div class="docs-grid">
+          <div class="docs-col">
+            <h3>For humans</h3>
+            <ul class="doc-list">
+              <li>
+                <a href="docs/why-blood-pact.md">
+                  <span class="doc-name">Why Pact</span>
+                  <span class="doc-desc">Portable house rules vs <code>CLAUDE.md</code>, sandboxes, and approval dialogs</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/quickstart.md">
+                  <span class="doc-name">Quickstart</span>
+                  <span class="doc-desc">Hand setup to your agent, pick a starting posture, and review your permission card</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/how-to-delegate.md">
+                  <span class="doc-name">How to Delegate</span>
+                  <span class="doc-desc">The four-stage ramp, reversible vs. irreversible doors, and recovering from misses</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/language-and-packs.md">
+                  <span class="doc-name">Rules &amp; Packs</span>
+                  <span class="doc-desc">Concepts behind sets, records, scopes, and the 27 starter packs</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/trust-and-unbolting.md">
+                  <span class="doc-name">Trust &amp; Unbolting</span>
+                  <span class="doc-desc">Receipts, clean reps, leases, undo ratchet, sampling, and replay</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/formal-verification.md">
+                  <span class="doc-name">Formal Verification</span>
+                  <span class="doc-desc">What the bounded proof guarantees, the 5 mutant checks, and where the boundary ends</span>
+                </a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="docs-col">
+            <h3>For agents</h3>
+            <ul class="doc-list">
+              <li>
+                <a href="SKILL.md">
+                  <span class="doc-name">SKILL.md</span>
+                  <span class="doc-desc">Drop-in onboarding, dry-run harness wiring, safe session mining, and authoring rules</span>
+                </a>
+              </li>
+              <li>
+                <a href="llms.txt">
+                  <span class="doc-name">llms.txt</span>
+                  <span class="doc-desc">Tight routing index so an agent loads only the exact guide it needs</span>
+                </a>
+              </li>
+              <li>
+                <a href="docs/agent-reference.md">
+                  <span class="doc-name">docs/agent-reference.md</span>
+                  <span class="doc-desc">Exact DSL grammar, 14 namespace schemas, CLI flags, exit codes, and hook formats</span>
+                </a>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p><strong>Pact</strong> — local house rules for AI agents. Powered by Blood Pact (<code>blood-pact</code>), a native Blood engine. MIT License.</p>
+      <div class="footer-links">
+        <a href="https://github.com/patleeman/pact">GitHub</a>
+        <a href="SKILL.md">SKILL.md</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="docs/formal-verification.md">Proof scope</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

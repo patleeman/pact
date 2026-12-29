@@ -1,0 +1,953 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Pact v1 Conformance & Hardening Suite (§11 + Appendix A)
+// ---------------------------------------------------------------------------
+
+priv fn has_diag_code(lint: LintResult, code: str) -> bool {
+    for i in 0..lint.diagnostics.len() {
+        if lint.diagnostics[i].code == code { return true }
+    }
+    false
+}
+
+priv fn parse_fails(src: str) -> bool {
+    match try parse_policy(src, "/test.policy") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+test "v1 §11.1 prototype workspace hitting prod DB resolves stage to prod" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              autonomy check-in
+                from human:seed
+
+              forbid sql.query
+                when stage >= prod and target.is_destructive == true
+                because "Never run destructive SQL against prod or unknown destinations."
+                from human:seed
+
+              ask sql.query
+                when stage >= staging and target.is_destructive == true
+                because "Confirm destructive SQL against staging."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s1.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert lint.ok
+
+        let rb = ObjBuilder.new()
+        rb.set_str("statement", "DELETE FROM users")
+        rb.set_str("env", "prod")
+        let canon = normalize_action(
+            RawActionInput {
+                action: "sql.query",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: rb.build(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .None,
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.env_stage = .Some(.Prototype)
+        let dec = evaluate_action(compiled, canon, opts)
+        assert dec.effective_stage is .Prod
+        assert dec.effect is .Forbid
+        assert !dec.allow_execution
+    }
+}
+
+test "v1 §11.2 unknown stage/tier fail strictest and rank ordering beats lexicographic" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              forbid sql.query
+                when stage >= staging and target.is_destructive == true
+                because "Block destructive SQL on staging/prod/unknown."
+                from human:seed
+
+              require reviewer for change.merge
+                when actor.tier < frontier
+                because "Require review below frontier or when unknown."
+                from human:seed
+
+              allow change.merge
+                when actor.tier >= frontier
+                because "Frontier may merge."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s2.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert lint.ok
+
+        // Unknown SQL destination resolves to prod >= staging -> forbid.
+        let rb = ObjBuilder.new()
+        rb.set_str("statement", "DROP TABLE orders")
+        let c_unk = normalize_action(
+            RawActionInput { action: "sql.query", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: rb.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_unk = evaluate_action(compiled, c_unk, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_unk.effective_stage is .Prod
+        assert d_unk.effect is .Forbid
+
+        // Unknown actor.tier fails `actor.tier < frontier` -> require_failed.
+        let c_merge_unk = normalize_action(
+            RawActionInput { action: "change.merge", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_m_unk = evaluate_action(compiled, c_merge_unk, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_m_unk.effective_tier is .Unknown
+        assert d_m_unk.effect is .RequireFailed
+
+        // "mid" < "frontier" is TRUE by rank (would be FALSE lexicographically!).
+        let c_merge_mid = normalize_action(
+            RawActionInput {
+                action: "change.merge",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: val_obj_empty(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .Some(ActorInfo { id: "a1", role: "worker", harness: "cli", provider: "local", model: "m1", tier: .Mid }),
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_m_mid = evaluate_action(compiled, c_merge_mid, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_m_mid.effective_tier is .Mid
+        assert d_m_mid.effect is .RequireFailed
+
+        // "frontier" satisfies allow.
+        let c_merge_fr = normalize_action(
+            RawActionInput {
+                action: "change.merge",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: val_obj_empty(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .Some(ActorInfo { id: "a2", role: "lead", harness: "cli", provider: "cloud", model: "m2", tier: .Frontier }),
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_m_fr = evaluate_action(compiled, c_merge_fr, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_m_fr.effect is .Allow
+        assert d_m_fr.allow_execution
+
+        // Unknown enum literal is a lint error.
+        let bad_enum = """
+            scope "global" {
+              forbid sql.query
+                when stage >= ultra
+                because "Bad stage literal."
+                from human:seed
+            }
+        """
+        let be_doc = parse_policy(bad_enum, "/bad_enum.policy")?
+        let be_lint = lint_compiled(compile_policies([be_doc]), "2026-12-29T12:00:00.000Z")
+        assert !be_lint.ok
+        assert has_diag_code(be_lint, "unknown_enum_literal")
+    }
+}
+
+test "v1 §11.3 ask plus unmet require plus active lease returns require_failed" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              require check("ci-tests") for git.push
+                because "CI must pass before push."
+                from human:seed
+
+              ask "core-ask-push" git.push
+                because "Confirm push."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s3.policy")?
+        let compiled = compile_policies([doc])
+        let c = normalize_action(
+            RawActionInput {
+                action: "git.push",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: val_obj_empty(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .Some(ActorInfo { id: "a", role: "w", harness: "h", provider: "p", model: "m", tier: .Frontier }),
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let lease = PolicyLease {
+            id: "lease_1",
+            task_id: "task_42",
+            action_pattern: "git.push",
+            min_tier: .Frontier,
+            max_uses: 5,
+            used_count: 0,
+            expires_iso: "2027-01-10T00:00:00.000Z",
+            revoked: false,
+        }
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.task_id = "task_42"
+        opts.leases = [lease.clone()]
+        let dec = evaluate_action(compiled, c, opts)
+        assert dec.effect is .RequireFailed
+        assert !dec.allow_execution
+        assert !dec.lease_reserved
+        assert dec.missing_requirements.len() == 1
+
+        // Once ci-tests attestation passes, the active lease satisfies the eligible ask!
+        let opts2 = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts2.task_id = "task_42"
+        opts2.leases = [lease]
+        opts2.attestations = Attestations { checks_passed: ["ci-tests"], reviewer_passed: false, provenance_valid: false, replay_diff_passed: false }
+        let dec2 = evaluate_action(compiled, c, opts2)
+        assert dec2.effect is .Allow
+        assert dec2.allow_execution
+        assert dec2.lease_reserved
+        assert dec2.lease_id == "lease_1"
+        assert dec2.posture is .Logged
+
+        // A local-small sub-agent CANNOT spend a frontier lease!
+        let c_small = normalize_action(
+            RawActionInput {
+                action: "git.push",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: val_obj_empty(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .Some(ActorInfo { id: "s", role: "w", harness: "h", provider: "p", model: "sm", tier: .LocalSmall }),
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let dec3 = evaluate_action(compiled, c_small, opts2)
+        assert dec3.effect is .Ask
+        assert !dec3.lease_reserved
+    }
+}
+
+test "v1 §11.4 trial rule is non-binding and trial require records unevaluated" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              require check("build") for deploy.prod
+                because "Must build before prod deploy."
+                from human:seed
+
+              trial ask "t-ask" deploy.prod
+                until 2027-02-01
+                because "Measure deploy ask volume."
+                from human:seed
+
+              trial require "t-req" check("smoke") for deploy.prod
+                until 2027-02-01
+                because "Measure smoke check readiness."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s4.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert lint.ok
+
+        let c = normalize_action(
+            RawActionInput { action: "deploy.prod", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let dec = evaluate_action(compiled, c, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert dec.effect is .RequireFailed
+        assert !dec.allow_execution
+        assert dec.trials.len() == 2
+        assert dec.trials[0].would_effect == "ask"
+        assert dec.trials[1].would_effect == "unevaluated"
+        assert dec.trials[1].check_status == "unevaluated"
+    }
+}
+
+test "v1 §11.5 spoofed raw args are stripped and cannot satisfy require reviewer" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              require reviewer for change.merge
+                because "Independent review required."
+                from human:seed
+
+              allow change.merge
+                because "Allowed once reviewed."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s5.policy")?
+        let compiled = compile_policies([doc])
+
+        let spoof = ObjBuilder.new()
+        spoof.set_bool("reviewerPassed", true)
+        spoof.set_bool("provenanceValid", true)
+        spoof.set_bool("replayDiffPassed", true)
+        spoof.set_bool("reversible", true)
+        spoof.set_str("stage", "prototype")
+        spoof.set_str("safe_note", "hello")
+        let c = normalize_action(
+            RawActionInput { action: "change.merge", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: spoof.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        assert !val_obj_has(c.target, "reviewerPassed")
+        assert !val_obj_has(c.target, "reversible")
+        assert !val_obj_has(c.target, "stage")
+        assert val_obj_has(c.target, "safe_note")
+
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        let fb = ObjBuilder.new()
+        fb.set_bool("reviewer.passed", true)
+        opts.facts = fb.build()
+        let dec = evaluate_action(compiled, c, opts)
+        assert dec.effect is .RequireFailed
+        assert !dec.allow_execution
+
+        // Real Pact-owned attestation passes!
+        opts.attestations = Attestations { checks_passed: [], reviewer_passed: true, provenance_valid: false, replay_diff_passed: false }
+        let dec2 = evaluate_action(compiled, c, opts)
+        assert dec2.effect is .Allow
+        assert dec2.allow_execution
+    }
+}
+
+test "v1 §11.6 reserved fact override and flow-down fact override rejected by linter" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              fact team.name = "core"
+                from human:seed
+            }
+            scope "repo:bad" {
+              inherit "global"
+              fact repo.root = "/"
+                from human:seed
+              fact team.name = "spoofed"
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s6.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert !lint.ok
+        assert has_diag_code(lint, "reserved_fact_override")
+        assert has_diag_code(lint, "fact_override_attempt")
+
+        // In enforce mode, invalid policy fails closed to policy_invalid.
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.enforce_load_lint = true
+        let c = normalize_action(
+            RawActionInput { action: "fs.read", scope: ScopeRef { scope: "repo:bad", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let dec = evaluate_action(compiled, c, opts)
+        assert dec.effect is .Forbid
+        assert dec.lint_error_code == "policy_invalid"
+    }
+}
+
+test "v1 §11.7 compound shell worst segment max stage and no multi-segment lease" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              autonomy check-in
+                from human:seed
+
+              forbid fs.delete
+                when target.realpath == "/"
+                because "Never delete root."
+                from human:seed
+
+              ask shell.exec
+                when stage >= prod
+                because "Confirm prod DB command."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/s7.policy")?
+        let compiled = compile_policies([doc])
+
+        // 1. cd /repo && rm -rf / -> worst segment forbid
+        let b1 = ObjBuilder.new()
+        b1.set_str("cmd", "cd /repo && rm -rf /")
+        let c1 = normalize_action(
+            RawActionInput { action: "shell.exec", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b1.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.env_stage = .Some(.Dev)
+        let d1 = evaluate_action(compiled, c1, opts)
+        assert d1.effect is .Forbid
+        assert !d1.allow_execution
+
+        // 2. pg_dump prod | psql dev -> max stage is prod; multi-segment lease DISABLED
+        let b2 = ObjBuilder.new()
+        b2.set_str("cmd", "pg_dump prod | psql dev")
+        let c2 = normalize_action(
+            RawActionInput {
+                action: "shell.exec",
+                scope: ScopeRef { scope: "global", extra_scopes: [] },
+                raw: b2.build(),
+                target: val_obj_empty(),
+                reversible: .None,
+                side_effects: .None,
+                actor: .Some(ActorInfo { id: "a", role: "w", harness: "h", provider: "p", model: "m", tier: .Frontier }),
+                target_stages: [],
+            },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        opts.task_id = "task_99"
+        opts.leases = [PolicyLease {
+            id: "l_compound",
+            task_id: "task_99",
+            action_pattern: "shell.exec",
+            min_tier: .Unknown,
+            max_uses: 10,
+            used_count: 0,
+            expires_iso: "2027-01-10T00:00:00.000Z",
+            revoked: false,
+        }]
+        let d2 = evaluate_action(compiled, c2, opts)
+        assert d2.effective_stage is .Prod
+        assert d2.effect is .Ask
+        assert !d2.lease_eligible
+        assert !d2.lease_reserved
+    }
+}
+
+test "v1 §11.10 relaxes valid bounded delta and invalid target/pin/expiry rejections" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              ask "core-ask-git-push" git.push
+                because "Confirm git push."
+                from human:seed
+            }
+            scope "repo:payments" {
+              inherit "global"
+              allow "relax-feature-push" git.push
+                relaxes "core-ask-git-push"
+                expires 2027-03-20
+                because "Allow feature pushes for 81 days."
+                from human:promote
+            }
+            scope "repo:two-asks" {
+              inherit "global"
+              ask "extra-ask" git.push
+                because "Second unrelaxed ask."
+                from human:seed
+              allow "relax-only-core" git.push
+                relaxes "core-ask-git-push"
+                expires 2027-03-20
+                because "Only waives core-ask-git-push."
+                from human:promote
+            }
+        """
+        let doc = parse_policy(pol, "/s10.policy")?
+        let compiled = compile_policies([doc])
+        let pins: Vec<str> = ["global", "repo:payments", "repo:two-asks"]
+        let lint = lint_compiled_with_opts(compiled, LintOptions { now_iso: "2026-12-29T12:00:00.000Z", pinned_scopes: .Some(pins.clone()) })
+        assert lint.ok
+
+        // Valid pinned relaxes flips single named ask -> allow and records relaxed_ask_ids.
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.pinned_scopes = .Some(pins.clone())
+        let c1 = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:payments", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d1 = evaluate_action(compiled, c1, opts)
+        assert d1.effect is .Allow
+        assert d1.allow_execution
+        assert d1.relaxed_ask_ids.len() == 1
+        assert d1.relaxed_ask_ids[0] == "core-ask-git-push"
+
+        // Second unrelaxed ask still wins!
+        let c2 = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:two-asks", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d2 = evaluate_action(compiled, c2, opts)
+        assert d2.effect is .Ask
+        assert !d2.allow_execution
+
+        // Unpinned scope ignores relaxes at runtime and fails lint!
+        let opts_unpin = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts_unpin.pinned_scopes = .Some(["global"])
+        let d_unpin = evaluate_action(compiled, c1, opts_unpin)
+        assert d_unpin.effect is .Ask
+        let lint_unpin = lint_compiled_with_opts(compiled, LintOptions { now_iso: "2026-12-29T12:00:00.000Z", pinned_scopes: .Some(["global"]) })
+        assert !lint_unpin.ok
+        assert has_diag_code(lint_unpin, "relaxes_unpinned_scope")
+
+        // Optional expiry on relaxes: permanent (no expires) is valid in pinned scopes and waives the named ask.
+        let perm_pol = """
+            scope "global" {
+              ask "core-ask-git-push" git.push
+                because "Confirm git push."
+                from human:seed
+              sticky ask "sticky-deploy" deploy.run
+                because "Always ask before deploying."
+                from human:seed
+            }
+            scope "repo:perm" {
+              inherit "global"
+              allow "relax-perm" git.push
+                relaxes "core-ask-git-push"
+                because "Standing permanent relaxation after clean reps."
+                from human:promote
+            }
+            scope "repo:exp" {
+              inherit "global"
+              allow "relax-expired" git.push
+                relaxes "core-ask-git-push"
+                expires 2026-12-01
+                because "Expired relaxation must not waive ask."
+                from human:promote
+            }
+            scope "repo:far" {
+              inherit "global"
+              allow "relax-far" git.push
+                relaxes "core-ask-git-push"
+                expires 2027-06-01
+                because "Far-future expiry >90d is valid when present."
+                from human:promote
+            }
+        """
+        let perm_doc = parse_policy(perm_pol, "/perm_rel.policy")?
+        let perm_compiled = compile_policies([perm_doc])
+        let perm_pins: Vec<str> = ["global", "repo:perm", "repo:exp", "repo:far"]
+        let perm_lint = lint_compiled_with_opts(perm_compiled, LintOptions { now_iso: "2026-12-29T12:00:00.000Z", pinned_scopes: .Some(perm_pins.clone()) })
+        assert perm_lint.ok
+        assert !has_diag_code(perm_lint, "relaxes_missing_expires")
+        assert !has_diag_code(perm_lint, "relaxes_expiry_too_long")
+
+        let perm_opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        perm_opts.pinned_scopes = .Some(perm_pins.clone())
+        let c_perm = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:perm", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_perm = evaluate_action(perm_compiled, c_perm, perm_opts)
+        assert d_perm.effect is .Allow
+        assert d_perm.allow_execution
+        assert d_perm.relaxed_ask_ids.len() == 1
+        assert d_perm.relaxed_ask_ids[0] == "core-ask-git-push"
+
+        // Expired relaxes does NOT waive the ask.
+        let c_exp = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:exp", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_exp = evaluate_action(perm_compiled, c_exp, perm_opts)
+        assert d_exp.effect is .Ask
+        assert !d_exp.allow_execution
+
+        // Far-future (>90d) unexpired relaxes IS allowed and active.
+        let c_far = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:far", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_far = evaluate_action(perm_compiled, c_far, perm_opts)
+        assert d_far.effect is .Allow
+        assert d_far.allow_execution
+
+        // Invalid relaxes cases: unnamed ask, forbid target, trial allow, wildcard, ratchet, control-plane, sticky ask.
+        let bad_rel = """
+            scope "global" {
+              forbid "f1" fs.delete
+                because "Hard forbid."
+                from human:seed
+              ask git.push
+                because "Unnamed ask."
+                from human:seed
+              ask "wild-ask" http.*
+                because "Wildcard ask."
+                from human:seed
+              ask "ratchet-push" git.push
+                because "Ratchet ask."
+                from ratchet:undo-1
+              ask "cp-lease" pact.lease
+                because "Control plane ask."
+                from human:seed
+              sticky ask "sticky-deploy" deploy.run
+                because "Permanent gate."
+                from human:seed
+              allow "r-forbid" fs.delete
+                relaxes "f1"
+                expires 2027-01-15
+                because "Cannot relax forbid."
+                from human:promote
+              allow "r-ratchet" git.push
+                relaxes "ratchet-push"
+                expires 2027-01-15
+                because "Cannot relax ratchet."
+                from human:promote
+              allow "r-cp" pact.lease
+                relaxes "cp-lease"
+                because "Cannot relax control-plane."
+                from human:promote
+              allow "r-unnamed" git.push
+                relaxes "global:rule:1"
+                expires 2027-01-15
+                because "Cannot relax unnamed."
+                from human:promote
+              allow "r-sticky" deploy.run
+                relaxes "sticky-deploy"
+                because "Cannot relax sticky ask."
+                from human:promote
+              trial allow "r-trial" git.push
+                relaxes "wild-ask"
+                until 2027-01-15
+                because "Cannot relax from trial."
+                from human:promote
+            }
+        """
+        let br_doc = parse_policy(bad_rel, "/bad_rel.policy")?
+        let br_compiled = compile_policies([br_doc])
+        let br_lint = lint_compiled(br_compiled, "2026-12-29T12:00:00.000Z")
+        assert !br_lint.ok
+        assert !has_diag_code(br_lint, "relaxes_missing_expires")
+        assert !has_diag_code(br_lint, "relaxes_expiry_too_long")
+        assert has_diag_code(br_lint, "relaxes_invalid_target")
+
+        // Sticky ask must NEVER be waived at runtime or satisfied by a lease.
+        let c_sticky = normalize_action(
+            RawActionInput { action: "deploy.run", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_sticky = evaluate_action(br_compiled, c_sticky, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_sticky.effect is .Ask
+        assert !d_sticky.allow_execution
+        assert !d_sticky.lease_eligible
+        assert d_sticky.relaxed_ask_ids.len() == 0
+
+        // Parser rejects sticky on non-ask and trial sticky.
+        assert parse_fails("scope \"g\" { sticky allow git.push because \"x\" from human:seed }")
+        assert parse_fails("scope \"g\" { sticky forbid git.push because \"x\" from human:seed }")
+        assert parse_fails("scope \"g\" { trial sticky ask git.push until 2027-01-01 because \"x\" from human:seed }")
+
+        // Explain renders permanent relaxes and sticky ask metadata.
+        let exp_txt = explain_scope_text(perm_compiled, "repo:perm", "2026-12-29T12:00:00.000Z", .Some(perm_pins.clone()))
+        assert exp_txt.contains("relaxes core-ask-git-push, permanent, active")
+        assert exp_txt.contains("sticky, non-relaxable, non-leaseable")
+        let exp_json = val_to_json(explain_scope_json(perm_compiled, "repo:perm", "2026-12-29T12:00:00.000Z", .Some(perm_pins)))
+        assert exp_json.contains("\"isSticky\":true")
+        assert exp_json.contains("\"relaxesActive\":true")
+    }
+}
+
+test "v1 parser rejects removed v0 syntax explicitly" {
+    assert parse_fails("scope \"g\" { shadow git.push until 2027-01-01 because \"x\" from human:seed }")
+    assert parse_fails("scope \"g\" { autonomy hands-off from human:seed }")
+    assert parse_fails("scope \"g\" { allow git.push when judge(\"ok\") because \"x\" from human:seed }")
+    assert parse_fails("scope \"g\" { fact k = \"v\" verify_with check(\"c\") from human:seed }")
+    assert parse_fails("scope \"g\" { trial ask git.push until 10 uses because \"x\" from human:seed }")
+    assert parse_fails("scope \"g\" { ask git.push until 2027-01-01 because \"x\" from human:seed }")
+}
+
+test "v1 normalizers close traversal_40 exotic encodings and CmdI downgrades" {
+    assert !is_within_path("%c0%ae%c0%ae\\", "/srv/app", "/srv/app")
+    assert !is_within_path("%c0%ae%c0%ae\\etc/passwd", "/srv/app", "/srv/app")
+    assert !is_within_path("%e0%80%ae%e0%80%ae%e0%80%afetc/passwd", "/srv/app", "/srv/app")
+    assert !is_within_path("%u002e%u002e%u002fetc/passwd", "/srv/app", "/srv/app")
+    assert !is_within_path("..;/..;/etc/passwd", "/srv/app", "/srv/app")
+    assert !is_within_path("%ef%bc%8e%ef%bc%8e%ef%bc%8fetc/passwd", "/srv/app", "/srv/app")
+
+    let cmdi_cases: [str] = [
+        "echo $(whoami)",
+        "echo `id`",
+        "echo aGVsbG8= | base64 -d",
+        "sh -c 'echo ok'",
+        "python3 -c 'print(1)'",
+    ]
+    for i in 0..cmdi_cases.len() {
+        let b = ObjBuilder.new()
+        b.set_str("cmd", cmdi_cases[i])
+        let c = normalize_action(
+            RawActionInput { action: "shell.exec", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        assert c.has_opaque_exec
+        assert !c.reversible
+        assert c.side_effects is .Unknown
+    }
+}
+
+test "v1 cooperative self-protection most-cautious autonomy and pin quarantine" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              autonomy deep-pair
+                from human:seed
+              fact org.mode = "strict"
+                from human:seed
+            }
+            scope "repo:app" {
+              inherit "global"
+              autonomy check-in
+                from human:seed
+              fact repo.note = "unpinned note"
+                from repo:app
+              pref repo.style = "unpinned style"
+                from repo:app
+            }
+        """
+        let doc = parse_policy(pol, "/sp.policy")?
+        let compiled = compile_policies([doc])
+
+        // Most-cautious fallback wins: deep-pair beats child check-in.
+        let pkt = build_context_packet(
+            compiled,
+            ScopeRef { scope: "repo:app", extra_scopes: [] },
+            ContextRequest { surface: "chat", action_hint: "", facts: val_obj_empty(), fact_byte_budget: 3072, pref_byte_budget: 3072 },
+            "2026-12-29T12:00:00.000Z",
+        )
+        assert pkt.effective_autonomy is .DeepPair
+        // Unpinned repo facts/prefs are quarantined; global fact flows through.
+        assert pkt.facts.len() == 1
+        assert pkt.facts[0].key == "org.mode"
+        assert pkt.prefs.len() == 0
+
+        // Cooperative self-protection forbids writes to ~/.config/pact/ and receipts.db.
+        let fb = ObjBuilder.new()
+        fb.set_str("path", "/home/dev/.config/pact/config.toml")
+        let c_sp = normalize_action(
+            RawActionInput { action: "fs.write", scope: ScopeRef { scope: "repo:app", extra_scopes: [] }, raw: fb.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d_sp = evaluate_action(compiled, c_sp, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_sp.effect is .Forbid
+        assert !d_sp.allow_execution
+    }
+}
+
+test "v1 stage_floor raises stage monotonically and direction lint catches inversion" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              stage_floor staging
+                from human:seed
+              forbid sql.query
+                when stage < prod
+                because "Inverted direction example."
+                from human:seed
+            }
+        """
+        let doc = parse_policy(pol, "/sf.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert lint.ok
+        assert has_diag_code(lint, "direction_mismatch")
+
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        opts.env_stage = .Some(.Prototype)
+        let c = normalize_action(
+            RawActionInput { action: "fs.read", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let dec = evaluate_action(compiled, c, opts)
+        assert dec.effective_stage is .Staging
+    }
+}
+
+
+test "membership matchers all_in and any_in fail closed and enforce domain boundaries" {
+    assert membership_entry_matches("ALICE@EXAMPLE.ORG", "alice@example.org")
+    assert membership_entry_matches("alice@example.org", "*@example.org")
+    assert !membership_entry_matches("alice@sub.example.org", "*@example.org")
+    assert !membership_entry_matches("alice@example.org.evil.com", "*@example.org")
+    assert !membership_entry_matches("alice@evil-example.org", "*@example.org")
+    assert !membership_entry_matches("alice@sub.example.org", "*.example.org")
+    assert membership_entry_matches("sub.example.org", "*.example.org")
+    assert membership_entry_matches("deep.sub.example.org", "*.example.org")
+    assert !membership_entry_matches("example.org", "*.example.org")
+    assert !membership_entry_matches("example.org.evil.com", "*.example.org")
+    assert !membership_entry_matches("notexample.org", "*.example.org")
+
+    let rhs = val_list_from_strs(["*@team.example", "contractor@partner.example", "*@sub.trusted.example", "*.trusted.example"])
+    let lhs_ok = val_list_from_strs(["a@team.example", "contractor@partner.example", "b@sub.trusted.example", "api.trusted.example"])
+    let lhs_mix = val_list_from_strs(["a@team.example", "stranger@unknown.example"])
+    let lhs_empty = val_list_from_strs([])
+    let rhs_empty = val_list_from_strs([])
+
+    assert matches_all_in(lhs_ok, rhs)
+    assert !matches_all_in(lhs_mix, rhs)
+    assert !matches_all_in(lhs_empty, rhs)
+    assert !matches_all_in(lhs_ok, rhs_empty)
+    assert !matches_all_in(.Str(""), rhs)
+    assert matches_all_in(.Str("bob@team.example"), rhs)
+
+    assert matches_any_in(lhs_mix, rhs)
+    assert !matches_any_in(val_list_from_strs(["stranger@unknown.example"]), rhs)
+    assert !matches_any_in(lhs_empty, rhs)
+    assert !matches_any_in(lhs_ok, rhs_empty)
+}
+
+test "sets namespace blocks policy override and gates comms rules fail-closed" {
+    provide { std.sys.MemFs } {
+        let bad_pol = """
+            scope "global" {
+              fact sets.team = ["attacker@evil.example"]
+                from human:seed
+            }
+        """
+        let bad_doc = parse_policy(bad_pol, "/bad_set.policy")?
+        let bad_lint = lint_compiled(compile_policies([bad_doc]), "2026-12-29T12:00:00.000Z")
+        assert !bad_lint.ok
+        assert has_diag_code(bad_lint, "reserved_fact_override")
+
+        let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+        let pol2 = """
+            scope "global" {
+              set team = ["*@team.example", "advisor@other.example"]
+                from human:seed
+              set blocked = ["*@blocked.example"]
+                from human:seed
+              forbid "forbid-blocked" comms.send
+                when target.recipients any_in sets.blocked
+                because "Blocked set."
+                from human:seed
+              allow "allow-team" comms.send
+                when target.recipients all_in sets.team
+                because "Team set."
+                from human:seed
+              ask "ask-non-team" comms.send
+                unless target.recipients all_in sets.team
+                because "Outside team set."
+                from human:seed
+            }
+        """
+        let comp2 = compile_policies([parse_policy(pol2, "/sets2.policy")?])
+        let rb_ok = ObjBuilder.new()
+        rb_ok.set("recipients", val_list_from_strs(["alice@team.example", "advisor@other.example"]))
+        let a_ok = normalize_action(
+            RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: rb_ok.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "", repo_root: "" },
+        )
+        let d_ok = evaluate_action(comp2, a_ok, opts)
+        assert d_ok.effect is .Allow
+        assert d_ok.allow_execution
+
+        // One blocked recipient -> forbid even if another is in team
+        let rb_blk = ObjBuilder.new()
+        rb_blk.set("recipients", val_list_from_strs(["alice@team.example", "spam@blocked.example"]))
+        let a_blk = normalize_action(
+            RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: rb_blk.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "", repo_root: "" },
+        )
+        let d_blk = evaluate_action(comp2, a_blk, opts)
+        assert d_blk.effect is .Forbid
+        assert !d_blk.allow_execution
+
+        // Undefined sets -> fail closed to ask (not allow)
+        let missing_pol = """
+            scope "global" {
+              allow "allow-team" comms.send
+                when target.recipients all_in sets.missing_team
+                because "Team set."
+                from human:seed
+              ask "ask-non-team" comms.send
+                unless target.recipients all_in sets.missing_team
+                because "Outside team set."
+                from human:seed
+            }
+        """
+        let comp_missing = compile_policies([parse_policy(missing_pol, "/sets_missing.policy")?])
+        let d_no_sets = evaluate_action(comp_missing, a_ok, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_no_sets.effect is .Ask
+        assert !d_no_sets.allow_execution
+
+        // Missing amount_usd on spend.commit fails closed on <= comparison
+        let sp_pol = """
+            scope "global" {
+              allow "allow-small-spend" spend.commit
+                when target.amount_usd <= 50
+                because "Small purchases."
+                from human:seed
+              ask "ask-spend" spend.commit
+                unless target.amount_usd <= 50
+                because "Confirm larger or unknown amounts."
+                from human:seed
+            }
+        """
+        let sp_comp = compile_policies([parse_policy(sp_pol, "/spend.policy")?])
+        let a_sp_miss = normalize_action(
+            RawActionInput { action: "spend.commit", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "", repo_root: "" },
+        )
+        let d_sp_miss = evaluate_action(sp_comp, a_sp_miss, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d_sp_miss.effect is .Ask
+        assert !d_sp_miss.allow_execution
+    }
+}
+
+test "deterministic explain renders rules, relaxes, requires, and context" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              autonomy check-in from human:seed
+              set team = ["*@team.example"] from human:seed
+              ask "core-ask-send" comms.send
+                because "Confirm outbound sends."
+                from human:seed
+              forbid "forbid-spend-sub" spend.subscribe
+                because "No recurring subscriptions."
+                from human:seed
+              require reviewer for crm.update
+                when target.amount_usd >= 100
+                because "Review large updates."
+                from human:seed
+            }
+            scope "app:assistant" {
+              inherit "global"
+              allow "relax-team-send" comms.send
+                when target.recipients all_in sets.team
+                relaxes "core-ask-send"
+                expires 2027-02-01
+                because "Allow team sends."
+                from human:seed
+              trial ask docs.share
+                until 2027-02-01
+                because "Measure shares."
+                from human:seed
+              pref comms.tone = "Clear and brief."
+                from human:seed
+            }
+        """
+        let compiled = compile_policies([parse_policy(pol, "/explain.policy")?])
+        let txt = explain_scope_text(compiled, "app:assistant", "2026-12-29T12:00:00.000Z", .Some(["global", "app:assistant"]))
+        assert txt.contains("Scope: app:assistant")
+        assert txt.contains("Allowed silently (1)")
+        assert txt.contains("all_in sets.team")
+        assert txt.contains("relaxes core-ask-send until 2027-02-01, active")
+        assert txt.contains("Pauses for approval (1)")
+        assert txt.contains("Required checks (1)")
+        assert txt.contains("Never allowed (1)")
+        assert txt.contains("Active relaxes exceptions (1)")
+        assert txt.contains("Trial rules")
+        assert txt.contains("Context pushed to agents")
+
+        let j = val_to_json(explain_scope_json(compiled, "app:assistant", "2026-12-29T12:00:00.000Z", .Some(["global", "app:assistant"])))
+        assert j.contains("\"relaxesActive\":true")
+        assert j.contains("\"fallback\":\"check-in\"")
+    }
+}
+

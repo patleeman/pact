@@ -1,0 +1,6 @@
+.blood-db/
+.blood/
+blood-pact
+target/
+*.tmp
+.DS_Store

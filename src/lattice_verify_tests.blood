@@ -1,0 +1,159 @@
+namespace blood_pact
+
+priv struct LatticeModel {
+    mutant: u8 // 0=valid, 1=allow overrides forbid, 2=relaxes weakens protected, 3=ask masks require, 4=permanent relaxes waives sticky ask, 5=unpinned relaxes activates
+}
+
+impl verify.Model<LatticeState, LatticeAction> for LatticeModel {
+    fn init(_m: Self, mut out: Vec<LatticeState>) {
+        out.push(v1_initial_state(false))
+        out.push(v1_initial_state(true))
+    }
+
+    fn actions(_m: Self, s: LatticeState, mut out: Vec<LatticeAction>) {
+        if (s.folded is .Ask) && s.lease_eligible {
+            out.push(.ApplyLease)
+        }
+        if s.depth < 3 {
+            out.push(.EmitForbid)
+            out.push(.EmitRequireFailed)
+            out.push(.EmitStickyAsk)
+            out.push(.EmitRatchetAsk)
+            out.push(.EmitControlPlaneAsk)
+            out.push(.EmitNamedAsk)
+            out.push(.EmitOtherAsk)
+            out.push(.EmitPlainAllow)
+            out.push(.EmitValidRelaxes)
+            out.push(.EmitPermanentRelaxes)
+            out.push(.EmitUnpinnedRelaxes)
+            out.push(.EmitInvalidRelaxes)
+            out.push(.EmitTrialForbid)
+            out.push(.EmitTrialAllow)
+        }
+    }
+
+    fn step(m: Self, s: LatticeState, a: LatticeAction) -> Option<LatticeState> {
+        if m.mutant == 1 {
+            lattice_step_broken_forbid_override(s, a)
+        } else if m.mutant == 2 {
+            lattice_step_broken_relaxes(s, a)
+        } else if m.mutant == 3 {
+            lattice_step_broken_ask_masks_require(s, a)
+        } else if m.mutant == 4 {
+            lattice_step_broken_permanent_relaxes_sticky(s, a)
+        } else if m.mutant == 5 {
+            lattice_step_broken_unpinned_relaxes(s, a)
+        } else {
+            lattice_step(s, a)
+        }
+    }
+
+    fn check(_m: Self, s: LatticeState, mut broken: Vec<verify.FailureId>) {
+        // 1. Strict forbid monotonicity (cannot be weakened by any rule, relaxes, permanent relaxes, or lease).
+        if s.has_forbid && (!(s.folded is .Forbid) || s.allow_exec || s.lease_applied) {
+            broken.push(verify.FailureId.invariant("forbid_strict_monotone", .Custom("forbid weakened or bypassed")))
+        }
+        // 2. Unmet require beats ask, relaxes, permanent relaxes, plain allow, and lease.
+        if !s.has_forbid && s.has_require_failed && (!(s.folded is .RequireFailed) || s.allow_exec || s.lease_applied) {
+            broken.push(verify.FailureId.invariant("require_failed_beats_ask_and_relaxes", .Custom("require_failed weakened or masked")))
+        }
+        // 3. Sticky, ratchet, and control-plane asks are never relaxable (even by permanent relaxes) and never lease-eligible.
+        let non_relaxable = s.has_sticky_ask || s.has_ratchet_ask || s.has_cp_ask
+        if !s.has_forbid && !s.has_require_failed && non_relaxable {
+            if !(s.folded is .Ask) || s.allow_exec || s.lease_eligible || s.lease_applied {
+                broken.push(verify.FailureId.invariant("non_relaxable_ask_protected", .Custom("sticky, ratchet, or control-plane ask weakened or leased")))
+            }
+        }
+        // 4. Any second unrelaxed ask still wins over valid or permanent relaxes on the named ask.
+        if !s.has_forbid && !s.has_require_failed && !non_relaxable && s.has_other_ask && !s.lease_applied {
+            if !(s.folded is .Ask) || s.allow_exec {
+                broken.push(verify.FailureId.invariant("other_ask_stays_enforced", .Custom("unrelaxed ask bypassed by relaxes")))
+            }
+        }
+        // 5. Plain allow and unpinned relaxes never relax a matching named ask.
+        if !s.has_forbid && !s.has_require_failed && s.has_named_ask && !s.has_valid_relaxes && !s.has_permanent_relaxes && !s.lease_applied {
+            if !(s.folded is .Ask) || s.allow_exec {
+                broken.push(verify.FailureId.invariant("plain_allow_never_relaxes_ask", .Custom("plain allow or unpinned relaxes weakened named ask")))
+            }
+        }
+        // 6. allow_exec matches folded == Allow exactly.
+        if s.allow_exec != (s.folded is .Allow) {
+            broken.push(verify.FailureId.invariant("allow_exec_matches_folded", .Custom("allow_exec diverged from folded effect")))
+        }
+        // 7. Transition-level monotonicity & trial/unpinned non-interference.
+        if s.monotone_broken {
+            broken.push(verify.FailureId.invariant("step_monotonicity", .Custom("transition violated v1 monotonicity or trial/unpinned non-interference")))
+        }
+    }
+}
+
+test "verify proves v1 lattice monotonicity, sticky asks, and bounded permanent relaxes" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 0 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_theorem",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    found.verdict.assert_proved()
+}
+
+test "verify catches mutant where plain allow overrides forbid" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 1 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_mutant_forbid",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    let bv = verify.breaks("plain_allow_overrides_forbid", found.verdict, verify.BreakOptions {})
+    bv.assert_caught()
+}
+
+test "verify catches mutant where relaxes weakens require or sticky or ratchet or other ask" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 2 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_mutant_relaxes",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    let bv = verify.breaks("relaxes_weakens_protected_rules", found.verdict, verify.BreakOptions {})
+    bv.assert_caught()
+}
+
+test "verify catches v0 bug where ask masks unmet require" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 3 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_mutant_ask_masks_require",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    let bv = verify.breaks("ask_masks_unmet_require", found.verdict, verify.BreakOptions {})
+    bv.assert_caught()
+}
+
+test "verify catches mutant where permanent relaxes weakens sticky ask" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 4 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_mutant_perm_relaxes_sticky",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    let bv = verify.breaks("permanent_relaxes_weakens_sticky_ask", found.verdict, verify.BreakOptions {})
+    bv.assert_caught()
+}
+
+test "verify catches mutant where unpinned relaxes activates" {
+    let sp = verify.spec<LatticeModel, LatticeState, LatticeAction>(LatticeModel { mutant: 5 })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "blood_pact_v1_mutant_unpinned_relaxes",
+        max_states: .Some(100_000),
+        max_depth: .Some(8),
+        deadlock: false,
+    })
+    let bv = verify.breaks("unpinned_relaxes_activates", found.verdict, verify.BreakOptions {})
+    bv.assert_caught()
+}

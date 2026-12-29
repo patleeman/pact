@@ -1,0 +1,1115 @@
+namespace blood_pact
+
+/// Detect unquoted command substitution (`$(...)`, backticks), process substitution,
+/// `base64` decode pipelines, and nested interpreters (`sh -c`, `python -c`, `node -e`, `eval`).
+pub fn has_unquoted_cmd_substitution(cmd: str) -> bool {
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            i += 1
+            while i < n && cmd.byte(i) != '\'' { i += 1 }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '`' { return true }
+        if c == '$' && i + 1 < n && cmd.byte(i + 1) == '(' { return true }
+        if (c == '<' || c == '>') && i + 1 < n && cmd.byte(i + 1) == '(' { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn is_nested_interpreter_call(bin: str, argv: [str]) -> bool {
+    if bin == "eval" || bin == "source" || bin == "." { return true }
+    if bin == "sh" || bin == "bash" || bin == "zsh" || bin == "dash" {
+        return extract_shell_c_inner(bin, argv) is .Some(_)
+    }
+    if bin == "python" || bin == "python3" || bin == "python2" {
+        for i in 1..argv.len() {
+            if argv[i] == "-c" || argv[i].starts_with("-c") { return true }
+        }
+    }
+    if bin == "node" || bin == "deno" || bin == "bun" || bin == "perl" || bin == "ruby" || bin == "php" || bin == "lua" {
+        for i in 1..argv.len() {
+            if argv[i] == "-e" || argv[i] == "--eval" || argv[i] == "-r" || argv[i] == "-p" { return true }
+        }
+    }
+    if bin == "pwsh" || bin == "powershell" {
+        for i in 1..argv.len() {
+            let tl = to_lower_ascii(argv[i])
+            if tl == "-c" || tl == "-command" || tl == "-enc" || tl == "-encodedcommand" { return true }
+        }
+    }
+    false
+}
+
+pub fn has_shell_herestring(raw_cmd: str, bin: str) -> bool {
+    if bin != "sh" && bin != "bash" && bin != "zsh" && bin != "dash" { return false }
+    raw_cmd.contains("<<<")
+}
+
+/// Extracts unquoted command substitutions (`$(...)`), process substitutions (`<(...)`, `>(...)`),
+/// and backtick substitutions (`` `...` ``) for recursive security evaluation.
+pub fn extract_embedded_shell_cmds(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            i += 1
+            while i < n && cmd.byte(i) != '\'' { i += 1 }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let start = i + 1
+            let j = start
+            while j < n {
+                if cmd.byte(j) == '\\' && j + 1 < n { j += 2; continue }
+                if cmd.byte(j) == '`' { break }
+                j += 1
+            }
+            if j < n {
+                let inner = slice_owned(cmd, start, j).trim()
+                if inner != "" { out.push(inner) }
+                i = j + 1
+                continue
+            }
+        }
+        if (c == '$' || c == '<' || c == '>') && i + 1 < n && cmd.byte(i + 1) == '(' {
+            let start = i + 2
+            let j = start
+            let depth: u64 = 1
+            while j < n && depth > 0 {
+                let ch = cmd.byte(j)
+                if ch == '\'' {
+                    j += 1
+                    while j < n && cmd.byte(j) != '\'' { j += 1 }
+                    j += 1
+                    continue
+                }
+                if ch == '"' {
+                    j += 1
+                    while j < n {
+                        if cmd.byte(j) == '\\' && j + 1 < n { j += 2; continue }
+                        if cmd.byte(j) == '"' { j += 1; break }
+                        j += 1
+                    }
+                    continue
+                }
+                if ch == '\\' && j + 1 < n { j += 2; continue }
+                if ch == '(' { depth += 1 }
+                else if ch == ')' { depth -= 1; if depth == 0 { break } }
+                j += 1
+            }
+            if depth == 0 {
+                let inner = slice_owned(cmd, start, j).trim()
+                if inner != "" { out.push(inner) }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Remove unquoted POSIX line continuations (`\\\n` and `\\\r\n`) outside single quotes.
+pub fn strip_line_continuations(cmd: str) -> str {
+    if !cmd.contains("\\\n") && !cmd.contains("\\\r\n") { return cmd.clone() }
+    let out = std.bytes.Bytes.with_capacity(cmd.len())
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            out.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = cmd.byte(i)
+                out.push_byte(ch)
+                i += 1
+                if ch == '\'' { break }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            if cmd.byte(i + 1) == '\n' {
+                i += 2
+                continue
+            }
+            if cmd.byte(i + 1) == '\r' && i + 2 < n && cmd.byte(i + 2) == '\n' {
+                i += 3
+                continue
+            }
+            out.push_byte(c)
+            out.push_byte(cmd.byte(i + 1))
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? cmd.clone()
+}
+
+pub fn is_base64_decode_call(bin: str, argv: [str], raw_cmd: str) -> bool {
+    if bin == "base64" || bin == "base32" || bin == "xxd" {
+        for i in 1..argv.len() {
+            let t = argv[i]
+            if t == "-d" || t == "-D" || t == "--decode" || t == "--ignore-garbage" || t == "-r" {
+                return true
+            }
+        }
+    }
+    let lower = to_lower_ascii(raw_cmd)
+    if lower.contains("base64 -d") || lower.contains("base64 --decode") || lower.contains("base64 -D") {
+        return true
+    }
+    false
+}
+
+pub fn detect_shell_opaque_exec(raw_cmd: str, bin: str, argv: [str]) -> bool {
+    has_unquoted_cmd_substitution(raw_cmd) ||
+    is_nested_interpreter_call(bin, argv) ||
+    has_shell_herestring(raw_cmd, bin) ||
+    is_base64_decode_call(bin, argv, raw_cmd)
+}
+
+/// Resolve destination stages for DB CLI segments (`pg_dump prod | psql dev`).
+/// Any unrecognized destination maps strictly to `.Prod`.
+pub fn resolve_shell_segment_stages(bin: str, argv: [str]) -> Vec<Stage> {
+    let stages: Vec<Stage> = []
+    if bin == "pg_dump" || bin == "pg_restore" || bin == "psql" || bin == "mysql" || bin == "mysqldump" {
+        let saw_dest = false
+        for i in 1..argv.len() {
+            let t = argv[i]
+            if t.starts_with("-") { continue }
+            saw_dest = true
+            let lower = to_lower_ascii(t)
+            if lower.contains("prod") {
+                stages.push(.Prod)
+            } else if lower.contains("staging") {
+                stages.push(.Staging)
+            } else if lower.contains("prototype") {
+                stages.push(.Prototype)
+            } else if lower.contains("dev") {
+                stages.push(.Dev)
+            } else {
+                // Unresolved DB destination maps strictly to prod.
+                stages.push(.Prod)
+            }
+        }
+        if !saw_dest {
+            stages.push(.Prod)
+        }
+    }
+    stages
+}
+
+
+// ---------------------------------------------------------------------------
+// Shell command tokenization, splitting, unwrapping
+// ---------------------------------------------------------------------------
+
+pub fn tokenize_command_line(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let started = false
+    let i: u64 = 0
+    let n = cmd.len()
+    while i < n {
+        let c = cmd.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' {
+            if started {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+                started = false
+            }
+            i += 1
+        } else if c == '\\' && i + 1 < n {
+            cur.push_byte(cmd.byte(i + 1))
+            started = true
+            i += 2
+        } else if c == '\'' {
+            i += 1
+            started = true
+            while i < n && cmd.byte(i) != '\'' {
+                cur.push_byte(cmd.byte(i))
+                i += 1
+            }
+            i += 1
+        } else if c == '"' {
+            i += 1
+            started = true
+            while i < n && cmd.byte(i) != '"' {
+                let ch = cmd.byte(i)
+                if (ch == '\\' || ch == '$' || ch == '`' || ch == '"') && i + 1 < n {
+                    let nxt = cmd.byte(i + 1)
+                    if nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '"' {
+                        cur.push_byte(nxt)
+                        i += 2
+                        continue
+                    }
+                }
+                cur.push_byte(ch)
+                i += 1
+            }
+            i += 1
+        } else {
+            cur.push_byte(c)
+            started = true
+            i += 1
+        }
+    }
+    if started {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn is_shell_op_byte(c: u8) -> bool {
+    c == '|' || c == '&' || c == ';' || c == '\n' || c == '\r' || c == '<' || c == '>'
+}
+
+priv fn is_shell_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+priv fn is_shell_word_char(c: u8) -> bool {
+    !is_shell_ws_byte(c) && !is_shell_op_byte(c)
+}
+
+/// Replace unquoted `$IFS` and `${IFS}` separators with a single ASCII space.
+pub fn expand_unquoted_ifs(cmd: str) -> str {
+    if !cmd.contains("IFS") { return cmd.clone() }
+    let out = std.bytes.Bytes.with_capacity(cmd.len())
+    let n = cmd.len()
+    let i: u64 = 0
+    let changed = false
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            out.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = cmd.byte(i)
+                out.push_byte(ch)
+                i += 1
+                if ch == '\'' { break }
+            }
+            continue
+        }
+        if c == '"' {
+            out.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = cmd.byte(i)
+                out.push_byte(ch)
+                i += 1
+                if ch == '\\' && i < n {
+                    out.push_byte(cmd.byte(i))
+                    i += 1
+                    continue
+                }
+                if ch == '"' { break }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            out.push_byte(c)
+            out.push_byte(cmd.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '$' {
+            if i + 6 <= n && slice_owned(cmd, i, i + 6) == "$${IFS}" {
+                out.push_byte(' ')
+                i += 6
+                changed = true
+                continue
+            }
+            if i + 4 <= n && slice_owned(cmd, i, i + 4) == "$$IFS" {
+                let after_ok = i + 4 >= n || !is_ident_cont_b(cmd.byte(i + 4))
+                if after_ok {
+                    out.push_byte(' ')
+                    i += 4
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if !changed { return cmd.clone() }
+    out.to_str() ?? cmd.clone()
+}
+
+/// Strip intra-word quote splits and intra-word backslash escapes (e.g. `c'u'rl` -> `curl`,
+/// `s"h"` -> `sh`, `r\m` -> `rm`) while preserving multi-word quoted arguments like `'a && b'`.
+priv fn strip_intra_word_quotes(seg: str) -> str {
+    let n = seg.len()
+    let has_obf = false
+    for i in 0..n {
+        let c = seg.byte(i)
+        if c == '\'' || c == '"' || c == '\\' {
+            has_obf = true
+            break
+        }
+    }
+    if !has_obf { return seg.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = seg.byte(i)
+        if c == '\'' || c == '"' {
+            let q = c
+            let left_adj = i > 0 && is_shell_word_char(seg.byte(i - 1))
+            let j = i + 1
+            let has_ws_or_op = false
+            while j < n {
+                let ch = seg.byte(j)
+                if q == '"' && ch == '\\' && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if ch == q { break }
+                if !is_shell_word_char(ch) { has_ws_or_op = true }
+                j += 1
+            }
+            if j < n && seg.byte(j) == q {
+                let right_adj = j + 1 < n && is_shell_word_char(seg.byte(j + 1))
+                // Strip only genuine intra-word split quotes (or empty quotes adjacent to a word).
+                if (left_adj || right_adj) && !has_ws_or_op {
+                    let k = i + 1
+                    while k < j {
+                        let ch = seg.byte(k)
+                        if q == '"' && ch == '\\' && k + 1 < j {
+                            out.push_byte(seg.byte(k + 1))
+                            k += 2
+                            continue
+                        }
+                        out.push_byte(ch)
+                        k += 1
+                    }
+                    i = j + 1
+                    continue
+                }
+                // Preserve quoted group verbatim.
+                let k = i
+                while k <= j {
+                    out.push_byte(seg.byte(k))
+                    k += 1
+                }
+                i = j + 1
+                continue
+            }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = seg.byte(i + 1)
+            if is_shell_word_char(nxt) && nxt != '\'' && nxt != '"' && nxt != '\\' {
+                out.push_byte(nxt)
+                i += 2
+                continue
+            }
+            out.push_byte(c)
+            out.push_byte(nxt)
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? seg.clone()
+}
+
+/// If a segment starts with an absolute binary path (e.g. `/usr/bin/curl http://...`),
+/// replace only the command head with its basename (`curl http://...`).
+priv fn normalize_segment_cmd_head(seg: str) -> str {
+    let n = seg.len()
+    let i: u64 = 0
+    while i < n && is_shell_ws_byte(seg.byte(i)) { i += 1 }
+    if i >= n || seg.byte(i) != '/' { return seg.clone() }
+    let start = i
+    while i < n && is_shell_word_char(seg.byte(i)) && seg.byte(i) != '\'' && seg.byte(i) != '"' {
+        i += 1
+    }
+    let head = slice_owned(seg, start, i)
+    if head.contains("=") || head.contains("$") { return seg.clone() }
+    let base = path_basename(head)
+    if base == "" || base == "/" || base == head { return seg.clone() }
+    let prefix = slice_owned(seg, 0, start)
+    let rest = slice_owned(seg, i, n)
+    "$prefix$base$rest"
+}
+
+/// Deobfuscate a shell command string while preserving segment operators and quoted multi-word args.
+pub fn deobfuscate_shell_cmd(cmd: str) -> str {
+    let cont = strip_line_continuations(cmd)
+    let expanded = expand_unquoted_ifs(cont)
+    let out = std.bytes.Bytes.with_capacity(expanded.len())
+    let seg_buf = std.bytes.Bytes.new()
+    let n = expanded.len()
+    let i: u64 = 0
+    while i < n {
+        let c = expanded.byte(i)
+        if c == '\'' {
+            seg_buf.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = expanded.byte(i)
+                seg_buf.push_byte(ch)
+                i += 1
+                if ch == '\'' { break }
+            }
+            continue
+        }
+        if c == '"' {
+            seg_buf.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = expanded.byte(i)
+                seg_buf.push_byte(ch)
+                i += 1
+                if ch == '\\' && i < n {
+                    seg_buf.push_byte(expanded.byte(i))
+                    i += 1
+                    continue
+                }
+                if ch == '"' { break }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            seg_buf.push_byte(c)
+            seg_buf.push_byte(expanded.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '|' || c == ';' || c == '\n' || c == '\r' || c == '&' {
+            let is_fd_redir = c == '&' && (
+                (i > 0 && (expanded.byte(i - 1) == '>' || expanded.byte(i - 1) == '<')) ||
+                (i + 1 < n && expanded.byte(i + 1) == '>')
+            )
+            if is_fd_redir {
+                seg_buf.push_byte(c)
+                i += 1
+                continue
+            }
+            let raw_seg = seg_buf.to_str() ?? ""
+            seg_buf.clear()
+            let clean_seg = normalize_segment_cmd_head(strip_intra_word_quotes(raw_seg))
+            out.push_str(clean_seg)
+            if c == '&' && i + 1 < n && expanded.byte(i + 1) == '&' {
+                out.push_str("&&")
+                i += 2
+            } else if c == '|' && i + 1 < n && (expanded.byte(i + 1) == '|' || expanded.byte(i + 1) == '&') {
+                out.push_byte(c)
+                out.push_byte(expanded.byte(i + 1))
+                i += 2
+            } else if c == '\r' && i + 1 < n && expanded.byte(i + 1) == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                i += 2
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+            continue
+        }
+        seg_buf.push_byte(c)
+        i += 1
+    }
+    let last_raw = seg_buf.to_str() ?? ""
+    if last_raw != "" {
+        out.push_str(normalize_segment_cmd_head(strip_intra_word_quotes(last_raw)))
+    }
+    out.to_str() ?? expanded
+}
+
+priv fn extract_shell_c_inner(bin: str, argv: [str]) -> Option<str> {
+    if bin != "sh" && bin != "bash" && bin != "zsh" && bin != "dash" { return .None }
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "--" { return .None }
+        if t == "-o" || t == "+o" || t == "--rcfile" || t == "--init-file" {
+            i += 2
+            continue
+        }
+        if t.starts_with("-") && t.len() >= 2 && !t.starts_with("--") {
+            let ends_c = t.byte(t.len() - 1) == 'c'
+            let all_flags = true
+            for j in 1..t.len() {
+                if !is_alpha_b(t.byte(j)) {
+                    all_flags = false
+                    break
+                }
+            }
+            if ends_c && all_flags && i + 1 < n {
+                return .Some(argv[i + 1].clone())
+            }
+            i += 1
+            continue
+        }
+        if t == "--command" && i + 1 < n {
+            return .Some(argv[i + 1].clone())
+        }
+        break
+    }
+    .None
+}
+
+priv fn strip_outer_subshell_parens(seg_in: str) -> str {
+    let s = seg_in.trim()
+    while s.len() >= 2 && s.byte(0) == '(' && s.byte(s.len() - 1) == ')' {
+        let depth: u64 = 0
+        let balanced = true
+        let i: u64 = 0
+        let n = s.len()
+        while i < n {
+            let c = s.byte(i)
+            if c == '\'' {
+                i += 1
+                while i < n && s.byte(i) != '\'' { i += 1 }
+                i += 1
+                continue
+            }
+            if c == '"' {
+                i += 1
+                while i < n {
+                    if s.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+                    if s.byte(i) == '"' { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if c == '\\' && i + 1 < n { i += 2; continue }
+            if c == '(' { depth += 1 }
+            else if c == ')' {
+                if depth == 0 { balanced = false; break }
+                depth -= 1
+                if depth == 0 && i < n - 1 {
+                    balanced = false
+                    break
+                }
+            }
+            i += 1
+        }
+        if !balanced || depth != 0 { break }
+        s = slice_owned(s, 1, s.len() - 1).trim()
+    }
+    s
+}
+
+priv fn push_shell_segment(mut segments: Vec<str>, raw_seg: str) {
+    let seg = strip_outer_subshell_parens(raw_seg)
+    if seg != "" && !seg.starts_with("#") {
+        segments.push(seg)
+    }
+}
+
+pub fn split_shell_segments(cmd_in: str) -> Vec<str> {
+    let cmd = strip_line_continuations(cmd_in)
+    let segments: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = cmd.len()
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            cur.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = cmd.byte(i)
+                cur.push_byte(ch)
+                i += 1
+                if ch == '\'' { break }
+            }
+            continue
+        }
+        if c == '"' {
+            cur.push_byte(c)
+            i += 1
+            while i < n {
+                let ch = cmd.byte(i)
+                cur.push_byte(ch)
+                i += 1
+                if ch == '\\' && i < n {
+                    cur.push_byte(cmd.byte(i))
+                    i += 1
+                    continue
+                }
+                if ch == '"' { break }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            cur.push_byte(c)
+            cur.push_byte(cmd.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '\r' {
+            if i + 1 < n && cmd.byte(i + 1) == '\n' { i += 1 }
+            push_shell_segment(mut segments, cur.to_str() ?? "")
+            cur.clear()
+            i += 1
+            continue
+        }
+        if c == '\n' || c == ';' {
+            push_shell_segment(mut segments, cur.to_str() ?? "")
+            cur.clear()
+            i += 1
+            continue
+        }
+        if c == '&' {
+            if i + 1 < n && cmd.byte(i + 1) == '&' {
+                push_shell_segment(mut segments, cur.to_str() ?? "")
+                cur.clear()
+                i += 2
+                continue
+            }
+            // Keep fd/combined redirections (`2>&1`, `<&0`, `&>/dev/null`) in the same segment.
+            let prev = if i > 0 { cmd.byte(i - 1) } else { 0u8 }
+            let next = if i + 1 < n { cmd.byte(i + 1) } else { 0u8 }
+            if prev == '>' || prev == '<' || next == '>' {
+                cur.push_byte(c)
+                i += 1
+                continue
+            }
+            // Standalone `&` background separator starts a new command segment.
+            push_shell_segment(mut segments, cur.to_str() ?? "")
+            cur.clear()
+            i += 1
+            continue
+        }
+        if c == '|' {
+            push_shell_segment(mut segments, cur.to_str() ?? "")
+            cur.clear()
+            if i + 1 < n && (cmd.byte(i + 1) == '|' || cmd.byte(i + 1) == '&') {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    push_shell_segment(mut segments, cur.to_str() ?? "")
+    segments
+}
+
+priv fn is_env_assign(s: str) -> bool {
+    if s.len() < 2 { return false }
+    if !is_alpha_start_b(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '=' { return true }
+        if !is_ident_cont_b(c) { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn is_subcommand_token(s: str) -> bool {
+    if s.len() == 0 { return false }
+    if !is_alpha_b(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !is_alpha_b(c) && !is_digit_b(c) && c != ':' && c != '_' && c != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_negative_int_flag(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' { return false }
+    for i in 1..s.len() {
+        if !is_digit_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub struct UnwrappedCmd {
+    pub argv: Vec<str>
+    pub wrappers: Vec<str>
+    pub env_keys: Vec<str>
+}
+
+pub fn unwrap_shell_wrappers(argv_in: [str]) -> UnwrappedCmd {
+    let tokens: Vec<str> = []
+    for i in 0..argv_in.len() {
+        tokens.push(argv_in[i].clone())
+    }
+    let wrappers: Vec<str> = []
+    let env_keys: Vec<str> = []
+
+    while tokens.len() > 0 {
+        let head = tokens[0].clone()
+        let base = path_basename(head)
+
+        if is_env_assign(head) {
+            if tokens.len() == 1 { break }
+            if find_byte(head, '=', 0) is .Some(eq) {
+                str_vec_push_unique(mut env_keys, slice_owned(head, 0, eq))
+            }
+            wrappers.push("env-assign")
+            tokens = tokens.slice(1, tokens.len())
+            continue
+        }
+
+        if base == "env" {
+            let i: u64 = 1
+            let split_str: Option<str> = .None
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "--" {
+                    i += 1
+                    break
+                }
+                if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" {
+                    i += 2
+                    continue
+                }
+                if t == "-S" || t == "--split-string" {
+                    if i + 1 < tokens.len() {
+                        split_str = .Some(tokens[i + 1].clone())
+                    }
+                    i += 2
+                    continue
+                }
+                if t.starts_with("--unset=") || t.starts_with("--chdir=") {
+                    i += 1
+                    continue
+                }
+                if t.starts_with("--split-string=") {
+                    split_str = .Some(slice_owned(t, 15, t.len()))
+                    i += 1
+                    continue
+                }
+                if (t.starts_with("-u") && t.len() > 2) || (t.starts_with("-") && t.len() > 1) {
+                    i += 1
+                    continue
+                }
+                if is_env_assign(t) {
+                    if find_byte(t, '=', 0) is .Some(eq) {
+                        str_vec_push_unique(mut env_keys, slice_owned(t, 0, eq))
+                    }
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if split_str is .Some(ss) {
+                let parsed = tokenize_command_line(ss)
+                if parsed.len() > 0 {
+                    wrappers.push("env")
+                    for j in i..tokens.len() {
+                        parsed.push(tokens[j].clone())
+                    }
+                    tokens = parsed
+                    continue
+                }
+            }
+            if i < tokens.len() {
+                wrappers.push("env")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "timeout" {
+            let i: u64 = 1
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "--" {
+                    i += 1
+                    break
+                }
+                if t == "-k" || t == "--kill-after" || t == "-s" || t == "--signal" {
+                    i += 2
+                    continue
+                }
+                if t.starts_with("--kill-after=") || t.starts_with("--signal=") ||
+                   (t.starts_with("-k") && t.len() > 2) || (t.starts_with("-s") && t.len() > 2) {
+                    i += 1
+                    continue
+                }
+                if t.starts_with("-") && t.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if i + 1 < tokens.len() {
+                wrappers.push("timeout")
+                tokens = tokens.slice(i + 1, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "nohup" {
+            let i: u64 = 1
+            if i < tokens.len() && tokens[i] == "--" { i += 1 }
+            if i < tokens.len() {
+                wrappers.push("nohup")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "nice" {
+            let i: u64 = 1
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "--" {
+                    i += 1
+                    break
+                }
+                if t == "-n" || t == "--adjustment" {
+                    i += 2
+                    continue
+                }
+                if t.starts_with("--adjustment=") || (t.starts_with("-n") && t.len() > 2) || is_negative_int_flag(t) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if i < tokens.len() {
+                wrappers.push("nice")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "command" {
+            let i: u64 = 1
+            let is_lookup = false
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "--" {
+                    i += 1
+                    break
+                }
+                if t == "-v" || t == "-V" {
+                    is_lookup = true
+                    break
+                }
+                if t == "-p" {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if !is_lookup && i < tokens.len() {
+                wrappers.push("command")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "builtin" {
+            let i: u64 = 1
+            if i < tokens.len() && tokens[i] == "--" { i += 1 }
+            if i < tokens.len() {
+                wrappers.push("builtin")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        if base == "exec" {
+            let i: u64 = 1
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "--" {
+                    i += 1
+                    break
+                }
+                if t == "-a" {
+                    i += 2
+                    continue
+                }
+                if t == "-c" || t == "-l" {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if i < tokens.len() {
+                wrappers.push("exec")
+                tokens = tokens.slice(i, tokens.len())
+                continue
+            }
+            break
+        }
+
+        break
+    }
+
+    UnwrappedCmd { argv: tokens, wrappers, env_keys: sort_dedup_strs(mut env_keys) }
+}
+
+priv fn is_subcommand_bin(bin: str) -> bool {
+    bin == "pnpm" || bin == "npm" || bin == "yarn" || bin == "bun" || bin == "npx" || bin == "pnpx" ||
+    bin == "bunx" || bin == "cargo" || bin == "go" || bin == "rustup" || bin == "docker" || bin == "podman" ||
+    bin == "kubectl" || bin == "helm" || bin == "systemctl" || bin == "journalctl" || bin == "launchctl" ||
+    bin == "service" || bin == "gh" || bin == "git" || bin == "hg" || bin == "jj" || bin == "brew" ||
+    bin == "apt" || bin == "apt-get" || bin == "pip" || bin == "pip3" || bin == "uv" || bin == "poetry" ||
+    bin == "conda" || bin == "xcrun" || bin == "xcodebuild" || bin == "simctl" || bin == "swift" ||
+    bin == "gradle" || bin == "mvn" || bin == "make" || bin == "just" || bin == "terraform" ||
+    bin == "pulumi" || bin == "aws" || bin == "gcloud" || bin == "az" || bin == "fly" || bin == "flyctl" ||
+    bin == "wrangler" || bin == "vercel" || bin == "prisma" || bin == "drizzle-kit" || bin == "playwright" ||
+    bin == "vitest" || bin == "jest" || bin == "pytest" || bin == "mypy" || bin == "ruff" || bin == "eslint" ||
+    bin == "prettier" || bin == "biome" || bin == "next" || bin == "vite" || bin == "turbo" || bin == "nx" ||
+    bin == "tmux" || bin == "screen" || bin == "tailscale" || bin == "zfs" || bin == "ip" || bin == "ss"
+}
+
+pub fn is_destructive_bin(bin: str) -> bool {
+    bin == "rm" || bin == "sudo" || bin == "pkill" || bin == "kill" || bin == "dd" || bin == "mkfs" ||
+    bin == "chmod" || bin == "chown" || bin == "rmdir" || bin == "su" || bin == "doas" || bin == "killall" ||
+    bin == "fdisk" || bin == "parted" || bin == "chgrp" || bin == "mount" || bin == "umount" ||
+    bin == "reboot" || bin == "shutdown" || bin == "poweroff" || bin == "halt" || bin == "crontab" ||
+    bin == "launchctl" || bin == "sh" || bin == "bash" || bin == "zsh" || bin == "dash"
+}
+
+priv fn is_read_only_shell_bin(bin: str) -> bool {
+    bin == "cd" || bin == "pwd" || bin == "ls" || bin == "ll" || bin == "la" || bin == "echo" ||
+    bin == "printf" || bin == "cat" || bin == "head" || bin == "tail" || bin == "wc" || bin == "grep" ||
+    bin == "egrep" || bin == "fgrep" || bin == "rg" || bin == "ag" || bin == "ack" || bin == "fd" ||
+    bin == "which" || bin == "whereis" || bin == "type" || bin == "whoami" || bin == "id" || bin == "uname" ||
+    bin == "hostname" || bin == "date" || bin == "true" || bin == "false" || bin == "test" || bin == "[" ||
+    bin == "stat" || bin == "file" || bin == "readlink" || bin == "realpath" || bin == "dirname" ||
+    bin == "basename" || bin == "du" || bin == "df" || bin == "env" || bin == "printenv" || bin == "diff" ||
+    bin == "cmp" || bin == "comm" || bin == "uniq" || bin == "cut" || bin == "tr" || bin == "nl" ||
+    bin == "jq" || bin == "yq" || bin == "md5sum" || bin == "sha256sum" || bin == "shasum" || bin == "tree" ||
+    bin == "ps" || bin == "pgrep" || bin == "lsof" || bin == "sleep" || bin == "seq" || bin == "expr"
+}
+
+pub fn extract_shell_subcommand(bin: str, argv: [str]) -> str {
+    if !is_subcommand_bin(bin) || argv.len() < 2 { return "" }
+    let i: u64 = 1
+    while i < argv.len() {
+        let t = argv[i]
+        if t == "--" { break }
+        let takes_arg = if bin == "git" {
+            t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--exec-path" || t == "--config-env"
+        } else {
+            t == "-C" || t == "--dir" || t == "--filter" || t == "-F" || t == "--prefix" || t == "--manifest-path" || t == "--config"
+        }
+        if bin == "git" && ((t.starts_with("-C") && t.len() > 2) || (t.starts_with("-c") && t.len() > 2)) {
+            i += 1
+            continue
+        }
+        if takes_arg {
+            i += 2
+            continue
+        }
+        if t.starts_with("-") {
+            i += 1
+            continue
+        }
+        return if is_subcommand_token(t) { t.clone() } else { "" }
+    }
+    ""
+}
+
+priv fn extract_redirect_targets(seg: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = seg.len()
+    while i < n {
+        let c = seg.byte(i)
+        if c == '\'' {
+            i += 1
+            while i < n && seg.byte(i) != '\'' { i += 1 }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            i += 1
+            while i < n {
+                if seg.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if seg.byte(i) == '"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '>' {
+            let j = i + 1
+            if j < n && (seg.byte(j) == '>' || seg.byte(j) == '|') { j += 1 }
+            if j < n && seg.byte(j) == '&' {
+                j += 1
+                while j < n && is_digit_b(seg.byte(j)) { j += 1 }
+                i = j
+                continue
+            }
+            while j < n && (seg.byte(j) == ' ' || seg.byte(j) == '\t') { j += 1 }
+            let start = j
+            while j < n {
+                let ch = seg.byte(j)
+                if ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' || ch == '&' || ch == '|' || ch == '<' || ch == '>' {
+                    break
+                }
+                j += 1
+            }
+            let target = slice_owned(seg, start, j).trim()
+            if target != "" && target != "/dev/null" {
+                let clean = target
+                if clean.len() >= 2 && ((clean.byte(0) == '"' && clean.byte(clean.len() - 1) == '"') || (clean.byte(0) == '\'' && clean.byte(clean.len() - 1) == '\'')) {
+                    clean = slice_owned(clean, 1, clean.len() - 1)
+                }
+                if clean != "" && clean != "/dev/null" {
+                    out.push(clean)
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn has_unsafe_redirect(seg: str) -> bool {
+    extract_redirect_targets(seg).len() > 0
+}
+

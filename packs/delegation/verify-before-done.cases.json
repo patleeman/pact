@@ -1,0 +1,53 @@
+{
+  "policyFiles": ["../base/core.policy", "./verify-before-done.policy"],
+  "cwd": "/tmp/pact-delegation",
+  "repoRoot": "/tmp/pact-delegation",
+  "nowIso": "2026-12-29T12:00:00.000Z",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-delegation",
+    "repo.secrets_dir": "/tmp/pact-delegation/.secrets"
+  },
+  "cases": [
+    {
+      "name": "blocks git.push when project-tests check is unmet (even with inherited ask)",
+      "action": "git.push",
+      "scope": "pack:delegation:verify-before-done",
+      "raw": { "remote": "origin", "branch": "feature/v1", "force": false },
+      "expect": { "effect": "require_failed", "allowExecution": false, "leaseEligible": false }
+    },
+    {
+      "name": "blocks agent.land from unknown tier without independent reviewer attestation",
+      "action": "agent.land",
+      "scope": "pack:delegation:verify-before-done",
+      "expect": { "effect": "require_failed", "allowExecution": false, "actorTier": "unknown" }
+    },
+    {
+      "name": "records non-binding trial verdict for regex-heavy agent.fork brief",
+      "action": "agent.fork",
+      "scope": "pack:delegation:verify-before-done",
+      "raw": {
+        "role": "worker",
+        "title": "Regex edit",
+        "prompt": "Match /\\b(drop|truncate)\\b/i across queries."
+      },
+      "expect": { "trialVerdictCount": 1 }
+    },
+    {
+      "name": "inherits core forbid on force-push to main",
+      "action": "git.push",
+      "scope": "pack:delegation:verify-before-done",
+      "raw": { "remote": "origin", "branch": "main", "force": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "emits reporting pref in chat",
+      "kind": "context",
+      "scope": "pack:delegation:verify-before-done",
+      "surface": "chat",
+      "expect": {
+        "effectiveFallback": "check-in",
+        "prefs": ["eng.reporting"]
+      }
+    }
+  ]
+}

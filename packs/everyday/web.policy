@@ -1,0 +1,62 @@
+# Everyday pack: web (browser navigation, reading, form fills, submits, auth).
+# Strict deep-pair fallback with zero hardcoded domain lists.
+# Add a pinned overlay with `set` / `record` declarations and `all_in` / `host_in` for trusted hosts.
+scope "pack:everyday:web" {
+  inherit "pack:base:core"
+  autonomy deep-pair
+    from pack:everyday
+
+  allow "web-allow-https-navigate" web.navigate
+    when target.url matches "https://*"
+    because "Browsing HTTPS pages is read-only."
+    from pack:everyday
+
+  allow "web-allow-https-read" web.read
+    when target.url matches "https://*"
+    because "Reading HTTPS page content is read-only."
+    from pack:everyday
+
+  allow "web-allow-fill-non-credentials" web.fill
+    when target.has_credentials == false
+    because "Pre-filling non-credential form fields is reversible before submit."
+    from pack:everyday
+
+  ask "web-ask-submit" web.submit
+    because "Pause before submitting forms on any website."
+    from pack:everyday
+
+  ask "web-ask-download" web.download
+    because "Confirm before downloading files from websites."
+    from pack:everyday
+
+  ask "web-ask-auth" web.auth
+    because "Confirm before authenticating or granting account access."
+    from pack:everyday
+
+  ask "web-ask-fill-credentials" web.fill
+    when target.has_credentials == true
+    because "Confirm before filling credential fields."
+    from pack:everyday
+
+  ask "web-ask-irreversible-kind" web.*
+    when target.action_kind in ["submit", "pay", "delete", "send", "authorize"]
+    because "Pause before irreversible web actions."
+    from pack:everyday
+
+  forbid "web-forbid-unsafe-scheme" web.navigate
+    when target.url matches "javascript:*"
+      or target.url matches "file://*"
+      or target.url matches "data:*"
+    because "Block script, local-file, and data URL navigation schemes."
+    from pack:everyday
+
+  forbid "web-forbid-http-auth" web.auth
+    when target.url matches "http://*"
+    because "Never authenticate over plaintext HTTP."
+    from pack:everyday
+
+  forbid "web-forbid-http-credential-fill" web.fill
+    when target.has_credentials == true and target.url matches "http://*"
+    because "Never fill credentials on plaintext HTTP pages."
+    from pack:everyday
+}

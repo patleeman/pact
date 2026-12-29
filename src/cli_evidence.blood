@@ -1,0 +1,346 @@
+namespace blood_pact
+
+// Trusted check runner (`blood-pact run <check>`, `blood-pact verify [check]`)
+// and evidence attestation CLI (`blood-pact attest`).
+
+priv fn resolve_cli_repo_root(repo_flag: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let raw = match repo_flag {
+        .Some(d) => {
+            let t = d.trim()
+            if t != "" { t } else { "." }
+        }
+        .None => "."
+    }
+    if resolve_git_repo_root(raw) is .Some(root) {
+        return .Ok(root)
+    }
+    .Err("not inside a git repository: $raw")
+}
+
+priv fn exit_code_of(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code
+        .Signal { number } => if number < 127u8 { 128u8 + number } else { 1u8 }
+        .Unknown => 1u8
+    }
+}
+
+priv fn run_single_registered_check(
+    state_dir: str,
+    repo_root: str,
+    reg: CheckRegistry,
+    def: CheckDef,
+    now_iso: str,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let pre_tree = match compute_candidate_tree_sha(repo_root) {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pact: $err")
+            return 1
+        }
+    }
+
+    let cmd = std.sys.command(def.argv[0].clone())
+    cmd.cwd = repo_root.clone()
+    for i in 1..def.argv.len() {
+        cmd.args.push(def.argv[i].clone())
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    let .Ok(out) = out_res else {
+        std.sys.Stdio.eprintln("pact: failed to spawn check '${def.name}' (${def.argv[0]})")
+        return 1
+    }
+
+    if out.stdout != "" {
+        std.sys.Stdio.write_out(out.stdout) catch { _ => () }
+    }
+    if out.stderr != "" {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+
+    let passed = !out.timed_out && exit_code_of(out.status) == 0u8
+    let post_tree = match compute_candidate_tree_sha(repo_root) {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pact: failed to verify tree SHA after '${def.name}': $err")
+            return 1
+        }
+    }
+
+    if post_tree != pre_tree {
+        std.sys.Stdio.eprintln("pact: check '${def.name}' modified repository files during execution (tree changed from $pre_tree to $post_tree); refusing to stamp attestation")
+        return 2
+    }
+
+    let mb = ObjBuilder.new()
+    mb.set("argv", val_list_from_strs(def.argv.view_of()))
+    mb.set_u64("elapsed_ms", out.elapsed_ms)
+    if out.timed_out { mb.set_bool("timed_out", true) }
+
+    let rec = EvidenceRecord {
+        kind: "check",
+        repo: repo_root.clone(),
+        tree_sha: pre_tree.clone(),
+        base_tree_sha: "",
+        name: def.name.clone(),
+        registry_digest: reg.digest.clone(),
+        passed,
+        timestamp: now_iso.clone(),
+        meta: mb.build(),
+    }
+    if record_evidence(state_dir, rec) is .Err(err) {
+        std.sys.Stdio.eprintln("pact: failed to record evidence for '${def.name}': $err")
+        return 1
+    }
+
+    let short_tree = if pre_tree.len() > 12 { slice_owned(pre_tree, 0, 12) } else { pre_tree.clone() }
+    let short_digest = if reg.digest.len() > 19 { slice_owned(reg.digest, 0, 19) } else { reg.digest.clone() }
+    if passed {
+        std.sys.Stdio.write_out("ok: check '${def.name}' passed (tree $short_tree, registry $short_digest)\n") catch { _ => () }
+        return 0
+    }
+    let code = if out.timed_out { 124u8 } else {
+        let c = exit_code_of(out.status)
+        if c == 0u8 { 1u8 } else { c }
+    }
+    std.sys.Stdio.eprintln("pact: check '${def.name}' failed (exit $code, tree $short_tree); not attested as passed")
+    code
+}
+
+priv fn cmd_run(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let is_verify = args.cmd == "verify"
+    if !is_verify && args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact run <check-name> [--repo-dir <dir>] [--state-dir <dir>] [--now <iso>]")
+        return 1
+    }
+    let .Some(state_dir) = resolve_state_dir(flag_get(args, "state-dir")) else {
+        std.sys.Stdio.eprintln("pact: could not resolve state directory (set --state-dir, PACT_STATE_DIR, or HOME)")
+        return 1
+    }
+    let repo_flag: Option<str> = match flag_get(args, "repo-dir") {
+        .Some(v) => .Some(v)
+        .None => flag_get(args, "repo")
+    }
+    let repo_root = match resolve_cli_repo_root(repo_flag) {
+        .Ok(r) => r
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pact: $err")
+            return 1
+        }
+    }
+    let reg = match load_check_registry(repo_root) {
+        .Ok(r) => r
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pact: $err")
+            return 1
+        }
+    }
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+
+    // Refuse to run or stamp if pact.checks.json has uncommitted/unapproved diffs vs HEAD
+    // without an explicit human_approval record matching its SHA-256 digest.
+    if !is_registry_approved(state_dir, repo_root, reg.digest, now_iso) {
+        let msg = "pact: refusing to run checks: pact.checks.json has unapproved changes compared to HEAD (digest ${reg.digest}).\nReview pact.checks.json and record human approval first:\n  blood-pact attest --kind human_approval --repo \"$repo_root\" --name pact.checks.json --registry-digest ${reg.digest} --reason \"<why>\""
+        std.sys.Stdio.eprintln(msg)
+        return 2
+    }
+
+    if args.positionals.len() > 0 {
+        let name = args.positionals[0]
+        let .Some(def) = registry_find_check(reg, name) else {
+            std.sys.Stdio.eprintln("pact: unknown check '$name' in ${reg.path}")
+            return 1
+        }
+        return run_single_registered_check(state_dir, repo_root, reg, def, now_iso)
+    }
+
+    // `verify` with no check name runs all registered checks in sorted order.
+    let names: Vec<str> = []
+    for i in 0..reg.checks.len() {
+        names.push(reg.checks[i].name.clone())
+    }
+    names.sort()
+    if names.len() == 0 {
+        std.sys.Stdio.eprintln("pact: no checks defined in ${reg.path}")
+        return 1
+    }
+    let exit_status: u8 = 0u8
+    for i in 0..names.len() {
+        if registry_find_check(reg, names[i]) is .Some(def) {
+            let rc = run_single_registered_check(state_dir, repo_root, reg, def, now_iso)
+            if rc != 0u8 && exit_status == 0u8 {
+                exit_status = rc
+            }
+        }
+    }
+    exit_status
+}
+
+priv fn cmd_attest(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(state_dir) = resolve_state_dir(flag_get(args, "state-dir")) else {
+        std.sys.Stdio.eprintln("pact: could not resolve state directory (set --state-dir, PACT_STATE_DIR, or HOME)")
+        return 1
+    }
+    if args.positionals.len() > 0 && args.positionals[0] == "list" {
+        let repo_filter = match flag_get(args, "repo") {
+            .Some(d) => resolve_git_repo_root(d) ?? strip_trailing_slash(d.trim())
+            .None => ""
+        }
+        let kind_filter = flag_get(args, "kind") ?? ""
+        let tree_filter = flag_get(args, "tree-sha") ?? ""
+        let tier_filter = to_lower_ascii((flag_get(args, "tier") ?? "").trim())
+        let depth_filter = to_lower_ascii((flag_get(args, "depth") ?? "").trim())
+        let all = load_evidence_records(state_dir)
+        let filtered: Vec<EvidenceRecord> = []
+        for i in 0..all.len() {
+            let r = all[i]
+            if repo_filter != "" && r.repo != repo_filter { continue }
+            if kind_filter != "" && r.kind != kind_filter { continue }
+            if tree_filter != "" && r.tree_sha != tree_filter { continue }
+            if tier_filter != "" {
+                let rt = to_lower_ascii((val_obj_get_str(r.meta, "tier") ?? "").trim())
+                if rt != tier_filter { continue }
+            }
+            if depth_filter != "" {
+                let rd = to_lower_ascii((val_obj_get_str(r.meta, "depth") ?? "").trim())
+                if rd != depth_filter { continue }
+            }
+            filtered.push(r.clone())
+        }
+        let json = evidence_records_to_json(filtered.view_of())
+        std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
+        return 0
+    }
+
+    let .Some(kind_raw) = flag_get(args, "kind") else {
+        std.sys.Stdio.eprintln("Usage: blood-pact attest --kind <review|human_approval> [--repo <dir>] [--tree-sha <sha>] [--base-tree-sha <sha>] [--name <name>] [--registry-digest <digest>] [--passed <true|false>] [--tier <unknown|local-small|mid|frontier>] [--depth <quick|standard|full>] [--reviewer-thread-id <id>] [--reason <text>] [--expires-at <iso>] [--state-dir <dir>]")
+        std.sys.Stdio.eprintln("       blood-pact attest list [--state-dir <dir>] [--repo <dir>] [--kind <k>] [--tree-sha <sha>] [--tier <t>] [--depth <d>]")
+        return 1
+    }
+    let kind = to_lower_ascii(kind_raw.trim())
+    if kind == "check" {
+        std.sys.Stdio.eprintln("pact: kind 'check' cannot be attested directly; use 'blood-pact run <check-name>' so the runner executes argv directly")
+        return 1
+    }
+    if kind != "review" && kind != "human_approval" {
+        std.sys.Stdio.eprintln("pact: invalid --kind '$kind_raw' (expected review|human_approval)")
+        return 1
+    }
+
+    let repo_flag: Option<str> = match flag_get(args, "repo") {
+        .Some(v) => .Some(v)
+        .None => flag_get(args, "repo-dir")
+    }
+    let repo_root = match resolve_cli_repo_root(repo_flag) {
+        .Ok(r) => r
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pact: $err")
+            return 1
+        }
+    }
+    let tree_sha = match flag_get(args, "tree-sha") {
+        .Some(ts) => {
+            let t = ts.trim()
+            if t == "" {
+                std.sys.Stdio.eprintln("pact: --tree-sha must not be empty")
+                return 1
+            }
+            t
+        }
+        .None => match compute_candidate_tree_sha(repo_root) {
+            .Ok(s) => s
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pact: $err")
+                return 1
+            }
+        }
+    }
+    let base_tree_sha = (flag_get(args, "base-tree-sha") ?? "").trim()
+    if kind == "review" && base_tree_sha == "" {
+        std.sys.Stdio.eprintln("pact: --base-tree-sha <sha> is required when --kind review")
+        return 1
+    }
+
+    let reg_digest = normalize_registry_digest(flag_get(args, "registry-digest") ?? "")
+    if kind == "human_approval" && reg_digest == "" {
+        match load_check_registry(repo_root) {
+            .Ok(reg) => { reg_digest = reg.digest }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pact: $err")
+                return 1
+            }
+        }
+    }
+
+    let default_name = if kind == "review" { "review" } else { "pact.checks.json" }
+    let name = (flag_get(args, "name") ?? default_name).trim()
+    if name == "" { name = default_name }
+
+    let passed = match flag_get(args, "passed") {
+        .Some(ps) => {
+            let pl = to_lower_ascii(ps.trim())
+            if pl == "true" {
+                true
+            } else if pl == "false" {
+                false
+            } else {
+                std.sys.Stdio.eprintln("pact: --passed must be true or false")
+                return 1
+            }
+        }
+        .None => true
+    }
+
+    let mb = ObjBuilder.new()
+    if flag_get(args, "tier") is .Some(tr) {
+        let tt = to_lower_ascii(tr.trim())
+        if tt != "" {
+            if tier_from_str(tt) is .None {
+                std.sys.Stdio.eprintln("pact: invalid --tier '$tr' (expected unknown|local-small|mid|frontier)")
+                return 1
+            }
+            mb.set_str("tier", tt)
+        }
+    }
+    if flag_get(args, "depth") is .Some(dp) {
+        let dt = to_lower_ascii(dp.trim())
+        if dt != "" {
+            if !is_valid_review_depth(dt) {
+                std.sys.Stdio.eprintln("pact: invalid --depth '$dp' (expected quick|standard|full)")
+                return 1
+            }
+            mb.set_str("depth", dt)
+        }
+    }
+    if flag_get(args, "reviewer-thread-id") is .Some(tid) {
+        if tid.trim() != "" { mb.set_str("reviewer_thread_id", tid.trim()) }
+    }
+    if flag_get(args, "reason") is .Some(rs) {
+        if rs.trim() != "" { mb.set_str("reason", rs.trim()) }
+    }
+    if flag_get(args, "expires-at") is .Some(ex) {
+        if ex.trim() != "" { mb.set_str("expires_at", ex.trim()) }
+    }
+
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let rec = EvidenceRecord {
+        kind,
+        repo: repo_root.clone(),
+        tree_sha: tree_sha.clone(),
+        base_tree_sha: base_tree_sha.clone(),
+        name: name.clone(),
+        registry_digest: reg_digest.clone(),
+        passed,
+        timestamp: now_iso,
+        meta: mb.build(),
+    }
+    if record_evidence(state_dir, rec.clone()) is .Err(err) {
+        std.sys.Stdio.eprintln("pact: $err")
+        return 1
+    }
+    let json = evidence_records_to_json([rec])
+    std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
+    0
+}

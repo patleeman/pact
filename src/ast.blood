@@ -1,0 +1,422 @@
+namespace blood_pact
+
+@derive(Eq)
+pub struct SourceSpan {
+    pub file: str
+    pub line: u64
+    pub col: u64
+}
+
+pub fn span_new(file: str, line: u64, col: u64) -> SourceSpan {
+    SourceSpan { file: file.clone(), line, col }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Effect {
+    Forbid
+    Ask
+    Allow
+}
+
+pub fn effect_name(e: Effect) -> str {
+    match e {
+        .Forbid => "forbid"
+        .Ask => "ask"
+        .Allow => "allow"
+    }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum AutonomyLevel {
+    DeepPair
+    CheckIn
+}
+
+pub fn autonomy_name(a: AutonomyLevel) -> str {
+    match a {
+        .DeepPair => "deep-pair"
+        .CheckIn => "check-in"
+    }
+}
+
+pub fn autonomy_rank(a: AutonomyLevel) -> u64 {
+    match a {
+        .CheckIn => 0
+        .DeepPair => 1
+    }
+}
+
+/// Most-cautious fallback wins: `deep-pair` beats `check-in`.
+pub fn autonomy_join(a: AutonomyLevel, b: AutonomyLevel) -> AutonomyLevel {
+    if autonomy_rank(b) > autonomy_rank(a) { b } else { a }
+}
+
+/// Ordered stakes lattice: `prototype < dev < staging < prod`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Stage {
+    Prototype
+    Dev
+    Staging
+    Prod
+}
+
+pub fn stage_name(s: Stage) -> str {
+    match s {
+        .Prototype => "prototype"
+        .Dev => "dev"
+        .Staging => "staging"
+        .Prod => "prod"
+    }
+}
+
+pub fn stage_from_str(s: str) -> Option<Stage> {
+    match s {
+        "prototype" => .Some(.Prototype)
+        "dev" => .Some(.Dev)
+        "staging" => .Some(.Staging)
+        "prod" => .Some(.Prod)
+        _ => .None
+    }
+}
+
+pub fn stage_rank(s: Stage) -> u64 {
+    match s {
+        .Prototype => 0
+        .Dev => 1
+        .Staging => 2
+        .Prod => 3
+    }
+}
+
+pub fn stage_max(a: Stage, b: Stage) -> Stage {
+    if stage_rank(b) > stage_rank(a) { b } else { a }
+}
+
+/// Ordered capability lattice: `unknown < local-small < mid < frontier`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Tier {
+    Unknown
+    LocalSmall
+    Mid
+    Frontier
+}
+
+pub fn tier_name(t: Tier) -> str {
+    match t {
+        .Unknown => "unknown"
+        .LocalSmall => "local-small"
+        .Mid => "mid"
+        .Frontier => "frontier"
+    }
+}
+
+pub fn tier_from_str(s: str) -> Option<Tier> {
+    match s {
+        "unknown" => .Some(.Unknown)
+        "local-small" => .Some(.LocalSmall)
+        "mid" => .Some(.Mid)
+        "frontier" => .Some(.Frontier)
+        _ => .None
+    }
+}
+
+pub fn tier_rank(t: Tier) -> u64 {
+    match t {
+        .Unknown => 0
+        .LocalSmall => 1
+        .Mid => 2
+        .Frontier => 3
+    }
+}
+
+pub fn tier_min(a: Tier, b: Tier) -> Tier {
+    if tier_rank(b) < tier_rank(a) { b } else { a }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    Matches
+    Within
+    HostIn
+    Cidr
+    AllIn
+    AnyIn
+}
+
+pub fn comp_op_name(op: CompOp) -> str {
+    match op {
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .In => "in"
+        .Matches => "matches"
+        .Within => "within"
+        .HostIn => "host_in"
+        .Cidr => "cidr"
+        .AllIn => "all_in"
+        .AnyIn => "any_in"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UntilUnit {
+    Days
+    Hours
+}
+
+pub fn until_unit_name(u: UntilUnit) -> str {
+    match u {
+        .Days => "d"
+        .Hours => "h"
+    }
+}
+
+pub enum UntilClause {
+    Date(str)
+    Duration { amount: f64, unit: UntilUnit }
+}
+
+pub fn format_until(u: UntilClause) -> str {
+    match u {
+        .Date(d) => d.clone()
+        .Duration { amount, unit } => {
+            let n = amount.to_i64()
+            let u_s = until_unit_name(unit)
+            if amount == n.to_f64() { "$n $u_s" } else { "$amount $u_s" }
+        }
+    }
+}
+
+pub enum ExprArg {
+    Lit(Val)
+    StageLit(Stage)
+    TierLit(Tier)
+    Path { parts: Vec<str> }
+}
+
+pub struct NamedArg {
+    pub name: str
+    pub value: ExprArg
+}
+
+pub enum Expr {
+    Or { left: Box<Expr>, right: Box<Expr>, span: SourceSpan }
+    And { left: Box<Expr>, right: Box<Expr>, span: SourceSpan }
+    Not { operand: Box<Expr>, span: SourceSpan }
+    Cmp { left: Vec<str>, op: CompOp, right: ExprArg, span: SourceSpan }
+    Path { parts: Vec<str>, span: SourceSpan }
+    MatchCall { name: str, args: Vec<ExprArg>, span: SourceSpan }
+    CheckCall { name: str, args: Vec<NamedArg>, span: SourceSpan }
+}
+
+pub fn expr_span(e: Expr) -> SourceSpan {
+    match e {
+        .Or { span, .. } => span.clone()
+        .And { span, .. } => span.clone()
+        .Not { span, .. } => span.clone()
+        .Cmp { span, .. } => span.clone()
+        .Path { span, .. } => span.clone()
+        .MatchCall { span, .. } => span.clone()
+        .CheckCall { span, .. } => span.clone()
+    }
+}
+
+pub struct ActionArgMatch {
+    pub name: str
+    pub value: Val
+}
+
+pub struct ActionPattern {
+    pub pattern: str
+    pub args: Vec<ActionArgMatch>
+}
+
+pub struct Clauses {
+    pub when_expr: Option<Expr>
+    pub unless_expr: Option<Expr>
+    pub because: Option<str>
+    pub from: Vec<str>
+    pub expires: Option<str>
+    pub until: Option<UntilClause>
+    pub relaxes: Option<str>
+    pub notify: bool
+}
+
+pub fn clauses_empty() -> Clauses {
+    Clauses {
+        when_expr: .None
+        unless_expr: .None
+        because: .None
+        from: []
+        expires: .None
+        until: .None
+        relaxes: .None
+        notify: false
+    }
+}
+
+pub enum RequirementExpr {
+    Check { name: str, args: Vec<NamedArg> }
+    Provenance
+    Reviewer
+    ReplayDiff
+}
+
+pub struct InheritStmt {
+    pub parents: Vec<str>
+    pub span: SourceSpan
+}
+
+pub struct AutonomyStmt {
+    pub level: AutonomyLevel
+    pub clauses: Clauses
+    pub span: SourceSpan
+}
+
+pub struct StageFloorStmt {
+    pub stage: Stage
+    pub clauses: Clauses
+    pub span: SourceSpan
+}
+
+pub struct RuleStmt {
+    pub id: str
+    pub has_explicit_id: bool
+    pub is_trial: bool
+    pub is_sticky: bool
+    pub effect: Effect
+    pub action: ActionPattern
+    pub relaxes: Option<str>
+    pub notify: bool
+    pub clauses: Clauses
+    pub span: SourceSpan
+}
+
+pub struct RequireStmt {
+    pub id: str
+    pub has_explicit_id: bool
+    pub is_trial: bool
+    pub requirement: RequirementExpr
+    pub action: Option<ActionPattern>
+    pub clauses: Clauses
+    pub span: SourceSpan
+}
+
+pub struct FactStmt {
+    pub id: str
+    pub key: str
+    pub value: Val
+    pub when_expr: Option<Expr>
+    pub unless_expr: Option<Expr>
+    pub because: Option<str>
+    pub from: Vec<str>
+    pub expires: Option<str>
+    pub span: SourceSpan
+}
+
+pub struct PrefStmt {
+    pub id: str
+    pub key: str
+    pub value: str
+    pub when_expr: Option<Expr>
+    pub unless_expr: Option<Expr>
+    pub because: Option<str>
+    pub from: Vec<str>
+    pub expires: Option<str>
+    pub span: SourceSpan
+}
+
+pub enum SetOp {
+    Union
+    Diff
+}
+
+pub enum SetTerm {
+    Lit(Vec<str>)
+    Ref(str)
+}
+
+pub struct SetTermOp {
+    pub op: SetOp
+    pub term: SetTerm
+    pub span: SourceSpan
+}
+
+pub struct SetStmt {
+    pub id: str
+    pub name: str
+    pub first: SetTerm
+    pub rest: Vec<SetTermOp>
+    pub because: Option<str>
+    pub from: Vec<str>
+    pub expires: Option<str>
+    pub span: SourceSpan
+}
+
+pub enum RecordFieldVal {
+    Scalar(Val)
+    FlatList(Vec<Val>)
+    SetRef(str)
+    Nested
+}
+
+pub struct RecordField {
+    pub name: str
+    pub value: RecordFieldVal
+    pub span: SourceSpan
+}
+
+pub struct RecordStmt {
+    pub id: str
+    pub name: str
+    pub fields: Vec<RecordField>
+    pub because: Option<str>
+    pub from: Vec<str>
+    pub expires: Option<str>
+    pub span: SourceSpan
+}
+
+pub enum ScopeStmt {
+    Inherit(InheritStmt)
+    Autonomy(AutonomyStmt)
+    StageFloor(StageFloorStmt)
+    Rule(RuleStmt)
+    Require(RequireStmt)
+    Fact(FactStmt)
+    Pref(PrefStmt)
+    SetDecl(SetStmt)
+    RecordDecl(RecordStmt)
+}
+
+pub struct ScopeDecl {
+    pub name: str
+    pub stmts: Vec<ScopeStmt>
+    pub file: str
+    pub span: SourceSpan
+}
+
+pub struct PolicyDoc {
+    pub file: str
+    pub scopes: Vec<ScopeDecl>
+}
+
+pub struct PolicyParseError {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+pub fn format_parse_error(e: PolicyParseError) -> str {
+    "${e.file}:${e.line}:${e.col}: ${e.message}"
+}

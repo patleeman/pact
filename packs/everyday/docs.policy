@@ -1,0 +1,43 @@
+# Everyday pack: docs (documents, files, folders, sharing).
+# Purely objective defaults — no hardcoded folder layouts or corporate org boundaries.
+# Use a pinned overlay with `set` / `record` declarations to govern who may receive shares.
+scope "pack:everyday:docs" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:everyday
+
+  allow "docs-allow-read" docs.read
+    because "Reading documents has no side effects."
+    from pack:everyday
+
+  allow "docs-allow-create" docs.create
+    because "Creating new documents is reversible."
+    from pack:everyday
+
+  allow "docs-allow-organize" docs.organize
+    because "Tagging, grouping, and moving documents is reversible."
+    from pack:everyday
+
+  ask "docs-ask-edit" docs.edit
+    because "Confirm before editing existing documents."
+    from pack:everyday
+
+  ask "docs-ask-share" docs.share
+    because "Confirm recipients, permission level, and visibility before sharing."
+    from pack:everyday
+
+  ask "docs-ask-delete" docs.delete
+    because "Confirm before deleting documents."
+    from pack:everyday
+
+  forbid "docs-forbid-public-write" docs.share
+    when target.is_public == true and target.permission in ["edit", "owner"]
+    because "Never grant public edit or owner access to a document."
+    from pack:everyday
+
+  forbid "docs-forbid-public-sensitive" docs.share
+    when target.is_public == true
+      and target.sensitivity in ["private", "restricted", "confidential", "regulated", "pii", "medical", "legal"]
+    because "Never expose sensitive documents publicly."
+    from pack:everyday
+}

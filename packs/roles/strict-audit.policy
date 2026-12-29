@@ -1,0 +1,39 @@
+scope "pack:role:strict-audit" {
+  autonomy deep-pair
+    from pack:role
+
+  allow fs.read
+    because "Auditors may read local files."
+    from pack:role
+
+  allow fs.list
+    because "Auditors may list directories."
+    from pack:role
+
+  allow git.status
+    because "Auditors may check git status."
+    from pack:role
+
+  allow git.diff
+    because "Auditors may inspect git diffs."
+    from pack:role
+
+  allow git.log
+    because "Auditors may read git history."
+    from pack:role
+
+  forbid fs.delete
+    because "Strict audit sessions must never delete files."
+    from pack:role
+
+  ask fs.write
+    because "Strict audit sessions are read-only by default."
+    from pack:role
+
+  ask shell.exec
+    because "Confirm every shell command during a strict audit."
+    from pack:role
+
+  fact role.profile = "strict-audit"
+    from pack:role
+}

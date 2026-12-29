@@ -1,0 +1,101 @@
+# Generated from supabase/agent-skills (MIT) and supabase/mcp (Apache-2.0).
+# Upstream: https://github.com/supabase/agent-skills, https://github.com/supabase/mcp
+# Fact bytes: 1341/3072 | Pref bytes: 487/1024
+scope "pack:domain:supabase" {
+  autonomy check-in
+    from pack:domain
+
+  # -- Hard gates: secrets -------------------------------------------------
+  forbid secret.write
+    when target.kind in ["policy", "git", "notes", "ledger", "wiki", "client-env", "frontend", "supabase-config"]
+    because "Never write Supabase secrets into policy, git, notes, ledger, wiki, client env, frontend, or Supabase config files."
+    from pack:domain
+
+  forbid shell.exec
+    when target.cmd matches "*SUPABASE_SERVICE_ROLE_KEY=*"
+      or target.cmd matches "*NEXT_PUBLIC_*SERVICE_ROLE*"
+      or target.cmd matches "*VITE_*SERVICE_ROLE*"
+      or target.cmd matches "*service_role*NEXT_PUBLIC_*"
+      or target.cmd matches "*service_role*VITE_*"
+    because "Never pass SUPABASE_SERVICE_ROLE_KEY inline or expose service_role through NEXT_PUBLIC_* or VITE_* env vars."
+    from pack:domain
+
+  # -- Destructive SQL gates -----------------------------------------------
+  forbid sql.query
+    when target.env == "prod" and target.is_destructive == true
+    because "Block destructive SQL queries against production Supabase databases."
+    from pack:domain
+
+  forbid sql.exec
+    when target.env == "prod" and target.is_destructive == true
+    because "Block destructive SQL execution against production Supabase databases."
+    from pack:domain
+
+  forbid shell.exec
+    when target.cmd matches "*DROP TABLE*"
+      or target.cmd matches "*DROP DATABASE*"
+      or target.cmd matches "*TRUNCATE *"
+      or target.cmd matches "*drop table*"
+      or target.cmd matches "*drop database*"
+      or target.cmd matches "*truncate *"
+    because "Block destructive raw SQL (DROP/TRUNCATE) run through the shell."
+    from pack:domain
+
+  # -- Remote & mutating CLI gates -----------------------------------------
+  ask shell.exec
+    when target.cmd matches "*supabase db push*"
+      or target.cmd matches "*supabase db reset*--linked*"
+      or target.cmd matches "*supabase functions deploy*"
+      or target.cmd matches "*supabase migration up*--linked*"
+      or target.cmd matches "*supabase projects delete*"
+      or target.cmd matches "*supabase secrets set*"
+    because "Confirm remote or mutating Supabase CLI operations before touching linked projects."
+    from pack:domain
+
+  # -- Safe local / read-only CLI commands ---------------------------------
+  allow shell.exec
+    when target.cmd matches "supabase status*"
+      or target.cmd matches "supabase db diff*"
+      or target.cmd matches "supabase start*"
+      or target.cmd matches "supabase stop*"
+      or target.cmd matches "supabase migration list --local*"
+      or target.cmd matches "supabase db advisors*"
+      or target.cmd matches "supabase --version*"
+    because "Local status, diff, start/stop, advisors, version, and local migration checks are safe."
+    from pack:domain
+
+  allow sql.query
+    when target.env in ["dev", "test", "staging"] and target.is_destructive == false
+    because "Non-destructive SQL queries outside production are safe."
+    from pack:domain
+
+  # -- Distilled Postgres and Supabase invariants --------------------------
+  fact sb.pg_priorities = "8 Postgres priorities (query-, conn-, security-, schema-, lock-, data-, monitor-, advanced-) apply anywhere; use EXPLAIN ANALYZE, transaction-mode pooling, and index RLS/FK columns."
+    when service == "postgres" or path matches "**/*.sql" or cmd matches "*psql*" or cmd matches "*supabase*"
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase-postgres-best-practices/references/_sections.md, uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase-postgres-best-practices/SKILL.md
+
+  fact sb.rls = "RLS on every table in exposed schemas (incl public); auth.role() deprecated, use TO authenticated with ownership USING; UPDATE needs SELECT + WITH CHECK; views need WITH (security_invoker = true); avoid SECURITY DEFINER in public."
+    when service == "postgres" or path matches "**/*.sql" or path matches "**/supabase/**" or cmd matches "*supabase*"
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase/SKILL.md
+
+  fact sb.auth_secrets = "Never trust user_metadata in JWT authz (use app_metadata); never expose service_role in client/frontend env (NEXT_PUBLIC_*, VITE_*); use scoped PATs for CLI and MCP."
+    when path matches "**/.env*" or path matches "**/supabase/**" or cmd matches "*supabase*" or service in ["supabase", "mcp"]
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase/SKILL.md
+
+  fact sb.schema_workflow = "Declarative supabase/schemas/ vs imperative supabase migration new; iterate locally with execute_sql not apply_migration; lock-free CREATE INDEX CONCURRENTLY; storage upsert needs INSERT + SELECT + UPDATE."
+    when path matches "**/supabase/migrations/**" or path matches "**/supabase/schemas/**" or cmd matches "*supabase*" or service == "supabase"
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase/SKILL.md
+
+  # -- Key engineering preferences -----------------------------------------
+  pref sb.rls_views = "Enable RLS on every table in exposed schemas, create views WITH (security_invoker = true), use TO authenticated plus ownership USING/WITH CHECK, and avoid SECURITY DEFINER in public."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase/SKILL.md
+
+  pref sb.client_keys = "Never expose service_role keys through NEXT_PUBLIC_* or VITE_* env vars; keep JWT authz on app_metadata, never user_metadata."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase/SKILL.md
+
+  pref sb.pooling_migrations = "Use transaction-mode connection pooling with indexed RLS and FK columns, and ship schema changes via lock-free CREATE INDEX CONCURRENTLY migrations instead of destructive prod DDL."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase-postgres-best-practices/SKILL.md
+}

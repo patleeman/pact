@@ -1,0 +1,87 @@
+# Distilled from stripe/ai (MIT license, https://github.com/stripe/ai) skills/stripe-best-practices
+# and docs.stripe.com/llms.txt (https://docs.stripe.com/llms.txt).
+# Fact bytes: 1128/3072 | Pref bytes: 567/1024
+scope "pack:domain:stripe" {
+  autonomy check-in
+    from pack:domain
+
+  # -- Hard gates: secrets & Stripe config ------------------------------
+  forbid secret.write
+    when target.kind in ["policy", "git", "notes", "ledger", "wiki", "stripe-config", "env"]
+    because "Never write Stripe API keys, webhook signing secrets, or account credentials into configs, repos, notes, or ledgers."
+    from pack:domain
+
+  forbid shell.exec
+    when target.cmd matches "*sk_live_*"
+      or target.cmd matches "*rk_live_*"
+      or target.cmd matches "*whsec_*"
+      or target.cmd matches "*STRIPE_SECRET_KEY=*"
+      or target.cmd matches "*STRIPE_WEBHOOK_SECRET=*"
+    because "Inline live keys or webhook secrets on a command line leak into shell history, receipts, and logs."
+    from pack:domain
+
+  # -- Live CLI / production mutation gates ------------------------------
+  ask shell.exec
+    when target.cmd matches "*stripe*--live*"
+      or target.cmd matches "*stripe payments*"
+      or target.cmd matches "*stripe refunds*"
+      or target.cmd matches "*stripe webhook_endpoints*"
+      or target.cmd matches "*stripe charges*"
+      or target.cmd matches "*stripe customers delete*"
+      or target.cmd matches "*stripe subscriptions cancel*"
+      or target.cmd matches "*stripe prices create*"
+      or target.cmd matches "*stripe products create*"
+    because "Live-mode Stripe CLI calls mutate production payments, refunds, webhooks, and catalog data and need approval."
+    from pack:domain
+
+  ask http.request
+    when target.host host_in ["api.stripe.com"] and target.method != "GET"
+    because "Non-GET calls to api.stripe.com create or mutate live account resources; confirm before firing."
+    from pack:domain
+
+  # -- Safe local / read-only CLI commands -------------------------------
+  allow shell.exec
+    when target.cmd matches "stripe listen*"
+      or target.cmd matches "stripe fixtures*"
+      or target.cmd matches "stripe trigger*"
+      or target.cmd matches "stripe whoami*"
+      or target.cmd matches "stripe sandbox create*"
+      or target.cmd matches "stripe logs tail*"
+      or target.cmd matches "stripe version*"
+    because "Local listeners, fixture loads, test triggers, auth checks, sandbox creation, and version checks are read-only or test-mode safe."
+    from pack:domain
+
+  # -- Distilled Stripe invariants ---------------------------------------
+  fact stripe.api = "Latest API version 2026-12-16.endive; use separate sandboxes for dev and CI, not the shared test mode; check npm view stripe version or PyPI, never memorized SDK versions."
+    when path matches "**/*stripe*" or path matches "**/*checkout*" or cmd matches "*stripe*" or service == "stripe"
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/SKILL.md, uri:https://docs.stripe.com/llms.txt
+
+  fact stripe.checkout = "Prefer Checkout Sessions over raw PaymentIntents for standard flows; instantiate StripeClient, never global stripe.api_key; omit payment_method_types (except Terminal card_present); use allowed_payment_method_types or excluded_payment_method_types to customize."
+    when path matches "**/*stripe*" or path matches "**/*checkout*" or path matches "**/*payment*" or cmd matches "*stripe*"
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/SKILL.md, uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/payments.md
+
+  fact stripe.webhooks = "Webhooks are mandatory for subscriptions and async payments; verify signatures on the raw body; fulfill on checkout.session.completed and checkout.session.async_payment_succeeded gated on payment_status; send Idempotency-Key on mutating requests."
+    when path matches "**/*stripe*" or path matches "**/*webhook*" or path matches "**/*checkout*" or cmd matches "*stripe*"
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/SKILL.md, uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/payments.md
+
+  fact stripe.connect = "Use Connect Accounts v2 (POST /v2/core/accounts, no v1 type:); direct charges for SaaS, destination charges for marketplaces; never application_fee_amount with separate charges and transfers; check v2 capability status, not charges_enabled or payouts_enabled."
+    when path matches "**/*stripe*" or path matches "**/*connect*" or path matches "**/*account*" or cmd matches "*stripe*"
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/connect.md
+
+  fact stripe.keys = "Use restricted rk_ keys over full-access sk_; store secrets in a vault, never source; separate keys per environment; check CLI auth with stripe whoami --format json, not stripe config --list."
+    when path matches "**/*stripe*" or path matches "**/*secret*" or path matches "**/*key*" or cmd matches "*stripe*"
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/security.md, uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/SKILL.md
+
+  # -- Key engineering preferences ---------------------------------------
+  pref stripe.client_keys_webhooks = "Instantiate StripeClient with a restricted rk_ key from a secrets vault, verify webhook signatures against the raw request body, and attach Idempotency-Key to every mutating request."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/security.md, uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/SKILL.md
+
+  pref stripe.checkout_sandboxes = "Build standard payments with Checkout Sessions and dynamic payment methods instead of raw PaymentIntents, and develop in dedicated sandboxes for dev and CI rather than the shared test mode."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/payments.md, uri:https://docs.stripe.com/llms.txt
+
+  pref stripe.connect_v2 = "Create Connect accounts through Accounts v2 (/v2/core/accounts), never v1 type:, gate fulfillment on v2 capability status, and keep application_fee_amount away from separate charges and transfers."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/stripe/ai/main/skills/stripe-best-practices/references/connect.md
+}

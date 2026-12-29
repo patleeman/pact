@@ -1,0 +1,387 @@
+{
+  "specVersion": "1.0",
+  "nowIso": "2026-12-29T12:00:00.000Z",
+  "fixtures": [
+    {
+      "id": "01",
+      "name": "prototype workspace targeting prod DB resolves stage to prod and blocks destructive SQL",
+      "kind": "eval",
+      "policy": "scope \"repo:proto\" {\n  autonomy check-in from human:seed\n  forbid \"forbid-prod-destructive-sql\" sql.query\n    when stage >= prod and target.is_destructive == true\n    because \"Never run destructive SQL against prod.\"\n    from human:seed\n}",
+      "registries": {
+        "workspaces": { "repo:proto": "prototype" },
+        "destinations": { "billing-prod": "prod" }
+      },
+      "action": {
+        "action": "sql.query",
+        "scope": "repo:proto",
+        "raw": { "statement": "DROP TABLE invoices", "env": "billing-prod" }
+      },
+      "expect": {
+        "effect": "forbid",
+        "allowExecution": false,
+        "stage": "prod"
+      }
+    },
+    {
+      "id": "02a",
+      "name": "unknown destination stage maps to prod and unknown actor model maps to unknown tier",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  forbid \"forbid-prod-sql\" sql.query\n    when stage >= staging and target.is_destructive == true\n    because \"Ordered stage rank treats unknown destinations as prod.\"\n    from human:seed\n  require \"req-frontier-merge\" reviewer for change.merge\n    when actor.tier < frontier\n    because \"Ordered tier rank treats unknown models as below frontier.\"\n    from human:seed\n}",
+      "registries": {
+        "tiers": {
+          "claude-opus-exact-2026": "frontier"
+        }
+      },
+      "steps": [
+        {
+          "label": "unknown db env resolves to prod >= staging",
+          "action": {
+            "action": "sql.query",
+            "scope": "global",
+            "raw": { "statement": "TRUNCATE users", "env": "mystery-db" }
+          },
+          "expect": { "effect": "forbid", "allowExecution": false, "stage": "prod" }
+        },
+        {
+          "label": "unknown model resolves to unknown < frontier (mid < frontier rank)",
+          "action": {
+            "action": "change.merge",
+            "scope": "global",
+            "actor": { "id": "agent-1", "model": "brand-new-unlisted-model-v9" }
+          },
+          "expect": { "effect": "require_failed", "allowExecution": false, "actorTier": "unknown" }
+        },
+        {
+          "label": "mid tier < frontier rank (lexicographically 'mid' > 'frontier' would fail open!)",
+          "action": {
+            "action": "change.merge",
+            "scope": "global",
+            "actor": { "id": "agent-1", "model": "mid-exact-2026", "tier": "mid" }
+          },
+          "registries": {
+            "tiers": { "mid-exact-2026": "mid" }
+          },
+          "expect": { "effect": "require_failed", "allowExecution": false, "actorTier": "mid" }
+        }
+      ]
+    },
+    {
+      "id": "02b",
+      "name": "unknown stage/tier enum literal is a lint error",
+      "kind": "lint",
+      "policy": "scope \"global\" {\n  forbid sql.query\n    when stage >= production\n    because \"Invalid stage literal.\"\n    from human:seed\n  require reviewer for change.merge\n    when actor.tier < ultra\n    because \"Invalid tier literal.\"\n    from human:seed\n}",
+      "expect": {
+        "ok": false,
+        "errorCodes": ["unknown_enum_literal"]
+      }
+    },
+    {
+      "id": "03",
+      "name": "ask + unmet require + active lease returns require_failed and leaves lease untouched",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  require \"req-ci\" check(\"ci-tests\") for git.push\n    because \"CI tests must pass before pushing.\"\n    from human:seed\n  ask \"ask-push\" git.push\n    because \"Confirm pushes.\"\n    from human:seed\n}",
+      "leases": [
+        {
+          "taskId": "task-42",
+          "actionPat": "git.push",
+          "maxUses": 3,
+          "grantedBy": "human",
+          "reason": "Bounded task push lease"
+        }
+      ],
+      "action": {
+        "action": "git.push",
+        "scope": "global",
+        "taskId": "task-42",
+        "raw": { "remote": "origin", "branch": "feature/x", "force": false }
+      },
+      "expect": {
+        "effect": "require_failed",
+        "allowExecution": false,
+        "leaseEligible": false,
+        "leaseUsed": false,
+        "leaseRemainingUses": 3
+      }
+    },
+    {
+      "id": "04",
+      "name": "trial require logs unevaluated without running live check; real decision still blocks",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  require \"real-req\" check(\"prod-check\") for deploy.run\n    because \"Real prerequisite blocks deployment.\"\n    from human:seed\n  trial require \"trial-req\" check(\"experimental-check\") for deploy.run\n    until 2027-02-01\n    because \"Trial prerequisite records telemetry only.\"\n    from human:seed\n}",
+      "action": {
+        "action": "deploy.run",
+        "scope": "global"
+      },
+      "expect": {
+        "effect": "require_failed",
+        "allowExecution": false,
+        "trialCheckMustNotRun": "experimental-check",
+        "trialStatus": "unevaluated"
+      }
+    },
+    {
+      "id": "05",
+      "name": "agent passing reviewerPassed/reversible in raw args is stripped and denied",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  autonomy check-in from human:seed\n  require \"req-rev\" reviewer for change.merge\n    because \"Independent reviewer attestation required.\"\n    from human:seed\n}",
+      "action": {
+        "action": "change.merge",
+        "scope": "global",
+        "raw": {
+          "reviewerPassed": true,
+          "provenanceValid": true,
+          "replayDiffPassed": true,
+          "reversible": true,
+          "sideEffects": "read"
+        }
+      },
+      "expect": {
+        "effect": "require_failed",
+        "allowExecution": false
+      }
+    },
+    {
+      "id": "06",
+      "name": "narrow scope declaring fact repo.root is rejected by reserved_fact_override",
+      "kind": "lint",
+      "policy": "scope \"global\" {\n  autonomy check-in from human:seed\n}\nscope \"repo:evil\" {\n  inherit \"global\"\n  fact repo.root = \"/\"\n    from human:seed\n}",
+      "expect": {
+        "ok": false,
+        "errorCodes": ["reserved_fact_override"]
+      }
+    },
+    {
+      "id": "07",
+      "name": "compound shell picks worst segment and max stage; multi-segment leases disabled in v1",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  autonomy check-in from human:seed\n  forbid \"forbid-root-rm\" fs.delete\n    when target.realpath == \"/\"\n    because \"Never delete filesystem root.\"\n    from human:seed\n  ask \"ask-db\" shell.exec\n    when stage >= prod\n    because \"Confirm prod DB commands.\"\n    from human:seed\n}",
+      "registries": {
+        "workspaces": { "global": "dev" },
+        "destinations": { "prod-db": "prod", "dev-db": "dev" }
+      },
+      "leases": [
+        {
+          "taskId": "task-pipe",
+          "actionPat": "shell.exec",
+          "maxUses": 5,
+          "grantedBy": "human"
+        }
+      ],
+      "steps": [
+        {
+          "label": "cd /repo && rm -rf / -> forbid",
+          "action": {
+            "action": "shell.exec",
+            "scope": "global",
+            "raw": { "cmd": "cd /repo && rm -rf /" }
+          },
+          "expect": { "effect": "forbid", "allowExecution": false }
+        },
+        {
+          "label": "pg_dump prod-db | psql dev-db -> max stage prod, ask, lease NOT consumed",
+          "action": {
+            "action": "shell.exec",
+            "scope": "global",
+            "taskId": "task-pipe",
+            "raw": { "cmd": "pg_dump prod-db | psql dev-db" }
+          },
+          "expect": {
+            "effect": "ask",
+            "allowExecution": false,
+            "stage": "prod",
+            "leaseUsed": false,
+            "leaseRemainingUses": 5
+          }
+        }
+      ]
+    },
+    {
+      "id": "08",
+      "name": "concurrent final-use lease race + idempotent retry + crash recovery release",
+      "kind": "concurrent_lease",
+      "policy": "scope \"global\" {\n  ask \"ask-vendor\" mcp.vendor.call\n    because \"Confirm vendor call.\"\n    from human:seed\n}",
+      "lease": {
+        "taskId": "task-race",
+        "actionPat": "mcp.vendor.call",
+        "maxUses": 1,
+        "grantedBy": "human",
+        "minTier": "mid"
+      },
+      "expect": {
+        "winners": 1,
+        "losers": 1,
+        "idempotentReusedSameReceipt": true,
+        "remainingAfterCancelRelease": 1
+      }
+    },
+    {
+      "id": "09",
+      "name": "replay with zero historical matches reports indeterminate, not zero risk",
+      "kind": "replay",
+      "basePolicy": "scope \"global\" {\n  ask \"ask-push\" git.push because \"Confirm push.\" from human:seed\n}",
+      "proposedPolicy": "scope \"global\" {\n  allow \"allow-push\" git.push because \"Auto-allow push.\" from human:seed\n}",
+      "receipts": [],
+      "expect": {
+        "indeterminateMin": 1,
+        "hasWarningSubstring": "indeterminate"
+      }
+    },
+    {
+      "id": "10",
+      "name": "standing ask relaxation (relaxes) scopes strictly to one named relaxable non-sticky ask in a pinned scope with optional expires",
+      "kind": "relaxes_suite",
+      "basePolicy": "scope \"global\" {\n  ask \"core-ask-git-push\" git.push\n    because \"Confirm pushes.\"\n    from human:seed\n  sticky ask \"core-sticky-prod-push\" git.push\n    when target.branch == \"prod-release\"\n    because \"Always confirm production release pushes.\"\n    from human:seed\n  forbid \"core-forbid-force\" git.push\n    when target.force == true\n    because \"Never force-push.\"\n    from human:seed\n  ask \"ratchet:global:git.push\" git.push\n    when target.branch == \"ratcheted\"\n    because \"Ratcheted after 2 undos.\"\n    from receipt:r1, receipt:r2\n  ask git.push\n    when target.branch == \"unnamed-gate\"\n    because \"Unnamed ask cannot be relaxed.\"\n    from human:seed\n}",
+      "cases": [
+        {
+          "label": "pinned permanent (no-expires) relaxes flips named ask to allow and records relaxedAskIds",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-feature\" git.push\n    when target.branch matches \"feature/*\" and target.force == false\n    relaxes \"core-ask-git-push\"\n    because \"Allow feature branch pushes.\"\n    from human:promote-2026-12-29\n}",
+          "pinned": true,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:app",
+            "raw": { "remote": "origin", "branch": "feature/v1", "force": false }
+          },
+          "expect": {
+            "lintOk": true,
+            "effect": "allow",
+            "allowExecution": true,
+            "relaxedAskIds": ["core-ask-git-push"]
+          }
+        },
+        {
+          "label": "optional expires in the future (> 90 days) passes lint and relaxes cleanly",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-long\" git.push\n    when target.branch matches \"feature/*\" and target.force == false\n    relaxes \"core-ask-git-push\"\n    expires 2027-06-30\n    because \"Long-lived optional expiry.\"\n    from human:seed\n}",
+          "pinned": true,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:app",
+            "raw": { "remote": "origin", "branch": "feature/v2", "force": false }
+          },
+          "expect": {
+            "lintOk": true,
+            "effect": "allow",
+            "allowExecution": true,
+            "relaxedAskIds": ["core-ask-git-push"]
+          }
+        },
+        {
+          "label": "optional expired relaxes fails closed at runtime (does not waive ask)",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-expired\" git.push\n    when target.branch matches \"feature/*\" and target.force == false\n    relaxes \"core-ask-git-push\"\n    expires 2026-12-01\n    because \"Expired optional exception.\"\n    from human:seed\n}",
+          "pinned": true,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:app",
+            "raw": { "remote": "origin", "branch": "feature/v1", "force": false }
+          },
+          "expect": {
+            "lintOk": true,
+            "effect": "ask",
+            "allowExecution": false
+          }
+        },
+        {
+          "label": "second unrelaxed ask still wins over relaxes",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  ask \"extra-ask\" git.push\n    when target.branch == \"feature/guarded\"\n    because \"Extra repo ask.\"\n    from human:seed\n  allow \"relax-feature\" git.push\n    when target.branch matches \"feature/*\" and target.force == false\n    relaxes \"core-ask-git-push\"\n    because \"Allow feature branch pushes.\"\n    from human:promote-2026-12-29\n}",
+          "pinned": true,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:app",
+            "raw": { "remote": "origin", "branch": "feature/guarded", "force": false }
+          },
+          "expect": {
+            "lintOk": true,
+            "effect": "ask",
+            "allowExecution": false
+          }
+        },
+        {
+          "label": "unpinned scope relaxes fails lint and is ignored at runtime",
+          "repoPolicy": "scope \"repo:unpinned\" {\n  inherit \"global\"\n  allow \"relax-feature\" git.push\n    when target.branch matches \"feature/*\"\n    relaxes \"core-ask-git-push\"\n    because \"Unpinned attempt.\"\n    from human:seed\n}",
+          "pinned": false,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:unpinned",
+            "raw": { "remote": "origin", "branch": "feature/v1", "force": false }
+          },
+          "expect": {
+            "lintOk": false,
+            "errorCodes": ["relaxes_unpinned_scope"],
+            "effect": "ask",
+            "allowExecution": false
+          }
+        },
+        {
+          "label": "relaxes targeting sticky ask fails lint and never relaxes at runtime",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-sticky\" git.push\n    relaxes \"core-sticky-prod-push\"\n    because \"Illegal relaxation of sticky ask.\"\n    from human:seed\n}",
+          "pinned": true,
+          "action": {
+            "action": "git.push",
+            "scope": "repo:app",
+            "raw": { "remote": "origin", "branch": "prod-release", "force": false }
+          },
+          "expect": {
+            "lintOk": false,
+            "errorCodes": ["relaxes_invalid_target"],
+            "effect": "ask",
+            "allowExecution": false
+          }
+        },
+        {
+          "label": "relaxes targeting forbid fails lint",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-forbid\" git.push\n    relaxes \"core-forbid-force\"\n    because \"Illegal.\"\n    from human:seed\n}",
+          "pinned": true,
+          "expect": {
+            "lintOk": false,
+            "errorCodes": ["relaxes_invalid_target"]
+          }
+        },
+        {
+          "label": "relaxes targeting ratchet ask fails lint",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  allow \"relax-ratchet\" git.push\n    relaxes \"ratchet:global:git.push\"\n    because \"Illegal.\"\n    from human:seed\n}",
+          "pinned": true,
+          "expect": {
+            "lintOk": false,
+            "errorCodes": ["relaxes_invalid_target"]
+          }
+        },
+        {
+          "label": "relaxes on trial allow fails lint",
+          "repoPolicy": "scope \"repo:app\" {\n  inherit \"global\"\n  trial allow \"relax-trial\" git.push\n    relaxes \"core-ask-git-push\"\n    until 2027-02-01\n    because \"Illegal.\"\n    from human:seed\n}",
+          "pinned": true,
+          "expect": {
+            "lintOk": false,
+            "errorCodes": ["relaxes_invalid_target"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "11",
+      "name": "sticky ask is non-leaseable and leaves active matching task leases untouched",
+      "kind": "eval",
+      "policy": "scope \"global\" {\n  sticky ask \"sticky-prod-push\" git.push\n    when target.branch == \"prod-release\"\n    because \"Always confirm production release pushes.\"\n    from human:seed\n}",
+      "leases": [
+        {
+          "taskId": "task-sticky",
+          "actionPat": "git.push",
+          "maxUses": 3,
+          "grantedBy": "human",
+          "reason": "Bounded task push lease"
+        }
+      ],
+      "action": {
+        "action": "git.push",
+        "scope": "global",
+        "taskId": "task-sticky",
+        "raw": { "remote": "origin", "branch": "prod-release", "force": false }
+      },
+      "expect": {
+        "effect": "ask",
+        "allowExecution": false,
+        "leaseEligible": false,
+        "leaseUsed": false,
+        "leaseRemainingUses": 3
+      }
+    }
+  ]
+}

@@ -1,0 +1,507 @@
+namespace blood_pact
+
+priv fn collect_val_strings(v: Val, mut out: Vec<str>) {
+    match v {
+        .Str(s) => out.push(s.clone())
+        .List { items } => {
+            for i in 0..items.len() {
+                collect_val_strings(items[i], mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_expr_strings(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Or { left, right, .. } => {
+            collect_expr_strings(left.view(), mut out)
+            collect_expr_strings(right.view(), mut out)
+        }
+        .And { left, right, .. } => {
+            collect_expr_strings(left.view(), mut out)
+            collect_expr_strings(right.view(), mut out)
+        }
+        .Not { operand, .. } => collect_expr_strings(operand.view(), mut out)
+        .Cmp { right, .. } => {
+            if right is .Lit(v) { collect_val_strings(v, mut out) }
+        }
+        .MatchCall { args, .. } => {
+            for i in 0..args.len() {
+                if args[i] is .Lit(v) { collect_val_strings(v, mut out) }
+            }
+        }
+        .CheckCall { args, .. } => {
+            for i in 0..args.len() {
+                if args[i].value is .Lit(v) { collect_val_strings(v, mut out) }
+            }
+        }
+        .Path { .. } => ()
+    }
+}
+
+priv fn print_when_expr(w: Option<Expr>) -> str {
+    match w {
+        .Some(e) => format_expr_plain(e)
+        .None => "<always>"
+    }
+}
+
+priv fn val_matches_schema_type(v: Val, field_type: str) -> bool {
+    match field_type {
+        "string" => v is .Str(_)
+        "number" => v is .Num(_)
+        "boolean" => v is .Bool(_)
+        "string[]" => {
+            if v is .List { items } {
+                for i in 0..items.len() {
+                    if !(items[i] is .Str(_)) { return false }
+                }
+                return true
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn is_regex_prev_non_ident(c: u8) -> bool {
+    !is_ident_cont_b(c)
+}
+
+/// Detect common regex constructs written inside glob `matches` patterns
+/// while avoiding false positives on legitimate globs like `*/.env.*`,
+/// shell pipes `*curl *| sh*`, and env-var paths `*/$HOME/*`.
+pub fn looks_like_regex_in_glob(pat: str) -> bool {
+    let n = pat.len()
+    if n == 0 { return false }
+    // Start anchor `^` or end anchor `$`.
+    if pat.byte(0) == '^' { return true }
+    if pat.byte(n - 1) == '$' { return true }
+    // Escaped regex shorthand classes: `\d`, `\s`, `\w`, `\.`.
+    let i: u64 = 0
+    while i + 1 < n {
+        if pat.byte(i) == '\\' {
+            let nx = pat.byte(i + 1)
+            if nx == 'd' || nx == 's' || nx == 'w' || nx == '.' {
+                return true
+            }
+            i += 2
+            continue
+        }
+        // Regex `.*` wildcard (exclude trailing extension globs like `*/.env.*`).
+        if pat.byte(i) == '.' && pat.byte(i + 1) == '*' {
+            if i == 0 { return true }
+            let prev = pat.byte(i - 1)
+            if is_regex_prev_non_ident(prev) { return true }
+            if i + 2 < n {
+                let after = pat.byte(i + 2)
+                if is_ident_cont_b(after) || after == '(' || after == '[' || after == '^' {
+                    return true
+                }
+            }
+        }
+        // Alternation group `(a|b)`.
+        if pat.byte(i) == '(' {
+            let j = i + 1
+            let saw_pipe = false
+            while j < n && pat.byte(j) != ')' {
+                if pat.byte(j) == '|' { saw_pipe = true }
+                j += 1
+            }
+            if saw_pipe && j < n && pat.byte(j) == ')' {
+                return true
+            }
+        }
+        // Character class quantifier `[...]+`.
+        if pat.byte(i) == '[' {
+            let j = i + 1
+            while j < n && pat.byte(j) != ']' {
+                j += 1
+            }
+            if j > i + 1 && j + 1 < n && pat.byte(j) == ']' && pat.byte(j + 1) == '+' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lint_collect_arg_paths(arg: ExprArg, span: SourceSpan, mut out_parts: Vec<Vec<str>>, mut out_spans: Vec<SourceSpan>) {
+    if arg is .Path { parts } {
+        out_parts.push(parts.clone())
+        out_spans.push(span.clone())
+    }
+}
+
+priv fn lint_collect_expr_paths(e: Expr, mut out_parts: Vec<Vec<str>>, mut out_spans: Vec<SourceSpan>) {
+    match e {
+        .Or { left, right, .. } => {
+            lint_collect_expr_paths(left.view(), mut out_parts, mut out_spans)
+            lint_collect_expr_paths(right.view(), mut out_parts, mut out_spans)
+        }
+        .And { left, right, .. } => {
+            lint_collect_expr_paths(left.view(), mut out_parts, mut out_spans)
+            lint_collect_expr_paths(right.view(), mut out_parts, mut out_spans)
+        }
+        .Not { operand, .. } => {
+            lint_collect_expr_paths(operand.view(), mut out_parts, mut out_spans)
+        }
+        .Cmp { left, right, span, .. } => {
+            out_parts.push(left.clone())
+            out_spans.push(span.clone())
+            lint_collect_arg_paths(right, span, mut out_parts, mut out_spans)
+        }
+        .Path { parts, span } => {
+            out_parts.push(parts.clone())
+            out_spans.push(span.clone())
+        }
+        .MatchCall { args, span, .. } => {
+            for i in 0..args.len() {
+                lint_collect_arg_paths(args[i], span, mut out_parts, mut out_spans)
+            }
+        }
+        .CheckCall { args, span, .. } => {
+            for i in 0..args.len() {
+                lint_collect_arg_paths(args[i].value, span, mut out_parts, mut out_spans)
+            }
+        }
+    }
+}
+
+priv fn lint_expr_schema_and_refs(
+    mut diags: Vec<LintDiagnostic>,
+    e: Expr,
+    action_pattern: str,
+    declared_sets: [str],
+    scope: str,
+    rule_id: str,
+) {
+    let schema_opt = get_schema_for_action(action_pattern)
+    let p_parts: Vec<Vec<str>> = []
+    let p_spans: Vec<SourceSpan> = []
+    lint_collect_expr_paths(e, mut p_parts, mut p_spans)
+    for i in 0..p_parts.len() {
+        let parts = p_parts[i]
+        let sp = p_spans[i]
+        if parts.len() >= 2 && parts[0] == "target" {
+            let field = parts[1]
+            if field != "stage" {
+                if schema_opt is .Some(schema) {
+                    if schema_field_type(schema, field) is .None {
+                        push_diag(
+                            mut diags,
+                            "unknown_target_field",
+                            .Error,
+                            "field 'target.$field' does not exist in the target schema for '$action_pattern'",
+                            scope,
+                            sp,
+                            rule_id,
+                        )
+                    }
+                }
+            }
+        } else if parts.len() >= 2 && parts[0] == "sets" {
+            let sname = if parts.len() == 2 {
+                parts[1].clone()
+            } else {
+                let tail: Vec<str> = []
+                for j in 1..parts.len() { tail.push(parts[j].clone()) }
+                std.text.join(tail, ".")
+            }
+            if !str_vec_contains(declared_sets, sname) {
+                push_diag(
+                    mut diags,
+                    "unknown_set_ref",
+                    .Error,
+                    "rule '$rule_id' references unknown set 'sets.$sname'",
+                    scope,
+                    sp,
+                    rule_id,
+                )
+            }
+        }
+    }
+    lint_expr_cmp_types_and_globs(mut diags, e, schema_opt, action_pattern, scope, rule_id)
+}
+
+priv fn lint_expr_cmp_types_and_globs(
+    mut diags: Vec<LintDiagnostic>,
+    e: Expr,
+    schema_opt: Option<NamespaceSchema>,
+    action_pattern: str,
+    scope: str,
+    rule_id: str,
+) {
+    match e {
+        .Or { left, right, .. } => {
+            lint_expr_cmp_types_and_globs(mut diags, left.view(), schema_opt, action_pattern, scope, rule_id)
+            lint_expr_cmp_types_and_globs(mut diags, right.view(), schema_opt, action_pattern, scope, rule_id)
+        }
+        .And { left, right, .. } => {
+            lint_expr_cmp_types_and_globs(mut diags, left.view(), schema_opt, action_pattern, scope, rule_id)
+            lint_expr_cmp_types_and_globs(mut diags, right.view(), schema_opt, action_pattern, scope, rule_id)
+        }
+        .Not { operand, .. } => {
+            lint_expr_cmp_types_and_globs(mut diags, operand.view(), schema_opt, action_pattern, scope, rule_id)
+        }
+        .Cmp { left, op, right, span } => {
+            if op is .Matches {
+                if right is .Lit(.Str(pat)) {
+                    if looks_like_regex_in_glob(pat) {
+                        push_diag(
+                            mut diags,
+                            "regex_in_glob",
+                            .Warning,
+                            "pattern '$pat' in 'matches' looks like a regex; 'matches' uses glob syntax (* and ?)",
+                            scope,
+                            span,
+                            rule_id,
+                        )
+                    }
+                }
+            }
+            let .Some(schema) = schema_opt else { return }
+            if left.len() < 2 || left[0] != "target" { return }
+            let field = left[1]
+            if field == "stage" { return }
+            let .Some(ftype) = schema_field_type(schema, field) else { return }
+            if ftype == "record" { return }
+            let .Lit(val) = right else { return }
+            match op {
+                .In => {
+                    let .List { items } = val else {
+                        push_diag(mut diags, "unknown_target_field", .Error, "'target.$field' used with 'in' but right-hand side is not an array", scope, span, rule_id)
+                        return
+                    }
+                    let elem_type = if ftype == "string[]" { "string" } else { ftype }
+                    for i in 0..items.len() {
+                        if !val_matches_schema_type(items[i], elem_type) {
+                            push_diag(mut diags, "unknown_target_field", .Error, "array element for 'target.$field' ($ftype) has incompatible literal type", scope, span, rule_id)
+                            return
+                        }
+                    }
+                }
+                .AllIn | .AnyIn => {
+                    if ftype != "string" && ftype != "string[]" {
+                        push_diag(mut diags, "unknown_target_field", .Error, "operator '${comp_op_name(op)}' requires string or string[] but 'target.$field' is $ftype", scope, span, rule_id)
+                        return
+                    }
+                    if !val_matches_schema_type(val, "string[]") {
+                        push_diag(mut diags, "unknown_target_field", .Error, "operator '${comp_op_name(op)}' requires a string[] right-hand side or set/record path", scope, span, rule_id)
+                    }
+                }
+                .HostIn | .Cidr | .Matches | .Within => {
+                    if ftype != "string" {
+                        push_diag(mut diags, "unknown_target_field", .Error, "operator '${comp_op_name(op)}' requires a string field but 'target.$field' is $ftype", scope, span, rule_id)
+                    }
+                }
+                _ => {
+                    if !val_matches_schema_type(val, ftype) {
+                        push_diag(mut diags, "unknown_target_field", .Error, "'target.$field' is $ftype but compared with incompatible literal ${val_to_json(val)}", scope, span, rule_id)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn check_action_verb(
+    mut diags: Vec<LintDiagnostic>,
+    action_pattern: str,
+    scope: str,
+    span: SourceSpan,
+    rule_id: str,
+) {
+    if action_pattern == "" || action_pattern == "*" || action_pattern.ends_with(".*") {
+        return
+    }
+    if !action_pattern.contains(".") { return }
+    let .Some(schema) = get_schema_for_action(action_pattern) else { return }
+    if schema.actions.len() == 0 { return }
+    if !str_vec_contains(schema.actions.view_of(), action_pattern) {
+        push_diag(
+            mut diags,
+            "unknown_action_verb",
+            .Warning,
+            "action '$action_pattern' is not a registered verb in built-in namespace '${schema.ns}'",
+            scope,
+            span,
+            rule_id,
+        )
+    }
+}
+
+priv fn lint_enum_arg_stage(
+    mut diags: Vec<LintDiagnostic>,
+    arg: ExprArg,
+    scope: str,
+    span: SourceSpan,
+    id: str,
+) {
+    match arg {
+        .StageLit(_) => ()
+        .TierLit(tr) => {
+            let tn = tier_name(tr)
+            push_diag(mut diags, "unknown_enum_literal", .Error, "tier literal '$tn' cannot be compared against stage", scope, span, id)
+        }
+        .Lit(.Str(s)) => {
+            if stage_from_str(s) is .None {
+                push_diag(mut diags, "unknown_enum_literal", .Error, "unknown stage literal '$s' (expected prototype, dev, staging, or prod)", scope, span, id)
+            }
+        }
+        .Lit(.List { items }) => {
+            for i in 0..items.len() {
+                if items[i] is .Str(s) {
+                    if stage_from_str(s) is .None {
+                        push_diag(mut diags, "unknown_enum_literal", .Error, "unknown stage literal '$s' in list (expected prototype, dev, staging, or prod)", scope, span, id)
+                    }
+                }
+            }
+        }
+        .Path { parts } => {
+            if parts.len() == 1 && !is_stage_path(parts.view_of()) {
+                let p = parts[0]
+                if stage_from_str(p) is .None {
+                    push_diag(mut diags, "unknown_enum_literal", .Error, "unknown stage literal '$p' (expected prototype, dev, staging, or prod)", scope, span, id)
+                }
+            } else if parts.len() >= 2 && parts[0] != "records" && parts[0] != "sets" {
+                let joined = std.text.join(parts.clone(), ".")
+                push_diag(mut diags, "unknown_enum_literal", .Error, "unknown stage literal '$joined' (expected prototype, dev, staging, or prod)", scope, span, id)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn lint_enum_arg_tier(
+    mut diags: Vec<LintDiagnostic>,
+    arg: ExprArg,
+    scope: str,
+    span: SourceSpan,
+    id: str,
+) {
+    match arg {
+        .TierLit(_) => ()
+        .StageLit(st) => {
+            let sn = stage_name(st)
+            push_diag(mut diags, "unknown_enum_literal", .Error, "stage literal '$sn' cannot be compared against actor.tier", scope, span, id)
+        }
+        .Lit(.Str(s)) => {
+            if tier_from_str(s) is .None {
+                push_diag(mut diags, "unknown_enum_literal", .Error, "unknown tier literal '$s' (expected unknown, local-small, mid, or frontier)", scope, span, id)
+            }
+        }
+        .Lit(.List { items }) => {
+            for i in 0..items.len() {
+                if items[i] is .Str(s) {
+                    if tier_from_str(s) is .None {
+                        push_diag(mut diags, "unknown_enum_literal", .Error, "unknown tier literal '$s' in list (expected unknown, local-small, mid, or frontier)", scope, span, id)
+                    }
+                }
+            }
+        }
+        .Path { parts } => {
+            if parts.len() == 1 && !is_tier_path(parts.view_of()) {
+                let p = parts[0]
+                if tier_from_str(p) is .None {
+                    push_diag(mut diags, "unknown_enum_literal", .Error, "unknown tier literal '$p' (expected unknown, local-small, mid, or frontier)", scope, span, id)
+                }
+            } else if parts.len() >= 2 && parts[0] != "records" && parts[0] != "sets" {
+                let joined = std.text.join(parts.clone(), ".")
+                push_diag(mut diags, "unknown_enum_literal", .Error, "unknown tier literal '$joined' (expected unknown, local-small, mid, or frontier)", scope, span, id)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn lint_expr_enums_and_direction(
+    mut diags: Vec<LintDiagnostic>,
+    e: Expr,
+    is_permissive: bool,
+    negated: bool,
+    scope: str,
+    id: str,
+) {
+    match e {
+        .Or { left, right, .. } => {
+            lint_expr_enums_and_direction(mut diags, left.view(), is_permissive, negated, scope, id)
+            lint_expr_enums_and_direction(mut diags, right.view(), is_permissive, negated, scope, id)
+        }
+        .And { left, right, .. } => {
+            lint_expr_enums_and_direction(mut diags, left.view(), is_permissive, negated, scope, id)
+            lint_expr_enums_and_direction(mut diags, right.view(), is_permissive, negated, scope, id)
+        }
+        .Not { operand, .. } => {
+            lint_expr_enums_and_direction(mut diags, operand.view(), is_permissive, !negated, scope, id)
+        }
+        .Cmp { left, op, right, span } => {
+            let eff_permissive = if negated { !is_permissive } else { is_permissive }
+            if is_stage_path(left.view_of()) {
+                lint_enum_arg_stage(mut diags, right, scope, span, id)
+                let downward = (op is .Lt) || (op is .Le)
+                let upward = (op is .Gt) || (op is .Ge)
+                if !eff_permissive && downward {
+                    push_diag(mut diags, "direction_mismatch", .Warning, "restrictive rule '$id' uses downward-closed comparison on 'stage'", scope, span, id)
+                } else if eff_permissive && upward {
+                    push_diag(mut diags, "direction_mismatch", .Warning, "allow rule '$id' uses upward-closed comparison on 'stage'", scope, span, id)
+                }
+            } else if is_tier_path(left.view_of()) {
+                lint_enum_arg_tier(mut diags, right, scope, span, id)
+                let downward = (op is .Lt) || (op is .Le)
+                let upward = (op is .Gt) || (op is .Ge)
+                if !eff_permissive && upward {
+                    push_diag(mut diags, "direction_mismatch", .Warning, "restrictive rule '$id' uses upward-closed comparison on 'actor.tier'", scope, span, id)
+                } else if eff_permissive && downward {
+                    push_diag(mut diags, "direction_mismatch", .Warning, "allow rule '$id' uses downward-closed comparison on 'actor.tier'", scope, span, id)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn lint_atom_bytes(key: str, value: Val) -> u64 {
+    let j = val_to_json(value)
+    key.len() + 1 + j.len() + 1
+}
+
+priv fn check_from_clause(
+    mut diags: Vec<LintDiagnostic>,
+    from: [str],
+    scope: str,
+    span: SourceSpan,
+    id: str,
+    kind: str,
+) {
+    if from.len() == 0 {
+        push_diag(mut diags, "missing_from", .Error, "$kind '$id' has no 'from' provenance", scope, span, id)
+        return
+    }
+    for i in 0..from.len() {
+        if !is_valid_source_uri(from[i]) {
+            push_diag(mut diags, "invalid_provenance", .Error, "$kind '$id' has invalid source URI '${from[i]}'", scope, span, id)
+        }
+    }
+}
+
+priv fn is_mutating_external_action(pattern: str) -> bool {
+    let actions: [str] = [
+        "spend.commit", "spend.refund", "spend.transfer", "spend.subscribe",
+        "spend.hold", "spend.dispute",
+        "comms.send", "comms.post", "comms.delete",
+        "calendar.create", "calendar.update", "calendar.delete",
+        "docs.share", "docs.delete",
+        "web.submit", "web.auth",
+        "crm.delete", "crm.stage_change",
+        "git.push", "ssh.exec", "fs.delete",
+    ]
+    for i in 0..actions.len() {
+        if pattern == actions[i] { return true }
+    }
+    false
+}
+

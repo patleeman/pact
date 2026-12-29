@@ -1,0 +1,424 @@
+namespace blood_pact
+
+// `blood-pact watch`: stream or snapshot receipts from `receipts.json`.
+// Supports notable default, `--all`, `--only <csv>`, `--limit <N>`, `--once`,
+// `--json` (pure NDJSON), and live polling (`--poll-ms <N>`).
+
+pub struct WatchEntry {
+    pub receipt: StoreReceipt
+    pub has_trial: bool
+}
+
+pub struct WatchOptions {
+    pub state_dir: str
+    pub only: Vec<str>
+    pub show_all: bool
+    pub limit: u64
+    pub once: bool
+    pub json: bool
+    pub poll_ms: u64
+    pub max_events: u64
+    pub has_max_events: bool
+    pub harness_filter: str
+    pub scope_filter: str
+    pub action_prefix: str
+}
+
+pub fn watch_options_default(state_dir: str) -> WatchOptions {
+    WatchOptions {
+        state_dir: state_dir.clone(),
+        only: [],
+        show_all: false,
+        limit: 20,
+        once: false,
+        json: false,
+        poll_ms: 500,
+        max_events: 0,
+        has_max_events: false,
+        harness_filter: "",
+        scope_filter: "",
+        action_prefix: "",
+    }
+}
+
+pub struct WatchSummary {
+    pub total: u64
+    pub allow_count: u64
+    pub ask_count: u64
+    pub forbid_count: u64
+    pub require_failed_count: u64
+    pub trial_count: u64
+    pub relaxes_count: u64
+    pub notify_count: u64
+    pub other_count: u64
+    pub hidden_allows: u64
+}
+
+pub fn parse_watch_entries_json(text: str) -> Vec<WatchEntry> fails { std.json.Bad } {
+    let trimmed = text.trim()
+    if trimmed == "" { return [] }
+    let v = json_to_val(std.json.Value.parse(trimmed)?)
+    let out: Vec<WatchEntry> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if val_to_watch_entry(items[i]) is .Some(e) {
+                    out.push(e)
+                }
+            }
+        }
+        .Obj { .. } => {
+            if val_obj_get_view(v, "receipts") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    if val_to_watch_entry(items[i]) is .Some(e) {
+                        out.push(e)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn val_to_watch_entry(v: Val) -> Option<WatchEntry> {
+    let .Some(r) = val_to_receipt(v) else { return .None }
+    let has_trial = r.posture == "watch" || r.effect == "trial" || match val_obj_get_view(v, "trialVerdicts") {
+        .Some(.List { items }) => items.len() > 0
+        _ => false
+    } || match val_obj_get_view(v, "trials") {
+        .Some(.List { items }) => items.len() > 0
+        _ => false
+    }
+    .Some(WatchEntry { receipt: r, has_trial })
+}
+
+pub fn load_watch_entries(state_dir: str) -> Vec<WatchEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p = store_receipts_path(state_dir)
+    if !(std.sys.Fs.exists(p)?) {
+        return []
+    }
+    let text = std.sys.Fs.read_text(p)?
+    parse_watch_entries_json(text)?
+}
+
+pub fn is_notable_watch_entry(e: WatchEntry) -> bool {
+    let r = e.receipt
+    if e.has_trial { return true }
+    if r.notify { return true }
+    if r.relaxed_ask_ids.len() > 0 { return true }
+    !(r.effect == "allow" && r.posture != "watch" && r.posture != "ask" && r.human_outcome != "undone")
+}
+
+pub fn matches_watch_filters(e: WatchEntry, opts: WatchOptions) -> bool {
+    let r = e.receipt
+    if opts.harness_filter != "" && r.harness != opts.harness_filter { return false }
+    if opts.scope_filter != "" && r.scope != opts.scope_filter { return false }
+    if opts.action_prefix != "" && !r.action_name.starts_with(opts.action_prefix) { return false }
+
+    if opts.only.len() > 0 {
+        for i in 0..opts.only.len() {
+            let f = to_lower_ascii(opts.only[i].trim())
+            if f == "trial" {
+                if e.has_trial { return true }
+            } else if f == "notify" {
+                if r.notify { return true }
+            } else if f == "relaxes" {
+                if r.relaxed_ask_ids.len() > 0 { return true }
+            } else if f == "shadow" {
+                if r.posture == "watch" || e.has_trial { return true }
+            } else if r.effect == f {
+                return true
+            }
+        }
+        return false
+    }
+    if opts.show_all { return true }
+    is_notable_watch_entry(e)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    let rem = width - s.len()
+    for _ in 0..rem {
+        out.push_byte(' ')
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sanitize_watch_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let res = out.to_str() ?? ""
+    res.trim()
+}
+
+priv fn truncate_watch_text(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len <= 3 { return slice_owned(s, 0, s.floor_char_boundary(max_len)) }
+    let head = slice_owned(s, 0, s.floor_char_boundary(max_len - 3))
+    "${head}..."
+}
+
+priv fn format_watch_clock(ts: str) -> str {
+    if ts.len() >= 19 && ts.byte(10) == 'T' {
+        return slice_owned(ts, 11, 19)
+    }
+    "--:--:--"
+}
+
+priv fn watch_first_str(target: Val, keys: [str]) -> Option<str> {
+    for i in 0..keys.len() {
+        if val_obj_get_str(target, keys[i]) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn summarize_watch_target(r: StoreReceipt) -> str {
+    let ns = if r.ns != "" { r.ns } else { action_namespace_of(r.action_name) }
+    if ns == "fs" {
+        return watch_first_str(r.target, ["path", "realpath", "src", "dst"]) ?? "(fs)"
+    }
+    if r.action_name == "shell.exec" {
+        return watch_first_str(r.target, ["cmd", "command", "bin"]) ?? "(shell)"
+    }
+    if ns == "ssh" {
+        return watch_first_str(r.target, ["cmd", "command", "host"]) ?? "(ssh)"
+    }
+    if ns == "http" {
+        let method = watch_first_str(r.target, ["method"]) ?? "REQ"
+        let url = watch_first_str(r.target, ["url", "host"]) ?? ""
+        let combined = "$method $url"
+        return combined.trim()
+    }
+    if ns == "sql" {
+        return watch_first_str(r.target, ["statement", "query"]) ?? "(sql)"
+    }
+    if ns == "tool" {
+        return watch_first_str(r.target, ["tool", "name"]) ?? "(tool)"
+    }
+    val_to_json(r.target)
+}
+
+pub fn format_watch_line(e: WatchEntry) -> str {
+    let r = e.receipt
+    let time = format_watch_clock(r.ts)
+    let eff = pad_right(to_upper_ascii(r.effect), 9)
+    let harness = pad_right(r.harness, 12)
+    let action = pad_right(r.action_name, 18)
+    let target = truncate_watch_text(sanitize_watch_text(summarize_watch_target(r)), 96)
+    let badges: Vec<str> = []
+    if r.matched_rules.len() == 0 {
+        badges.push("[unmatched]")
+    } else {
+        let mr = r.matched_rules[0]
+        badges.push("[${mr.scope}:${mr.effect}:${r.matched_rules.len()}]")
+    }
+    if e.has_trial { badges.push("[trial]") }
+    if r.notify { badges.push("[notify]") }
+    if r.relaxed_ask_ids.len() > 0 {
+        badges.push("[relaxes ${std.text.join(r.relaxed_ask_ids, ",")}]")
+    }
+    if r.lease_id != "" { badges.push("[lease ${r.lease_id}]") }
+    if r.human_outcome != "" { badges.push("[${r.human_outcome}]") }
+    let badge_s = std.text.join(badges, " ")
+    "$time  $eff  $harness  $action  $target  $badge_s"
+}
+
+pub fn format_watch_event_json(e: WatchEntry) -> str {
+    let b = ObjBuilder.new()
+    b.set_str("kind", "receipt")
+    b.set_bool("hasTrial", e.has_trial)
+    b.set("receipt", receipt_to_val(e.receipt))
+    val_to_json(b.build())
+}
+
+pub fn compute_watch_summary(entries: [WatchEntry], visible_allows: u64, opts: WatchOptions) -> WatchSummary {
+    let allow_count: u64 = 0
+    let ask_count: u64 = 0
+    let forbid_count: u64 = 0
+    let require_failed_count: u64 = 0
+    let trial_count: u64 = 0
+    let relaxes_count: u64 = 0
+    let notify_count: u64 = 0
+    let other_count: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let r = e.receipt
+        if e.has_trial { trial_count += 1 }
+        if r.notify { notify_count += 1 }
+        if r.relaxed_ask_ids.len() > 0 { relaxes_count += 1 }
+        match r.effect {
+            "allow" => { allow_count += 1 }
+            "ask" => { ask_count += 1 }
+            "forbid" => { forbid_count += 1 }
+            "require_failed" => { require_failed_count += 1 }
+            _ => { other_count += 1 }
+        }
+    }
+    let hidden_allows: u64 = if !opts.show_all && opts.only.len() == 0 && allow_count > visible_allows {
+        allow_count - visible_allows
+    } else {
+        0
+    }
+    WatchSummary {
+        total: entries.len(),
+        allow_count,
+        ask_count,
+        forbid_count,
+        require_failed_count,
+        trial_count,
+        relaxes_count,
+        notify_count,
+        other_count,
+        hidden_allows,
+    }
+}
+
+pub fn format_watch_summary(s: WatchSummary) -> str {
+    let effects: Vec<str> = []
+    if s.allow_count > 0 { effects.push("allow ${s.allow_count}") }
+    if s.ask_count > 0 { effects.push("ask ${s.ask_count}") }
+    if s.forbid_count > 0 { effects.push("forbid ${s.forbid_count}") }
+    if s.require_failed_count > 0 { effects.push("require_failed ${s.require_failed_count}") }
+    if s.trial_count > 0 { effects.push("trial ${s.trial_count}") }
+    if s.relaxes_count > 0 { effects.push("relaxes ${s.relaxes_count}") }
+    if s.notify_count > 0 { effects.push("notify ${s.notify_count}") }
+    if s.other_count > 0 { effects.push("other ${s.other_count}") }
+
+    let parts: Vec<str> = ["${s.total} receipts"]
+    if effects.len() > 0 {
+        parts.push(std.text.join(effects, " · "))
+    }
+    if s.hidden_allows > 0 {
+        parts.push("${s.hidden_allows} allows hidden")
+    }
+    "summary: ${std.text.join(parts, "  ")}"
+}
+
+pub fn select_watch_snapshot(entries: [WatchEntry], opts: WatchOptions) -> (Vec<WatchEntry>, u64) {
+    let matched: Vec<WatchEntry> = []
+    for i in 0..entries.len() {
+        if matches_watch_filters(entries[i], opts) {
+            matched.push(entries[i].clone())
+        }
+    }
+    let start: u64 = if opts.limit > 0 && matched.len() > opts.limit {
+        matched.len() - opts.limit
+    } else {
+        0
+    }
+    let out: Vec<WatchEntry> = []
+    let visible_allows: u64 = 0
+    for i in start..matched.len() {
+        if matched[i].receipt.effect == "allow" {
+            visible_allows += 1
+        }
+        out.push(matched[i].clone())
+    }
+    (out, visible_allows)
+}
+
+pub fn render_watch_snapshot(entries: [WatchEntry], opts: WatchOptions) -> str {
+    let (selected, visible_allows) = select_watch_snapshot(entries, opts)
+    let lines: Vec<str> = []
+    for i in 0..selected.len() {
+        if opts.json {
+            lines.push(format_watch_event_json(selected[i]))
+        } else {
+            lines.push(format_watch_line(selected[i]))
+        }
+    }
+    if !opts.json {
+        let sum = compute_watch_summary(entries, visible_allows, opts)
+        lines.push(format_watch_summary(sum))
+    }
+    if lines.len() == 0 {
+        return ""
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn watch_entry_key(e: WatchEntry, idx: u64) -> str {
+    if e.receipt.receipt_id != "" {
+        return e.receipt.receipt_id.clone()
+    }
+    "idx:$idx:${e.receipt.ts}:${e.receipt.action_name}"
+}
+
+pub fn run_watch_cli(opts: WatchOptions) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entries = load_watch_entries(opts.state_dir)?
+    if opts.once {
+        let out = render_watch_snapshot(entries.view_of(), opts)
+        if out != "" {
+            print_out(out)?
+        }
+        return 0
+    }
+
+    // Live polling mode: emit backfill snapshot (up to limit), then poll for new receipts.
+    let seen: Vec<str> = []
+    for i in 0..entries.len() {
+        seen.push(watch_entry_key(entries[i], i))
+    }
+    let (selected, visible_allows) = select_watch_snapshot(entries.view_of(), opts)
+    let emitted: u64 = 0
+    for i in 0..selected.len() {
+        if opts.json {
+            print_out("${format_watch_event_json(selected[i])}\n")?
+        } else {
+            print_out("${format_watch_line(selected[i])}\n")?
+        }
+        emitted += 1
+        if opts.has_max_events && emitted >= opts.max_events {
+            return 0
+        }
+    }
+    if !opts.json && entries.len() > 0 {
+        let sum = compute_watch_summary(entries.view_of(), visible_allows, opts)
+        print_out("${format_watch_summary(sum)}\n")?
+    }
+
+    let sleep_ms: i64 = std.num.max(50u64, opts.poll_ms).to_i64()
+    while true {
+        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+        let latest = load_watch_entries(opts.state_dir) catch { _ => continue }
+        for i in 0..latest.len() {
+            let key = watch_entry_key(latest[i], i)
+            if str_vec_contains(seen.view_of(), key) { continue }
+            seen.push(key)
+            if !matches_watch_filters(latest[i], opts) { continue }
+            if opts.json {
+                print_out("${format_watch_event_json(latest[i])}\n")?
+            } else {
+                print_out("${format_watch_line(latest[i])}\n")?
+            }
+            emitted += 1
+            if opts.has_max_events && emitted >= opts.max_events {
+                return 0
+            }
+        }
+    }
+    0
+}

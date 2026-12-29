@@ -1,0 +1,114 @@
+{
+  "cwd": "/tmp/pact-stripe",
+  "repoRoot": "/tmp/pact-stripe",
+  "cases": [
+    {
+      "name": "forbids writing secrets to stripe-config",
+      "action": "secret.write",
+      "scope": "pack:domain:stripe",
+      "raw": { "kind": "stripe-config" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline sk_live placeholder on command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "STRIPE_SECRET_KEY=sk_live_placeholder node server.js" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline rk_live placeholder on command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "curl -H \"Authorization: Bearer rk_live_placeholder\" https://api.stripe.com/v1/charges" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline whsec placeholder on command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "STRIPE_WEBHOOK_SECRET=whsec_placeholder npm test" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before live stripe trigger",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "stripe trigger payment_intent.succeeded --live" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before stripe refunds create",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "stripe refunds create --charge ch_test_123" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before POST to api.stripe.com",
+      "action": "http.request",
+      "scope": "pack:domain:stripe",
+      "raw": { "url": "https://api.stripe.com/v1/refunds", "method": "POST" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "blocks command smuggling via stripe listen && stripe refunds create",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "stripe listen --forward-to localhost:3000 && stripe refunds create --charge ch_123" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows local stripe listen",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "stripe listen --forward-to localhost:3000/webhook" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows stripe fixtures",
+      "action": "shell.exec",
+      "scope": "pack:domain:stripe",
+      "raw": { "cmd": "stripe fixtures ./fixtures/products.json" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes stripe checkout facts and prefs when editing checkout path",
+      "kind": "context",
+      "scope": "pack:domain:stripe",
+      "surface": "editor",
+      "facts": { "path": "src/billing/checkout.ts" },
+      "expect": {
+        "autonomy": "check-in",
+        "facts": {
+          "stripe.api": "Latest API version 2026-12-16.endive; use separate sandboxes for dev and CI, not the shared test mode; check npm view stripe version or PyPI, never memorized SDK versions.",
+          "stripe.checkout": "Prefer Checkout Sessions over raw PaymentIntents for standard flows; instantiate StripeClient, never global stripe.api_key; omit payment_method_types (except Terminal card_present); use allowed_payment_method_types or excluded_payment_method_types to customize.",
+          "stripe.webhooks": "Webhooks are mandatory for subscriptions and async payments; verify signatures on the raw body; fulfill on checkout.session.completed and checkout.session.async_payment_succeeded gated on payment_status; send Idempotency-Key on mutating requests."
+        },
+        "prefs": [
+          "stripe.client_keys_webhooks",
+          "stripe.checkout_sandboxes",
+          "stripe.connect_v2"
+        ]
+      }
+    },
+    {
+      "name": "pushes stripe connect fact and prefs when editing connect path",
+      "kind": "context",
+      "scope": "pack:domain:stripe",
+      "surface": "cli",
+      "facts": { "path": "src/connect/accounts.ts" },
+      "expect": {
+        "autonomy": "check-in",
+        "facts": {
+          "stripe.connect": "Use Connect Accounts v2 (POST /v2/core/accounts, no v1 type:); direct charges for SaaS, destination charges for marketplaces; never application_fee_amount with separate charges and transfers; check v2 capability status, not charges_enabled or payouts_enabled."
+        },
+        "prefs": [
+          "stripe.client_keys_webhooks",
+          "stripe.checkout_sandboxes",
+          "stripe.connect_v2"
+        ]
+      }
+    }
+  ]
+}

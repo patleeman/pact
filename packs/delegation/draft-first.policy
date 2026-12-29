@@ -1,0 +1,31 @@
+# Delegation starter pack: draft-first.
+# Read and draft freely; ask before irreversible external communications or publishing.
+scope "pack:delegation:draft-first" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:delegation
+
+  allow "draft-first-allow-comms-draft" comms.draft
+    because "Drafting messages locally has no external side effects."
+    from pack:delegation
+
+  allow "draft-first-allow-social-draft" social.draft
+    because "Drafting posts locally has no external side effects."
+    from pack:delegation
+
+  ask "draft-first-ask-comms-send" comms.send
+    because "Confirm before sending external messages on the user's behalf."
+    from pack:delegation
+
+  ask "draft-first-ask-social-post" social.post
+    because "Confirm before publishing public social posts."
+    from pack:delegation
+
+  ask "draft-first-ask-pkg-publish" pkg.publish
+    because "Confirm before publishing packages externally."
+    from pack:delegation
+
+  pref eng.drafting = "Prepare drafts locally first and ask before sending, posting, or publishing externally."
+    when surface in ["chat", "review", "background"]
+    from pack:delegation
+}

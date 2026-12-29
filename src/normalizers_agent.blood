@@ -1,0 +1,415 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// agent normalizer (harness-agnostic delegation / orchestration events)
+// ---------------------------------------------------------------------------
+
+priv fn is_agent_ws_b(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+priv fn is_agent_word_b(c: u8) -> bool {
+    is_alpha_b(c) || is_digit_b(c) || c == '_'
+}
+
+priv fn is_agent_alnum_b(c: u8) -> bool {
+    is_alpha_b(c) || is_digit_b(c)
+}
+
+priv fn is_agent_regex_flag_b(c: u8) -> bool {
+    c == 'd' || c == 'g' || c == 'i' || c == 'm' || c == 's' || c == 'u' || c == 'v' || c == 'y'
+}
+
+priv fn is_agent_regex_open_prev_b(c: u8) -> bool {
+    is_agent_ws_b(c) || c == '(' || c == '=' || c == ':' || c == '[' || c == ','
+}
+
+priv fn is_agent_regex_close_next_b(c: u8) -> bool {
+    is_agent_ws_b(c) || c == ')' || c == '.' || c == ',' || c == ';' || c == ':' || c == ']'
+}
+
+priv fn agent_first_str(raw: Val, keys: [str]) -> str {
+    for i in 0..keys.len() {
+        if val_obj_get_str(raw, keys[i]) is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn agent_first_num(raw: Val, keys: [str]) -> Option<f64> {
+    for i in 0..keys.len() {
+        if val_obj_get_view(raw, keys[i]) is .Some(v) {
+            match v {
+                .Num(n) => return .Some(n)
+                .Str(s) => {
+                    if parse_u64_strict(s) is .Some(u) {
+                        return .Some(u.to_f64())
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn agent_first_bool(raw: Val, keys: [str]) -> Option<bool> {
+    for i in 0..keys.len() {
+        if val_obj_get_bool(raw, keys[i]) is .Some(flag) {
+            return .Some(flag)
+        }
+    }
+    .None
+}
+
+priv fn agent_non_empty_strings(raw: Val, keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if val_obj_get_view(raw, keys[i]) is .Some(v) {
+            match v {
+                .List { items } => {
+                    for j in 0..items.len() {
+                        if items[j] is .Str(s) {
+                            let t = s.trim()
+                            if t != "" { out.push(t) }
+                        }
+                    }
+                }
+                .Str(s) => {
+                    let t = s.trim()
+                    if t != "" { out.push(t) }
+                }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+priv fn agent_count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    for i in 0..text.len() {
+        if is_agent_ws_b(text.byte(i)) {
+            in_word = false
+        } else if !in_word {
+            count += 1
+            in_word = true
+        }
+    }
+    count
+}
+
+priv fn agent_normalize_ref_scheme(ref_s: str) -> Option<str> {
+    let n = ref_s.len()
+    if n < 2 || !is_alpha_b(ref_s.byte(0)) { return .None }
+    let i: u64 = 1
+    while i < n {
+        let c = ref_s.byte(i)
+        if c == ':' {
+            let scheme = to_lower_ascii(slice_owned(ref_s, 0, i))
+            if scheme == "http" || scheme == "https" { return .Some("url") }
+            if scheme == "user" { return .Some("user_message") }
+            return .Some(scheme)
+        }
+        if !is_alpha_b(c) && !is_digit_b(c) && c != '+' && c != '.' && c != '-' {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn agent_has_user_message_tag(text: str) -> bool {
+    let lower = to_lower_ascii(text)
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        if lower.byte(i) == '<' {
+            let start = i + 1
+            if start + 13 <= n && slice_owned(lower, start, start + 13) == "user_messages" {
+                let after = start + 13
+                if after >= n || !is_agent_word_b(lower.byte(after)) { return true }
+            }
+            if start + 21 <= n && slice_owned(lower, start, start + 21) == "verbatim_user_message" {
+                let after = start + 21
+                if after >= n || !is_agent_word_b(lower.byte(after)) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_has_code_block(text: str) -> bool {
+    let n = text.len()
+    if n < 3 { return false }
+    // Any fenced pair: ```...```
+    let i: u64 = 0
+    let first_fence: Option<u64> = .None
+    while i + 3 <= n {
+        if text.byte(i) == '`' && text.byte(i + 1) == '`' && text.byte(i + 2) == '`' {
+            if first_fence is .Some(pos) {
+                if i >= pos + 3 { return true }
+            } else {
+                first_fence = .Some(i)
+                i += 3
+                continue
+            }
+        }
+        i += 1
+    }
+    // Or an opening fence at start of text or after a newline (with optional leading whitespace)
+    let line_start = true
+    let j: u64 = 0
+    while j < n {
+        let c = text.byte(j)
+        if line_start {
+            if j + 3 <= n && c == '`' && text.byte(j + 1) == '`' && text.byte(j + 2) == '`' {
+                return true
+            }
+            if !is_agent_ws_b(c) {
+                line_start = false
+            }
+        } else if c == '\n' {
+            line_start = true
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn agent_has_regex_fence(text: str) -> bool {
+    let lower = to_lower_ascii(text)
+    let n = lower.len()
+    let line_start = true
+    let i: u64 = 0
+    while i < n {
+        let c = lower.byte(i)
+        if line_start {
+            if i + 3 <= n && c == '`' && lower.byte(i + 1) == '`' && lower.byte(i + 2) == '`' {
+                let k = i + 3
+                if k + 6 <= n && slice_owned(lower, k, k + 6) == "regexp" {
+                    let after = k + 6
+                    if after >= n || !is_agent_word_b(lower.byte(after)) { return true }
+                }
+                if k + 5 <= n && slice_owned(lower, k, k + 5) == "regex" {
+                    let after = k + 5
+                    if after >= n || !is_agent_word_b(lower.byte(after)) { return true }
+                }
+                line_start = false
+                i += 3
+                continue
+            }
+            if !is_agent_ws_b(c) {
+                line_start = false
+            }
+        } else if c == '\n' {
+            line_start = true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_has_regex_constructor(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let left_ok = i == 0 || !is_agent_word_b(text.byte(i - 1))
+        if left_ok {
+            // new\s+RegExp\s*\(
+            if i + 4 <= n && slice_owned(text, i, i + 3) == "new" && is_agent_ws_b(text.byte(i + 3)) {
+                let k = i + 3
+                while k < n && is_agent_ws_b(text.byte(k)) { k += 1 }
+                if k + 6 <= n && slice_owned(text, k, k + 6) == "RegExp" {
+                    let m = k + 6
+                    while m < n && is_agent_ws_b(text.byte(m)) { m += 1 }
+                    if m < n && text.byte(m) == '(' { return true }
+                }
+            }
+            // re\.compile\s*\(
+            if i + 10 <= n && slice_owned(text, i, i + 10) == "re.compile" {
+                let m = i + 10
+                while m < n && is_agent_ws_b(text.byte(m)) { m += 1 }
+                if m < n && text.byte(m) == '(' { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_regex_has_meta(body: str) -> bool {
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let c = body.byte(i)
+        if c == '^' || c == '$' || c == '|' { return true }
+        if c == '\\' && i + 1 < n {
+            let nx = body.byte(i + 1)
+            if nx == 'd' || nx == 'D' || nx == 'w' || nx == 'W' || nx == 's' || nx == 'S' || nx == 'b' || nx == 'B' {
+                return true
+            }
+        }
+        if c == '[' && i + 1 < n {
+            if body.byte(i + 1) == '^' { return true }
+            if i + 3 < n && is_agent_alnum_b(body.byte(i + 1)) && body.byte(i + 2) == '-' && is_agent_alnum_b(body.byte(i + 3)) {
+                return true
+            }
+        }
+        if c == '(' && i + 2 < n && body.byte(i + 1) == '?' {
+            let nx = body.byte(i + 2)
+            if nx == ':' || nx == '=' || nx == '!' { return true }
+        }
+        if c == '{' && i + 1 < n && is_digit_b(body.byte(i + 1)) {
+            let k = i + 1
+            while k < n && is_digit_b(body.byte(k)) { k += 1 }
+            if k < n && body.byte(k) == '}' { return true }
+            if k < n && body.byte(k) == ',' {
+                k += 1
+                while k < n && is_digit_b(body.byte(k)) { k += 1 }
+                if k < n && body.byte(k) == '}' { return true }
+            }
+        }
+        if c == '.' && i + 1 < n {
+            let nx = body.byte(i + 1)
+            if nx == '+' { return true }
+            if nx == '*' && (i == 0 || body.byte(i - 1) != '.') { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn agent_body_has_non_ident_punct(body: str) -> bool {
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if !is_agent_word_b(c) && c != '.' && c != '-' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn agent_has_inline_regex(text: str) -> bool {
+    if text == "" { return false }
+    if agent_has_regex_constructor(text) { return true }
+    if agent_has_regex_fence(text) { return true }
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let open_ok = i == 0 || is_agent_regex_open_prev_b(text.byte(i - 1))
+        if open_ok && text.byte(i) == '/' {
+            let body_start = i + 1
+            let j = body_start
+            while j < n && j - body_start <= 160 {
+                let c = text.byte(j)
+                if c == '/' || c == '\r' || c == '\n' { break }
+                j += 1
+            }
+            let body_len = j - body_start
+            if j < n && text.byte(j) == '/' && body_len >= 2 && body_len <= 160 {
+                let flag_start = j + 1
+                let f = flag_start
+                while f < n && is_agent_regex_flag_b(text.byte(f)) { f += 1 }
+                let boundary_ok = f >= n || is_agent_regex_close_next_b(text.byte(f))
+                if boundary_ok {
+                    let body = slice_owned(text, body_start, j)
+                    let has_flags = f > flag_start
+                    if body != "" && !body.starts_with(" ") && !body.contains("//") {
+                        if agent_regex_has_meta(body) { return true }
+                        if has_flags && agent_body_has_non_ident_punct(body) { return true }
+                    }
+                    i = f
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn norm_agent(raw: Val, action_name: str) -> NormRes {
+    let prompt = agent_first_str(raw, ["prompt", "Prompt", "instructions", "task", "message", "text"])
+    let title = agent_first_str(raw, ["title", "description", "label", "summary"])
+    let goal = agent_first_str(raw, ["goal", "objective", "task"])
+    let child_role = agent_first_str(raw, [
+        "child_role", "childRole", "role", "Role",
+        "subagent_type", "subagentType", "agent_type", "agentType",
+        "type_name", "TypeName",
+    ])
+
+    let context_refs = agent_non_empty_strings(raw, ["context_refs", "contextRefs", "refs"])
+    let wiki_paths = agent_non_empty_strings(raw, ["wiki_paths", "wikiPaths"])
+    let page_ids = agent_non_empty_strings(raw, ["page_ids", "pageIds"])
+    let trigger_entry_ids = agent_non_empty_strings(raw, ["trigger_entry_ids", "triggerEntryIds"])
+    let user_messages = agent_non_empty_strings(raw, ["user_messages", "userMessages"])
+    let explicit_ref_types = agent_non_empty_strings(raw, ["ref_types", "refTypes"])
+
+    let ref_types: Vec<str> = []
+    for i in 0..explicit_ref_types.len() {
+        str_vec_push_unique(mut ref_types, to_lower_ascii(explicit_ref_types[i]))
+    }
+    for i in 0..context_refs.len() {
+        if agent_normalize_ref_scheme(context_refs[i]) is .Some(scheme) {
+            str_vec_push_unique(mut ref_types, scheme)
+        }
+    }
+    for i in 0..wiki_paths.len() {
+        let wp = wiki_paths[i]
+        if wp.starts_with("/") || wp.starts_with("wiki:") {
+            str_vec_push_unique(mut ref_types, "wiki")
+        }
+    }
+    if page_ids.len() > 0 { str_vec_push_unique(mut ref_types, "page") }
+    if trigger_entry_ids.len() > 0 { str_vec_push_unique(mut ref_types, "ledger") }
+    if user_messages.len() > 0 || agent_has_user_message_tag(prompt) {
+        str_vec_push_unique(mut ref_types, "user_message")
+    }
+    let sorted_refs = sort_dedup_strs(mut ref_types)
+
+    let explicit_trigger = agent_first_str(raw, [
+        "trigger", "trigger_kind", "triggerKind", "trigger_source", "triggerSource",
+    ])
+    let has_human_signal = trigger_entry_ids.len() > 0 || user_messages.len() > 0
+    let trigger = if explicit_trigger != "" {
+        to_lower_ascii(explicit_trigger)
+    } else if has_human_signal {
+        "human"
+    } else {
+        "unknown"
+    }
+
+    let has_user_ref = agent_first_bool(raw, ["has_user_ref", "hasUserRef"])
+        ?? (str_vec_contains(sorted_refs.view_of(), "ledger")
+            || str_vec_contains(sorted_refs.view_of(), "user_message"))
+    let has_code_block = agent_first_bool(raw, ["has_code_block", "hasCodeBlock"])
+        ?? agent_has_code_block(prompt)
+    let has_regex = agent_first_bool(raw, ["has_regex", "hasRegex"])
+        ?? agent_has_inline_regex(prompt)
+    let prompt_words = agent_first_num(raw, ["prompt_words", "promptWords"])
+        ?? agent_count_words(prompt).to_f64()
+    let prompt_chars = agent_first_num(raw, ["prompt_chars", "promptChars"])
+        ?? prompt.len().to_f64()
+
+    let b = ObjBuilder.new()
+    b.set_str("child_role", child_role)
+    b.set_str("title", title)
+    b.set_str("goal", goal)
+    b.set_num("prompt_words", prompt_words)
+    b.set_num("prompt_chars", prompt_chars)
+    b.set_str("trigger", trigger)
+    b.set_bool("has_user_ref", has_user_ref)
+    b.set_bool("has_code_block", has_code_block)
+    b.set_bool("has_regex", has_regex)
+    b.set("ref_types", val_list_from_strs(sorted_refs.view_of()))
+
+    if action_name == "agent.read" || action_name == "agent.list" || action_name == "agent.respond" {
+        return NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
+    }
+    NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
+}
+

@@ -1,0 +1,33 @@
+scope "pack:role:overnight-swarm" {
+  autonomy check-in
+    from pack:role
+
+  forbid git.push
+    because "Overnight workers commit locally and never push directly."
+    from pack:role
+
+  require reviewer for policy.propose
+    because "Durable policy changes from autonomous workers require reviewer approval."
+    from pack:role
+
+  require provenance for policy.propose
+    because "Every proposed rule must cite verifiable provenance."
+    from pack:role
+
+  allow fs.read
+    because "Workers may inspect workspace files."
+    from pack:role
+
+  allow fs.write
+    when target.realpath within repo.root
+    because "Workers may edit files inside their assigned workspace."
+    from pack:role
+
+  ask fs.write
+    when not (target.realpath within repo.root)
+    because "Block unapproved edits outside the assigned workspace."
+    from pack:role
+
+  fact role.profile = "overnight-swarm"
+    from pack:role
+}

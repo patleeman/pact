@@ -1,0 +1,79 @@
+namespace blood_pact
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let raw_args = std.os.args()
+        let args = parse_cli_args(raw_args.view_of())
+        if args.cmd == "" {
+            std.sys.Stdio.eprintln(global_help_text())
+            return 1
+        }
+        if args.cmd == "--help" || args.cmd == "-h" {
+            print_out("${global_help_text()}\n")?
+            return 0
+        }
+        if args.cmd == "help" {
+            if args.positionals.len() == 0 {
+                print_out("${global_help_text()}\n")?
+                return 0
+            }
+            let target = args.positionals[0]
+            let .Some(help) = command_help_text(target) else {
+                std.sys.Stdio.eprintln("error: unknown command '$target'\nRun 'blood-pact --help' for available commands.")
+                return 1
+            }
+            print_out("$help\n")?
+            return 0
+        }
+        if is_help_request(args) {
+            let .Some(help) = command_help_text(args.cmd) else {
+                std.sys.Stdio.eprintln("error: unknown command '${args.cmd}'\nRun 'blood-pact --help' for available commands.")
+                return 1
+            }
+            print_out("$help\n")?
+            return 0
+        }
+        match args.cmd {
+            "version" | "--version" | "-V" => {
+                print_out("blood-pact 0.1.0 (Pact v1)\n")?
+                0
+            }
+            "init" => cmd_init(args)?
+            "watch" => cmd_watch(args)?
+            "check" => cmd_check(args)?
+            "eval" => cmd_eval(args)?
+            "context" => cmd_context(args)?
+            "explain" => cmd_explain(args)?
+            "conformance" => provide { std.tasks.PoolTasks } { cmd_conformance(args)? }
+            "test" => provide { std.tasks.PoolTasks } { cmd_test(args)? }
+            "lease" => cmd_lease(args)?
+            "replay" => cmd_replay(args)?
+            "trust" => cmd_trust(args)?
+            "run" | "verify" => cmd_run(args)
+            "attest" => cmd_attest(args)
+            "hook" => cmd_hook(args)
+            "bench" => cmd_bench(args)?
+            _ => {
+                std.sys.Stdio.eprintln("error: unknown command '${args.cmd}'\nRun 'blood-pact --help' for available commands.")
+                1
+            }
+        }
+    } catch {
+        PolicyParseError { file, line, col, message } => {
+            std.sys.Stdio.eprintln("error: parse failed at $file:$line:$col: $message")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: i/o failed for $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: invalid JSON input")
+            1
+        }
+    }
+}

@@ -1,0 +1,596 @@
+namespace blood_pact
+
+// Hook subcommands (`pre-tool-use`, `claude-code`).
+
+priv fn sanitize_hook_segment(name: str) -> str {
+    let lc = to_lower_ascii(name)
+    let out = std.bytes.Bytes.with_capacity(lc.len())
+    let last_under = true
+    for i in 0..lc.len() {
+        let b = lc.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+            last_under = b == '_'
+        } else if !last_under {
+            out.push_byte('_')
+            last_under = true
+        }
+    }
+    let s = out.to_str() ?? "unknown"
+    while s.starts_with("_") { s = slice_owned(s, 1, s.len()) }
+    while s.ends_with("_") { s = slice_owned(s, 0, s.len() - 1) }
+    if s == "" { "unknown" } else { s }
+}
+
+priv fn map_claude_tool_to_action(tool_name: str, input: Val, cwd: str) -> (str, Val) {
+    let raw_in = if input is .Obj { .. } { input } else { val_obj_empty() }
+    match tool_name {
+        "Bash" => {
+            let b = ObjBuilder.new()
+            b.set_str("cmd", val_obj_get_str(raw_in, "command") ?? "")
+            ("shell.exec", b.build())
+        }
+        "Read" => {
+            let b = ObjBuilder.new()
+            b.set_str("path", val_obj_get_str(raw_in, "file_path") ?? "")
+            ("fs.read", b.build())
+        }
+        "Write" => {
+            let b = ObjBuilder.new()
+            b.set_str("path", val_obj_get_str(raw_in, "file_path") ?? "")
+            ("fs.write", b.build())
+        }
+        "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let b = ObjBuilder.new()
+            let p = val_obj_get_str(raw_in, "file_path") ?? (val_obj_get_str(raw_in, "notebook_path") ?? "")
+            b.set_str("path", p)
+            ("fs.write", b.build())
+        }
+        "Glob" | "Grep" => {
+            let b = ObjBuilder.new()
+            let fallback = if cwd != "" { cwd.clone() } else { "." }
+            let p = val_obj_get_str(raw_in, "path") ?? fallback
+            b.set_str("path", p)
+            ("fs.read", b.build())
+        }
+        "WebFetch" => {
+            let b = ObjBuilder.new()
+            b.set_str("url", val_obj_get_str(raw_in, "url") ?? "")
+            b.set_str("method", "GET")
+            ("http.request", b.build())
+        }
+        "WebSearch" => {
+            let b = ObjBuilder.new()
+            b.set_str("url", "")
+            b.set_str("query", val_obj_get_str(raw_in, "query") ?? "")
+            b.set_str("method", "GET")
+            ("http.request", b.build())
+        }
+        _ => {
+            if tool_name.starts_with("mcp__") {
+                let rest = slice_owned(tool_name, 5, tool_name.len())
+                let sep_res = try { rest.find("__")? } catch { _ => rest.len() }
+                if sep_res < rest.len() {
+                    let srv = sanitize_hook_segment(slice_owned(rest, 0, sep_res))
+                    let tool = sanitize_hook_segment(slice_owned(rest, sep_res + 2, rest.len()))
+                    return ("mcp.$srv.$tool", raw_in.clone())
+                }
+            }
+            ("tool.${sanitize_hook_segment(tool_name)}", raw_in.clone())
+        }
+    }
+}
+
+priv fn policy_file_order_rank(path: str) -> u64 {
+    let base = path_basename(path)
+    if base == "base-core.policy" {
+        0
+    } else if base == "global.policy" {
+        1
+    } else if base == "local.policy" {
+        3
+    } else {
+        2
+    }
+}
+
+priv fn order_policy_files(files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0u64..4u64 {
+        let bucket: Vec<str> = []
+        for i in 0..files.len() {
+            if policy_file_order_rank(files[i]) == r {
+                bucket.push(files[i].clone())
+            }
+        }
+        bucket.sort()
+        for f in bucket {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+pub fn repo_scope_name_from_root(repo_root: str) -> str {
+    let clean = strip_trailing_slash(repo_root.trim())
+    if clean == "" || clean == "/" { return "" }
+    let base = path_basename(clean)
+    if base == "" || base == "." || base == "/" { "" } else { "repo:$base" }
+}
+
+pub fn select_hook_scope(explicit_scope: Option<str>, compiled: CompiledPolicy, repo_root: str) -> str {
+    if explicit_scope is .Some(s) {
+        let t = s.trim()
+        if t != "" { return t }
+    }
+    if repo_root.trim() != "" {
+        let candidate = repo_scope_name_from_root(repo_root)
+        if candidate != "" && compiled_has_scope(compiled, candidate) {
+            return candidate
+        }
+    }
+    "global"
+}
+
+priv fn format_claude_pre_tool_decision_json(decision: str, reason: str) -> str {
+    let inner = ObjBuilder.new()
+    inner.set_str("hookEventName", "PreToolUse")
+    inner.set_str("permissionDecision", decision)
+    inner.set_str("permissionDecisionReason", reason)
+    let outer = ObjBuilder.new()
+    outer.set("hookSpecificOutput", inner.build())
+    val_to_json(outer.build())
+}
+
+priv fn hook_blocked_reason(d: EvaluationDecision, action: str) -> str {
+    if d.lint_error_code == "policy_invalid" {
+        return "pact policy invalid: lint failed in enforce mode (fail-closed deny)"
+    }
+    if d.effect is .RequireFailed {
+        let reqs = if d.missing_requirements.len() > 0 {
+            std.text.join(d.missing_requirements, ", ")
+        } else {
+            "an unmet requirement"
+        }
+        return "pact policy requires $reqs for $action"
+    }
+    // Cite the blocking rule matching the decision effect (never an earlier allow segment).
+    let want_effect = decision_effect_name(d.effect)
+    for i in 0..d.matched_rules.len() {
+        let mr = d.matched_rules[i]
+        if mr.effect == want_effect && mr.because != "" {
+            return "pact policy (${mr.scope}): ${mr.because}"
+        }
+    }
+    if d.effect is .Forbid {
+        for i in 0..d.matched_rules.len() {
+            let mr = d.matched_rules[i]
+            if mr.effect == "require" && mr.because != "" {
+                return "pact policy (${mr.scope}): ${mr.because}"
+            }
+        }
+    }
+    for i in 0..d.matched_rules.len() {
+        let mr = d.matched_rules[i]
+        if mr.effect != "allow" && mr.because != "" {
+            return "pact policy (${mr.scope}): ${mr.because}"
+        }
+    }
+    if d.effect is .Ask {
+        return "pact policy asks for confirmation before $action runs"
+    }
+    "pact policy blocked $action"
+}
+
+priv fn lookup_tier_from_tiers_json(config_dir: str, tiers_file_override: Option<str>, model: str) -> Option<Tier> needs { std.sys.Fs } {
+    if model.trim() == "" { return .None }
+    let tpath = match tiers_file_override {
+        .Some(p) => p.clone()
+        .None => std.path.join_in(.Posix, config_dir, "tiers.json")
+    }
+    let exists = std.sys.Fs.exists(tpath) catch { _ => false }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(tpath) catch { _ => return .None }
+    let jv = std.json.Value.parse(text.trim()) catch { _ => return .None }
+    let v = json_to_val(jv)
+    if val_obj_get_str(v, model.trim()) is .Some(ts) {
+        return tier_from_str(to_lower_ascii(ts.trim()))
+    }
+    if val_obj_get_view(v, "models") is .Some(mv) {
+        if val_obj_get_str(mv, model.trim()) is .Some(ts) {
+            return tier_from_str(to_lower_ascii(ts.trim()))
+        }
+    }
+    .None
+}
+
+priv fn compiled_evidence_needs(compiled: CompiledPolicy, scope: str) -> (bool, bool) {
+    let chain = resolve_scope_chain(compiled, ScopeRef { scope: scope.clone(), extra_scopes: [] })
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+    let needs_checks = false
+    let needs_review = false
+    for i in 0..stmts.reqs.len() {
+        let rq = stmts.reqs[i].stmt
+        if rq.is_trial { continue }
+        match rq.requirement {
+            .Check { .. } => { needs_checks = true }
+            .Reviewer => { needs_review = true }
+            _ => ()
+        }
+        if needs_checks && needs_review { break }
+    }
+    (needs_checks, needs_review)
+}
+
+priv fn resolve_fs_raw_for_eval(action_name: str, raw_in: Val, base_cwd: str) -> Val needs { std.sys.Fs } {
+    if action_namespace_of(action_name) != "fs" { return raw_in.clone() }
+    let .Obj { keys, vals } = raw_in else { return raw_in.clone() }
+    let raw_path_opt: Option<str> = val_obj_get_str(raw_in, "path")
+    if raw_path_opt is .None { raw_path_opt = val_obj_get_str(raw_in, "file_path") }
+    if raw_path_opt is .None { raw_path_opt = val_obj_get_str(raw_in, "file") }
+    if raw_path_opt is .None { raw_path_opt = val_obj_get_str(raw_in, "filename") }
+    if raw_path_opt is .None { raw_path_opt = val_obj_get_str(raw_in, "target") }
+    let .Some(rp) = raw_path_opt else { return raw_in.clone() }
+    let .Some(resolved) = resolve_path_with_fs(rp, base_cwd) else { return raw_in.clone() }
+    let b = ObjBuilder.new()
+    for i in 0..keys.len() {
+        if keys[i] != "path" {
+            b.set(keys[i], vals[i].clone())
+        }
+    }
+    b.set_str("path", resolved)
+    b.build()
+}
+
+priv fn read_hook_stdin_json() -> Result<Val, str> needs { std.sys.Stdio } {
+    let stdin_bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        std.sys.Stdio.read_all_bytes(1_048_576)?
+    }
+    let stdin_text = match stdin_bytes_res {
+        .Ok(b) => {
+            b.to_str() catch { _ => return .Err("stdin is not valid UTF-8") }
+        }
+        .Err(_) => return .Err("failed to read hook payload from stdin")
+    }
+    let trimmed = stdin_text.trim()
+    if trimmed == "" {
+        return .Err("empty hook payload on stdin")
+    }
+    let payload_res: Result<std.json.Value, std.json.Bad> = try {
+        std.json.Value.parse(trimmed)?
+    }
+    let .Ok(payload_jv) = payload_res else {
+        return .Err("malformed JSON hook payload on stdin")
+    }
+    let payload = json_to_val(payload_jv)
+    if !(payload is .Obj { .. }) {
+        return .Err("hook payload must be a JSON object")
+    }
+    .Ok(payload)
+}
+
+priv fn cmd_hook_pre_tool_use(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(config_dir) = resolve_config_dir(flag_get(args, "config-dir")) else {
+        std.sys.Stdio.eprintln("pact: could not resolve PACT_CONFIG_DIR; failing closed")
+        return 2
+    }
+    let payload = match read_hook_stdin_json() {
+        .Ok(v) => v
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("pact: $reason; failing closed")
+            return 2
+        }
+    }
+    let .Some(tool_name) = val_obj_get_str(payload, "tool_name") else {
+        std.sys.Stdio.eprintln("pact: hook payload missing string field 'tool_name'; failing closed")
+        return 2
+    }
+    let tool_input = val_obj_get_cloned(payload, "tool_input") ?? val_obj_empty()
+    let payload_cwd = val_obj_get_str(payload, "cwd") ?? ""
+    let cwd = flag_get(args, "cwd") ?? payload_cwd
+    let actor_id = val_obj_get_str(payload, "session_id") ?? "claude-code"
+    let actor_model = flag_get(args, "actor-model")
+        ?? val_obj_get_str(payload, "actor_model")
+        ?? val_obj_get_str(payload, "model")
+        ?? ""
+    let actor_tier_raw = flag_get(args, "actor-tier")
+        ?? flag_get(args, "tier")
+        ?? val_obj_get_str(payload, "actor_tier")
+        ?? val_obj_get_str(payload, "tier")
+        ?? ""
+    let actor_tier: Tier = if actor_tier_raw.trim() != "" {
+        tier_from_str(to_lower_ascii(actor_tier_raw.trim())) ?? .Unknown
+    } else if actor_model.trim() != "" {
+        lookup_tier_from_tiers_json(config_dir, flag_get(args, "tiers-file"), actor_model) ?? .Unknown
+    } else {
+        .Unknown
+    }
+    let task_id = flag_get(args, "task") ?? (flag_get(args, "task-id") ?? (val_obj_get_str(payload, "task_id") ?? ""))
+    let request_id = flag_get(args, "request-id") ?? (val_obj_get_str(payload, "request_id") ?? "")
+    let explicit_scope = flag_get(args, "scope")
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+
+    // Discover and load all .policy files under config_dir.
+    let raw_files: Vec<str> = []
+    let list_res: Result<(), std.sys.IoError> = try {
+        collect_files_rec(config_dir, ".policy", mut raw_files)?
+    }
+    if list_res is .Err(_) {
+        std.sys.Stdio.eprintln("pact: no policy directory at $config_dir; failing closed")
+        return 2
+    }
+    if raw_files.len() == 0 {
+        std.sys.Stdio.eprintln("pact: no .policy files in $config_dir; failing closed")
+        return 2
+    }
+    let ordered_files = order_policy_files(raw_files.view_of())
+    let docs: Vec<PolicyDoc> = []
+    for fi in 0..ordered_files.len() {
+        let fpath = ordered_files[fi]
+        let src = try {
+            std.sys.Fs.read_text(fpath)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("pact: failed to read policy file $fpath; failing closed")
+                return 2
+            }
+        }
+        let doc = try {
+            parse_policy(src, fpath)?
+        } catch {
+            PolicyParseError { file, line, col, message } => {
+                std.sys.Stdio.eprintln("pact: failed to parse $file:$line:$col: $message; failing closed")
+                return 2
+            }
+        }
+        docs.push(doc)
+    }
+
+    let compiled = compile_policies(docs.view_of())
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let lint = lint_compiled_with_opts(compiled, LintOptions {
+        now_iso: now_iso.clone(),
+        pinned_scopes: pinned_scopes.clone(),
+    })
+    if !lint.ok {
+        let detail = "policy lint failed (${lint.errors} error(s))"
+        for di in 0..lint.diagnostics.len() {
+            if lint.diagnostics[di].severity is .Error {
+                detail = "policy lint failed (${lint.errors} error(s)): ${lint.diagnostics[di].code} — ${lint.diagnostics[di].message}"
+                break
+            }
+        }
+        let reason = "pact: $detail; failing closed"
+        std.sys.Stdio.write_out("${format_claude_pre_tool_decision_json("deny", reason)}\n") catch { _ => () }
+        return 0
+    }
+
+    // Resolve cwd and repo_root canonically so symlinked workspaces compare cleanly.
+    let resolved_cwd = if cwd.trim() != "" { resolve_root_with_fs(cwd) } else { "" }
+    let detected_git_root = if resolved_cwd != "" { resolve_git_repo_root(resolved_cwd) ?? "" } else { "" }
+    let resolved_repo_root = if detected_git_root != "" { resolve_root_with_fs(detected_git_root) } else { resolved_cwd.clone() }
+    let scope = select_hook_scope(explicit_scope, compiled, detected_git_root)
+
+    let (action_name, raw_obj) = map_claude_tool_to_action(tool_name, tool_input, resolved_cwd)
+    // Never truncate tool inputs before policy evaluation (avoids >500-byte tail bypasses).
+    // Resolve symlinks on fs.* paths before normalization so symlink escapes fail `within repo.root`.
+    let eval_raw = resolve_fs_raw_for_eval(action_name, raw_obj, resolved_cwd)
+    let canon = normalize_action(
+        RawActionInput {
+            action: action_name.clone(),
+            scope: ScopeRef { scope: scope.clone(), extra_scopes: [] },
+            raw: eval_raw,
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .Some(ActorInfo {
+                id: actor_id.clone(),
+                role: "worker",
+                harness: "claude-code",
+                provider: "",
+                model: actor_model.clone(),
+                tier: actor_tier,
+            }),
+            target_stages: [],
+        },
+        NormCtx { cwd: resolved_cwd.clone(), repo_root: resolved_repo_root.clone() },
+    )
+    let eff_action_name = canon.name.clone()
+    let eff_target = canon.target.clone()
+    let is_git_push = eff_action_name == "git.push"
+    if canon.name == "shell.exec" {
+        let segs = decompose_shell_command(canon, NormCtx { cwd: resolved_cwd.clone(), repo_root: resolved_repo_root.clone() })
+        if segs.len() == 1 {
+            eff_action_name = segs[0].action.name.clone()
+            eff_target = segs[0].action.target.clone()
+            is_git_push = eff_action_name == "git.push"
+        } else {
+            for si in 0..segs.len() {
+                if segs[si].action.name == "git.push" {
+                    is_git_push = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Lazily hydrate tree-SHA-bound checks and reviews from `<state-dir>/evidence.json`.
+    // For git.push, bind verification strictly to HEAD^{tree} (the outgoing committed tree).
+    // Never trust `base_tree_sha` from untrusted hook stdin JSON payload.
+    let evidence_state_dir = resolve_state_dir(flag_get(args, "state-dir")) ?? ""
+    let (needs_checks, needs_review) = compiled_evidence_needs(compiled, scope)
+    let hydrated = if evidence_state_dir != "" {
+        hydrate_evidence_for_hook_lazy_for_action(evidence_state_dir, resolved_cwd, needs_checks, needs_review, is_git_push, now_iso)
+    } else {
+        HydratedEvidence {
+            checks_passed: [],
+            reviewer_passed: false,
+            tree_sha: "",
+            base_tree_sha: "",
+            registry_digest: "",
+            registry_approved: false,
+        }
+    }
+
+    // Compute live ratchet state from recent receipt outcomes in this scope.
+    let (live_ratchet, ratchet_reason): (RatchetState, str) = if evidence_state_dir != "" {
+        load_live_ratchet_state(evidence_state_dir, scope)
+    } else {
+        (RatchetState.Normal, "")
+    }
+
+    let dec = evaluate_action(compiled, canon, EvalOptions {
+        facts: val_obj_empty(),
+        cwd: resolved_cwd.clone(),
+        repo_root: resolved_repo_root.clone(),
+        now_iso: now_iso.clone(),
+        env_stage: .None,
+        pinned_scopes,
+        attestations: Attestations {
+            checks_passed: hydrated.checks_passed,
+            reviewer_passed: hydrated.reviewer_passed,
+            provenance_valid: false,
+            replay_diff_passed: false,
+        },
+        leases: [],
+        ratchet_state: live_ratchet,
+        enforce_load_lint: true,
+        task_id: task_id.clone(),
+    })
+
+    let final_allow = dec.allow_execution
+    let final_notify = (dec.effect is .Allow) && dec.notify
+    let final_notify_reason = if final_notify { dec.notify_reason.clone() } else { "" }
+    let final_notify_rule_id = if final_notify { dec.notify_rule_id.clone() } else { "" }
+    let final_effect = decision_effect_name(dec.effect)
+    let final_posture = posture_name(dec.posture)
+    let final_lease_id = dec.lease_id.clone()
+
+    let no_store = flag_get(args, "no-store") == .Some("true")
+    let state_dir_opt: Option<str> = if no_store { .None } else { resolve_state_dir(flag_get(args, "state-dir")) }
+    if state_dir_opt is .Some(state_dir) {
+        let rcpt = StoreReceipt {
+            receipt_id: "",
+            request_id: request_id.clone(),
+            ts: now_iso.clone(),
+            scope: scope.clone(),
+            extra_scopes: [],
+            harness: "claude-code",
+            actor_id,
+            actor_role: "worker",
+            actor_provider: "",
+            actor_model: actor_model.clone(),
+            actor_tier: tier_name(dec.effective_tier),
+            action_name: eff_action_name.clone(),
+            ns: action_namespace_of(eff_action_name),
+            target: redact_val_depth(eff_target, 0),
+            target_stages: [],
+            effective_stage: stage_name(dec.effective_stage),
+            facts: val_obj_empty(),
+            policy_commit: dec.policy_commit.clone(),
+            effect: final_effect.clone(),
+            allow_execution: final_allow,
+            posture: final_posture.clone(),
+            matched_rules: dec.matched_rules.clone(),
+            relaxed_ask_ids: dec.relaxed_ask_ids.clone(),
+            reversible: canon.reversible,
+            side_effects: match canon.side_effects {
+                .Read => "read"
+                .Write => "write"
+                .External => "external"
+                .Unknown => "unknown"
+            },
+            lease_id: final_lease_id.clone(),
+            execution_status: "pending",
+            human_outcome: "",
+            outcome_ts: "",
+            notify: final_notify,
+            notify_reason: final_notify_reason.clone(),
+        }
+        if !final_allow && (dec.effect is .Ask) && dec.lease_eligible && task_id != "" {
+            try {
+                let rr = store_reserve_lease_and_record_receipt(
+                    state_dir,
+                    ReserveLeaseInput {
+                        receipt: rcpt,
+                        candidate_lease_ids: [],
+                        actor_tier: dec.effective_tier,
+                        scope: scope.clone(),
+                        principal: "",
+                        task_id,
+                        action_name: eff_action_name.clone(),
+                        target: eff_target.clone(),
+                        now_iso,
+                    },
+                )?
+                if rr.lease_used || rr.receipt.allow_execution {
+                    final_allow = true
+                    final_lease_id = rr.lease_id
+                }
+            } catch {
+                _ => ()
+            }
+        } else {
+            try {
+                let _ = store_record_receipt(state_dir, rcpt)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("pact: warning: failed to record receipt in $state_dir")
+                }
+            }
+        }
+    }
+
+    if final_allow {
+        if final_notify {
+            let rid = if final_notify_rule_id != "" {
+                final_notify_rule_id.clone()
+            } else {
+                let found = "allow"
+                for mi in 0..dec.matched_rules.len() {
+                    if dec.matched_rules[mi].effect == "allow" {
+                        found = dec.matched_rules[mi].rule_id.clone()
+                        break
+                    }
+                }
+                found
+            }
+            let ctx_msg = "Pact allowed $eff_action_name under act-and-notify ($rid): briefly mention what you did in your chat reply."
+            let inner = ObjBuilder.new()
+            inner.set_str("hookEventName", "PreToolUse")
+            inner.set_str("permissionDecision", "allow")
+            inner.set_str("additionalContext", ctx_msg)
+            let outer = ObjBuilder.new()
+            outer.set("hookSpecificOutput", inner.build())
+            std.sys.Stdio.write_out("${val_to_json(outer.build())}\n") catch { _ => () }
+        }
+        return 0
+    }
+    let perm_decision = if (dec.effect is .Forbid) || (dec.effect is .RequireFailed) {
+        "deny"
+    } else {
+        "ask"
+    }
+    let reason = if perm_decision == "ask" && ratchet_reason != "" {
+        "pact policy: $ratchet_reason"
+    } else {
+        hook_blocked_reason(dec, eff_action_name)
+    }
+    std.sys.Stdio.write_out("${format_claude_pre_tool_decision_json(perm_decision, reason)}\n") catch { _ => () }
+    0
+}
+
+priv fn cmd_hook(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sub = if args.positionals.len() > 0 { args.positionals[0].clone() } else { "" }
+    let event = if sub == "claude-code" {
+        flag_get(args, "event") ?? "pre-tool-use"
+    } else {
+        sub
+    }
+    if event == "pre-tool-use" {
+        return cmd_hook_pre_tool_use(args)
+    }
+    std.sys.Stdio.eprintln("Usage: blood-pact hook <pre-tool-use|claude-code> [--config-dir <dir>] [--state-dir <dir>] [--scope <s>] [--cwd <dir>] [--base-tree-sha <sha>] [--task <id>] [--no-store]")
+    2
+}

@@ -1,0 +1,14 @@
+scope "pack:base:ssh-safe" {
+  autonomy check-in
+    from pack:base
+
+  forbid ssh.exec
+    when target.has_port_forward == true or target.has_proxy_cmd == true
+    because "Block SSH tunnels and proxy commands from agent sessions."
+    from pack:base
+
+  ask ssh.exec
+    when target.has_port_forward == false and target.has_proxy_cmd == false
+    because "Confirm remote SSH commands before running them."
+    from pack:base
+}

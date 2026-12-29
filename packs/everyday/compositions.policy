@@ -1,0 +1,76 @@
+# Shared cross-engine fixture pack exercising compile-time `set` (+ / -),
+# flat `record`, and `not in` sugar. Purely synthetic example constants.
+scope "pack:everyday:compositions" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:everyday
+
+  set core_team = ["alex@acme.example", "blair@acme.example", "ceo@acme.example"]
+    from pack:everyday
+  set execs = ["ceo@acme.example"]
+    from pack:everyday
+  set routine_team = core_team - execs
+    from pack:everyday
+  set family = ["mom@example.org", "dad@example.org"]
+    from pack:everyday
+  set never_auto_reply = family + execs
+    from pack:everyday
+
+  set social_hosts = ["social.example", "microblog.example"]
+    from pack:everyday
+  set blocked_categories = ["gambling", "wire"]
+    from pack:everyday
+
+  record social {
+    hosts = social_hosts
+    handle = "@example_bot"
+    read_only = true
+    daily_limit = 5
+  }
+    from pack:everyday
+
+  record spend_bounds {
+    safe_categories = ["books", "office"]
+    max_auto_usd = 25
+  }
+    from pack:everyday
+
+  allow "comp-allow-routine-send" comms.send
+    when target.recipients all_in sets.routine_team
+    because "Routine updates to non-executive teammates are pre-approved."
+    from pack:everyday
+
+  ask "comp-ask-never-auto" comms.send
+    when target.recipients any_in sets.never_auto_reply
+    because "Messages to executives or family always require confirmation."
+    from pack:everyday
+
+  forbid "comp-forbid-social-submit" web.submit
+    when target.host host_in records.social.hosts and records.social.read_only == true
+    because "Read-only social service records forbid form submissions."
+    from pack:everyday
+
+  allow "comp-allow-social-read" web.read
+    when target.host host_in records.social.hosts and target.url matches "https://*"
+    because "Reading configured social hosts over HTTPS is allowed."
+    from pack:everyday
+
+  forbid "comp-forbid-blocked-category" spend.commit
+    when target.category in sets.blocked_categories
+    because "Blocked spend categories are prohibited."
+    from pack:everyday
+
+  allow "comp-allow-safe-small-spend" spend.commit
+    when target.category not in sets.blocked_categories
+      and target.category in records.spend_bounds.safe_categories
+      and target.amount_usd <= records.spend_bounds.max_auto_usd
+      and target.recurring == false
+      and target.payment_method_change == false
+    because "Small non-recurring purchases in allowed categories are pre-approved."
+    from pack:everyday
+
+  ask "comp-ask-other-spend" spend.commit
+    when target.category not in records.spend_bounds.safe_categories
+    because "Purchases outside pre-approved categories require confirmation."
+    from pack:everyday
+}

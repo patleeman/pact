@@ -1,0 +1,38 @@
+# Everyday pack: comms (email, chat, messaging, posts).
+# Purely objective mechanical defaults — no hardcoded social or corporate boundaries.
+# Use a pinned overlay with `set` / `record` declarations and `relaxes` to widen specific asks.
+scope "pack:everyday:comms" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:everyday
+
+  allow "comms-allow-read" comms.read
+    because "Reading messages and threads has no external side effects."
+    from pack:everyday
+
+  allow "comms-allow-draft" comms.draft
+    because "Drafting replies locally has no external side effects."
+    from pack:everyday
+
+  ask "comms-ask-send" comms.send
+    because "Confirm recipients and content before sending any message."
+    from pack:everyday
+
+  ask "comms-ask-post" comms.post
+    because "Confirm channel, visibility, and content before publishing a post."
+    from pack:everyday
+
+  ask "comms-ask-delete" comms.delete
+    because "Confirm before deleting messages."
+    from pack:everyday
+
+  forbid "comms-forbid-public-send-attachment" comms.send
+    when target.is_public == true and target.has_attachments == true
+    because "Never send attachments to public destinations automatically."
+    from pack:everyday
+
+  forbid "comms-forbid-public-post-attachment" comms.post
+    when target.is_public == true and target.has_attachments == true
+    because "Never publish attachments to public destinations automatically."
+    from pack:everyday
+}

@@ -1,0 +1,995 @@
+namespace blood_pact
+
+// `blood-pact init`: safely and idempotently bootstrap `$PACT_CONFIG_DIR`
+// with starter policies for the chosen posture (`guided`, `check-in`,
+// `delegated`) and wire detected local harnesses to `blood-pact hook pre-tool-use`
+// without ever clobbering existing custom policies, unrelated hooks, or
+// malformed JSON config files.
+
+pub enum InitPosture {
+    Guided
+    CheckIn
+    Delegated
+}
+
+pub fn init_posture_name(p: InitPosture) -> str {
+    match p {
+        .Guided => "guided"
+        .CheckIn => "check-in"
+        .Delegated => "delegated"
+    }
+}
+
+pub fn parse_init_posture(raw: str) -> Option<InitPosture> {
+    match to_lower_ascii(raw.trim()) {
+        "guided" => .Some(.Guided)
+        "check-in" | "checkin" => .Some(.CheckIn)
+        "delegated" => .Some(.Delegated)
+        _ => .None
+    }
+}
+
+pub struct InitOptions {
+    pub home_dir: str
+    pub config_dir: str
+    pub state_dir: str
+    pub repo_dir: str
+    pub posture: InitPosture
+    pub harnesses: Vec<str>
+    pub has_explicit_harnesses: bool
+    pub dry_run: bool
+    pub status_only: bool
+    pub uninstall: bool
+    pub blood_pact_bin: str
+    pub now_iso: str
+}
+
+pub struct InitAction {
+    pub target_kind: str
+    pub action_kind: str
+    pub target: str
+    pub detail: str
+}
+
+pub struct InitHarnessStatus {
+    pub harness: str
+    pub status: str
+    pub detail: str
+}
+
+pub struct InitReport {
+    pub posture: str
+    pub config_dir: str
+    pub state_dir: str
+    pub blood_pact_bin: str
+    pub dry_run: bool
+    pub status_only: bool
+    pub uninstall: bool
+    pub active_host: str
+    pub detected_repo_scope: str
+    pub repo_scope_loaded: bool
+    pub loaded_scopes: Vec<str>
+    pub actions: Vec<InitAction>
+    pub harnesses: Vec<InitHarnessStatus>
+    pub errors: Vec<str>
+    pub chmod_targets: Vec<str>
+}
+
+pub struct HarnessDetection {
+    pub harness: str
+    pub detected: bool
+    pub reason: str
+}
+
+
+// ---------------------------------------------------------------------------
+// Shell quoting & command builders
+// ---------------------------------------------------------------------------
+
+priv fn is_shell_safe_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '@' || b == '%' || b == '+' || b == '='
+        || b == ':' || b == ',' || b == '.' || b == '/' || b == '-'
+}
+
+pub fn shell_quote_arg(arg: str) -> str {
+    if arg.len() > 0 {
+        let safe = true
+        for i in 0..arg.len() {
+            if !is_shell_safe_byte(arg.byte(i)) {
+                safe = false
+                break
+            }
+        }
+        if safe { return arg.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
+    out.push_byte('\'')
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+priv fn build_blood_hook_command(
+    bin_path: str,
+    event_subcmd: str,
+    config_dir: str,
+    state_dir: str,
+    default_config_dir: str,
+    default_state_dir: str,
+    include_state_dir: bool,
+) -> str {
+    let parts: Vec<str> = [
+        shell_quote_arg(bin_path),
+        "hook",
+        event_subcmd.clone(),
+    ]
+    if config_dir != "" && config_dir != default_config_dir {
+        parts.push("--config-dir")
+        parts.push(shell_quote_arg(config_dir))
+    }
+    if include_state_dir && state_dir != "" && state_dir != default_state_dir {
+        parts.push("--state-dir")
+        parts.push(shell_quote_arg(state_dir))
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn pretty_json_trailing(v: Val) -> str {
+    let compact = val_to_json(v)
+    let pretty = std.json.format_pretty(compact) catch { _ => compact }
+    if pretty.ends_with("\n") { pretty } else { "$pretty\n" }
+}
+
+priv fn write_text_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent_in(.Posix, path) catch { _ => "" }
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn read_json_object_file(path: str) -> Result<Val, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .Err("$path: failed to read file") }
+    let jv = std.json.Value.parse(raw) catch { _ => return .Err("$path: invalid JSON") }
+    let v = json_to_val(jv)
+    if v is .Obj { .. } {
+        .Ok(v)
+    } else {
+        .Err("$path: expected a JSON object at top level")
+    }
+}
+
+priv fn val_obj_set(v: Val, key: str, new_val: Val) -> Val {
+    let b = ObjBuilder.new()
+    let replaced = false
+    if v is .Obj { keys, vals } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                b.set(key, new_val.clone())
+                replaced = true
+            } else {
+                b.set(keys[i], vals[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        b.set(key, new_val.clone())
+    }
+    b.build()
+}
+
+priv fn val_obj_remove(v: Val, key: str) -> Val {
+    let b = ObjBuilder.new()
+    if v is .Obj { keys, vals } {
+        for i in 0..keys.len() {
+            if keys[i] != key {
+                b.set(keys[i], vals[i].clone())
+            }
+        }
+    }
+    b.build()
+}
+
+priv fn val_obj_key_count(v: Val) -> u64 {
+    if v is .Obj { keys, .. } { keys.len() } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Harness detection
+// ---------------------------------------------------------------------------
+
+priv fn path_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { _ => return false }
+    st.kind is .Dir
+}
+
+priv fn path_exists_safe(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+pub fn detect_harnesses(home_dir: str, repo_dir: str) -> Vec<HarnessDetection> needs { std.sys.Fs } {
+    let out: Vec<HarnessDetection> = []
+    let claude_dir = std.path.join_in(.Posix, home_dir, ".claude")
+    out.push(HarnessDetection {
+        harness: "claude-code",
+        detected: path_is_dir(claude_dir),
+        reason: claude_dir,
+    })
+    let pf_settings = std.path.join_in(.Posix, home_dir, ".local/share/pitchfork/settings.json")
+    out.push(HarnessDetection {
+        harness: "pitchfork",
+        detected: path_exists_safe(pf_settings),
+        reason: pf_settings,
+    })
+    let codex_dir = std.path.join_in(.Posix, home_dir, ".codex")
+    out.push(HarnessDetection {
+        harness: "codex",
+        detected: path_exists_safe(codex_dir),
+        reason: codex_dir,
+    })
+    let oc_dir = std.path.join_in(.Posix, home_dir, ".config/opencode")
+    out.push(HarnessDetection {
+        harness: "opencode",
+        detected: path_exists_safe(oc_dir),
+        reason: oc_dir,
+    })
+    if repo_dir != "" {
+        let git_dir = std.path.join_in(.Posix, repo_dir, ".git")
+        out.push(HarnessDetection {
+            harness: "git",
+            detected: path_exists_safe(git_dir),
+            reason: git_dir,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code wiring (~/.claude/settings.json)
+// ---------------------------------------------------------------------------
+
+priv fn is_blood_pact_claude_entry(entry: Val, event_subcmd: str) -> bool {
+    if !(entry is .Obj { .. }) { return false }
+    let needle = "hook $event_subcmd"
+    if val_obj_get_view(entry, "hooks") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Obj { .. } {
+                if val_obj_get_str(items[i], "command") is .Some(cmd) {
+                    if cmd.contains("blood-pact") && cmd.contains(needle) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn make_blood_pact_claude_entry(cmd: str) -> Val {
+    let hb = ObjBuilder.new()
+    hb.set_str("type", "command")
+    hb.set_str("command", cmd)
+    let eb = ObjBuilder.new()
+    eb.set_str("matcher", ".*")
+    eb.set("hooks", .List { items: [hb.build()] })
+    eb.build()
+}
+
+priv fn get_hook_event_list(hooks_obj: Val, key: str) -> Vec<Val> {
+    match val_obj_get_view(hooks_obj, key) {
+        .Some(.List { items }) => {
+            let tmp: Vec<Val> = []
+            for i in 0..items.len() { tmp.push(items[i].clone()) }
+            tmp
+        }
+        _ => []
+    }
+}
+
+priv fn merge_claude_event_list(existing: [Val], event_subcmd: str, cmd: str) -> (Vec<Val>, bool) {
+    let desired_list: Vec<Val> = [make_blood_pact_claude_entry(cmd)]
+    for i in 0..existing.len() {
+        if !is_blood_pact_claude_entry(existing[i], event_subcmd) {
+            desired_list.push(existing[i].clone())
+        }
+    }
+    let unchanged = existing.len() == desired_list.len()
+    if unchanged {
+        for i in 0..desired_list.len() {
+            if !val_eq(existing[i], desired_list[i]) {
+                unchanged = false
+                break
+            }
+        }
+    }
+    (desired_list, unchanged)
+}
+
+priv fn strip_claude_event_list(existing: [Val], event_subcmd: str) -> (Vec<Val>, bool) {
+    let kept: Vec<Val> = []
+    let removed = false
+    for i in 0..existing.len() {
+        if is_blood_pact_claude_entry(existing[i], event_subcmd) {
+            removed = true
+        } else {
+            kept.push(existing[i].clone())
+        }
+    }
+    (kept, removed)
+}
+
+priv fn wire_claude_code(
+    opts: InitOptions,
+    default_config_dir: str,
+    default_state_dir: str,
+) -> (InitHarnessStatus, Vec<InitAction>) needs { std.sys.Fs } {
+    let settings_file = std.path.join_in(.Posix, opts.home_dir, ".claude/settings.json")
+    let actions: Vec<InitAction> = []
+    let pre_cmd = build_blood_hook_command(opts.blood_pact_bin, "pre-tool-use", opts.config_dir, opts.state_dir, default_config_dir, default_state_dir, true)
+    let exists = path_exists_safe(settings_file)
+
+    if !exists {
+        if opts.uninstall {
+            return (InitHarnessStatus { harness: "claude-code", status: "not-detected", detail: "no settings.json present" }, actions)
+        }
+        if opts.status_only || opts.dry_run {
+            actions.push(InitAction { target_kind: "claude-code", action_kind: "create", target: settings_file.clone(), detail: "add PreToolUse hook: $pre_cmd" })
+            return (InitHarnessStatus { harness: "claude-code", status: "planned", detail: "would create $settings_file with PreToolUse hook" }, actions)
+        }
+    }
+
+    let settings = if exists {
+        match read_json_object_file(settings_file) {
+            .Ok(v) => v
+            .Err(reason) => {
+                return (InitHarnessStatus { harness: "claude-code", status: "error", detail: "left untouched: $reason" }, actions)
+            }
+        }
+    } else {
+        val_obj_empty()
+    }
+
+    let hooks_obj = match val_obj_get_cloned(settings, "hooks") {
+        .Some(hv) => if hv is .Obj { .. } { hv } else { val_obj_empty() }
+        .None => val_obj_empty()
+    }
+    let existing_pre = get_hook_event_list(hooks_obj, "PreToolUse")
+    let existing_post = get_hook_event_list(hooks_obj, "PostToolUse")
+    let (kept_post, rem_legacy_post) = strip_claude_event_list(existing_post.view_of(), "post-tool-use")
+
+    if opts.uninstall {
+        let (kept_pre, rem_pre) = strip_claude_event_list(existing_pre.view_of(), "pre-tool-use")
+        if !rem_pre && !rem_legacy_post {
+            return (InitHarnessStatus { harness: "claude-code", status: "unwired", detail: "no Blood Pact hooks to remove" }, actions)
+        }
+        if opts.dry_run {
+            actions.push(InitAction { target_kind: "claude-code", action_kind: "remove", target: settings_file.clone(), detail: "remove Blood Pact PreToolUse hook (and any legacy PostToolUse hook)" })
+            return (InitHarnessStatus { harness: "claude-code", status: "planned", detail: "would remove Blood Pact hooks from $settings_file" }, actions)
+        }
+        let next_hooks = if kept_pre.len() == 0 { val_obj_remove(hooks_obj, "PreToolUse") } else { val_obj_set(hooks_obj, "PreToolUse", .List { items: kept_pre }) }
+        if rem_legacy_post {
+            next_hooks = if kept_post.len() == 0 { val_obj_remove(next_hooks, "PostToolUse") } else { val_obj_set(next_hooks, "PostToolUse", .List { items: kept_post }) }
+        }
+        let next_settings = if val_obj_key_count(next_hooks) == 0 { val_obj_remove(settings, "hooks") } else { val_obj_set(settings, "hooks", next_hooks) }
+        let wr = try { write_text_atomic(settings_file, pretty_json_trailing(next_settings))? }
+        if wr is .Err(_) {
+            return (InitHarnessStatus { harness: "claude-code", status: "error", detail: "failed to write $settings_file" }, actions)
+        }
+        actions.push(InitAction { target_kind: "claude-code", action_kind: "remove", target: settings_file.clone(), detail: "removed Blood Pact hooks" })
+        return (InitHarnessStatus { harness: "claude-code", status: "removed", detail: "removed Blood Pact hooks from $settings_file" }, actions)
+    }
+
+    let (desired_pre, pre_ok) = merge_claude_event_list(existing_pre.view_of(), "pre-tool-use", pre_cmd)
+    let unchanged = pre_ok && !rem_legacy_post
+
+    if opts.status_only {
+        let st = if unchanged { "wired" } else { "unwired" }
+        let dt = if unchanged {
+            "wired in $settings_file"
+        } else if rem_legacy_post {
+            "legacy Blood Pact PostToolUse hook present in $settings_file (re-run init to clean up)"
+        } else {
+            "missing or stale Blood Pact PreToolUse hook in $settings_file"
+        }
+        return (InitHarnessStatus { harness: "claude-code", status: st, detail: dt }, actions)
+    }
+    if unchanged {
+        return (InitHarnessStatus { harness: "claude-code", status: "unchanged", detail: "$settings_file already wired" }, actions)
+    }
+    if opts.dry_run {
+        let dt = if rem_legacy_post {
+            "add PreToolUse hook ($pre_cmd) and remove legacy PostToolUse hook"
+        } else {
+            "add PreToolUse hook: $pre_cmd"
+        }
+        actions.push(InitAction { target_kind: "claude-code", action_kind: if exists { "update" } else { "create" }, target: settings_file.clone(), detail: dt })
+        return (InitHarnessStatus { harness: "claude-code", status: "planned", detail: "would wire $settings_file (PreToolUse only)" }, actions)
+    }
+    let next_hooks = val_obj_set(hooks_obj, "PreToolUse", .List { items: desired_pre })
+    if rem_legacy_post {
+        next_hooks = if kept_post.len() == 0 { val_obj_remove(next_hooks, "PostToolUse") } else { val_obj_set(next_hooks, "PostToolUse", .List { items: kept_post }) }
+    }
+    let next_settings = val_obj_set(settings, "hooks", next_hooks)
+    let wr = try { write_text_atomic(settings_file, pretty_json_trailing(next_settings))? }
+    if wr is .Err(_) {
+        return (InitHarnessStatus { harness: "claude-code", status: "error", detail: "failed to write $settings_file" }, actions)
+    }
+    let act_detail = if rem_legacy_post {
+        "PreToolUse -> $pre_cmd (removed legacy PostToolUse hook)"
+    } else {
+        "PreToolUse -> $pre_cmd"
+    }
+    actions.push(InitAction { target_kind: "claude-code", action_kind: if exists { "update" } else { "create" }, target: settings_file.clone(), detail: act_detail })
+    (InitHarnessStatus { harness: "claude-code", status: "wired", detail: "wired $settings_file" }, actions)
+}
+
+// ---------------------------------------------------------------------------
+// Pitchfork wiring (~/.local/share/pitchfork/settings.json)
+// ---------------------------------------------------------------------------
+
+priv fn wire_pitchfork(opts: InitOptions) -> (InitHarnessStatus, Vec<InitAction>) needs { std.sys.Fs } {
+    let settings_file = std.path.join_in(.Posix, opts.home_dir, ".local/share/pitchfork/settings.json")
+    let actions: Vec<InitAction> = []
+    if !path_exists_safe(settings_file) {
+        return (InitHarnessStatus { harness: "pitchfork", status: "not-detected", detail: "no settings at $settings_file" }, actions)
+    }
+    let settings = match read_json_object_file(settings_file) {
+        .Ok(v) => v
+        .Err(reason) => {
+            return (InitHarnessStatus { harness: "pitchfork", status: "error", detail: "left untouched: $reason" }, actions)
+        }
+    }
+    let has_existing = match val_obj_get_view(settings, "pact") {
+        .Some(.Obj { .. }) => true
+        _ => false
+    }
+    let existing_pact = if has_existing {
+        val_obj_get_cloned(settings, "pact") ?? val_obj_empty()
+    } else {
+        val_obj_empty()
+    }
+
+    if opts.uninstall {
+        if !has_existing {
+            return (InitHarnessStatus { harness: "pitchfork", status: "unwired", detail: "no pact settings to remove" }, actions)
+        }
+        if opts.dry_run {
+            actions.push(InitAction { target_kind: "pitchfork", action_kind: "remove", target: settings_file.clone(), detail: "would remove pact key" })
+            return (InitHarnessStatus { harness: "pitchfork", status: "planned", detail: "would remove pact key from $settings_file" }, actions)
+        }
+        let next_settings = val_obj_remove(settings, "pact")
+        let wr = try { write_text_atomic(settings_file, pretty_json_trailing(next_settings))? }
+        if wr is .Err(_) {
+            return (InitHarnessStatus { harness: "pitchfork", status: "error", detail: "failed to write $settings_file" }, actions)
+        }
+        actions.push(InitAction { target_kind: "pitchfork", action_kind: "remove", target: settings_file.clone(), detail: "removed pact key" })
+        return (InitHarnessStatus { harness: "pitchfork", status: "removed", detail: "removed pact key from $settings_file" }, actions)
+    }
+
+    // Preserve any existing unrelated fields inside `pact` (e.g. dbPath/modulePath).
+    let desired = existing_pact.clone()
+    desired = val_obj_set(desired, "mode", .Str("shadow"))
+    desired = val_obj_set(desired, "configDir", .Str(opts.config_dir.clone()))
+    desired = val_obj_set(desired, "stateDir", .Str(opts.state_dir.clone()))
+    desired = val_obj_set(desired, "engine", .Str("blood-pact"))
+    desired = val_obj_set(desired, "command", .Str(opts.blood_pact_bin.clone()))
+
+    let matches = has_existing && val_eq(existing_pact, desired)
+    if opts.status_only {
+        return (InitHarnessStatus {
+            harness: "pitchfork",
+            status: if matches { "wired" } else { "unwired" },
+            detail: if matches { "wired in $settings_file" } else { "not wired (or stale) in $settings_file" },
+        }, actions)
+    }
+    if matches {
+        return (InitHarnessStatus { harness: "pitchfork", status: "unchanged", detail: "$settings_file already wired" }, actions)
+    }
+    if opts.dry_run {
+        actions.push(InitAction { target_kind: "pitchfork", action_kind: if has_existing { "update" } else { "create" }, target: settings_file.clone(), detail: "set pact key (engine=blood-pact, mode=shadow)" })
+        return (InitHarnessStatus { harness: "pitchfork", status: "planned", detail: "would write pact key in $settings_file (mode=shadow, engine=blood-pact)" }, actions)
+    }
+    let next_settings = val_obj_set(settings, "pact", desired)
+    let wr = try { write_text_atomic(settings_file, pretty_json_trailing(next_settings))? }
+    if wr is .Err(_) {
+        return (InitHarnessStatus { harness: "pitchfork", status: "error", detail: "failed to write $settings_file" }, actions)
+    }
+    actions.push(InitAction { target_kind: "pitchfork", action_kind: if has_existing { "update" } else { "create" }, target: settings_file.clone(), detail: "pact shadow settings (blood-pact)" })
+    (InitHarnessStatus { harness: "pitchfork", status: "wired", detail: "wired $settings_file" }, actions)
+}
+
+// ---------------------------------------------------------------------------
+// Git pre-commit hook wiring (<repo>/.git/hooks/pre-commit)
+// ---------------------------------------------------------------------------
+
+priv fn git_block_start() -> str { "# >>> blood-pact init >>>" }
+priv fn git_block_end() -> str { "# <<< blood-pact init <<<" }
+
+priv fn build_git_block(bin_path: str) -> str {
+    let q = shell_quote_arg(bin_path)
+    let lines: Vec<str> = [
+        git_block_start(),
+        "# Blood Pact policy check on staged .policy files (remove via `blood-pact init --uninstall`).",
+        "staged_policies=$(git diff --cached --name-only --diff-filter=ACM -- '*.policy')",
+        "if [ -n \"$$staged_policies\" ]; then",
+        "  git diff --cached --name-only --diff-filter=ACM -z -- '*.policy' | xargs -0 $q check || exit 1",
+        "fi",
+        git_block_end(),
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn strip_git_block(content: str) -> str {
+    let start_marker = git_block_start()
+    let end_marker = git_block_end()
+    let s_res = try { content.find(start_marker)? }
+    let .Ok(si) = s_res else { return content.clone() }
+    let e_res = try { content.find_from(end_marker, si)? }
+    let .Ok(ei) = e_res else { return content.clone() }
+    let before = slice_owned(content, 0, si)
+    let after = slice_owned(content, ei + end_marker.len(), content.len())
+    let combined = "$before$after"
+    while combined.contains("\n\n\n") {
+        combined = combined.replace("\n\n\n", "\n\n")
+    }
+    combined
+}
+
+priv fn is_shebang_or_blank_only(s: str) -> bool {
+    let lines = s.split("\n")
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t != "" && !t.starts_with("#!") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wire_git_hook(opts: InitOptions) -> (InitHarnessStatus, Vec<InitAction>, Vec<str>) needs { std.sys.Fs } {
+    let actions: Vec<InitAction> = []
+    let chmods: Vec<str> = []
+    if opts.repo_dir == "" {
+        return (InitHarnessStatus { harness: "git", status: "not-detected", detail: "no --repo-dir provided" }, actions, chmods)
+    }
+    let git_dir = std.path.join_in(.Posix, opts.repo_dir, ".git")
+    if !path_exists_safe(git_dir) {
+        return (InitHarnessStatus { harness: "git", status: "not-detected", detail: "no .git directory in ${opts.repo_dir}" }, actions, chmods)
+    }
+    let hook_file = std.path.join_in(.Posix, git_dir, "hooks/pre-commit")
+    let block = build_git_block(opts.blood_pact_bin)
+    let exists = path_exists_safe(hook_file)
+    let existing = if exists {
+        std.sys.Fs.read_text(hook_file) catch { _ => return (InitHarnessStatus { harness: "git", status: "error", detail: "failed to read $hook_file" }, actions, chmods) }
+    } else {
+        ""
+    }
+    let has_block = exists && existing.contains(git_block_start())
+
+    if opts.uninstall {
+        if !has_block {
+            return (InitHarnessStatus { harness: "git", status: "unwired", detail: "no Blood Pact block in pre-commit" }, actions, chmods)
+        }
+        let stripped = strip_git_block(existing)
+        if opts.dry_run {
+            actions.push(InitAction { target_kind: "git", action_kind: "remove", target: hook_file.clone(), detail: "would remove Blood Pact block" })
+            return (InitHarnessStatus { harness: "git", status: "planned", detail: "would remove Blood Pact block from $hook_file" }, actions, chmods)
+        }
+        if is_shebang_or_blank_only(stripped) {
+            std.sys.Fs.remove(hook_file) catch { _ => return (InitHarnessStatus { harness: "git", status: "error", detail: "failed to remove $hook_file" }, actions, chmods) }
+            actions.push(InitAction { target_kind: "git", action_kind: "remove", target: hook_file.clone(), detail: "removed empty pre-commit hook" })
+            return (InitHarnessStatus { harness: "git", status: "removed", detail: "removed Blood Pact block and empty pre-commit hook" }, actions, chmods)
+        }
+        let wr = try { write_text_atomic(hook_file, stripped)? }
+        if wr is .Err(_) {
+            return (InitHarnessStatus { harness: "git", status: "error", detail: "failed to write $hook_file" }, actions, chmods)
+        }
+        chmods.push(hook_file.clone())
+        actions.push(InitAction { target_kind: "git", action_kind: "remove", target: hook_file.clone(), detail: "removed Blood Pact managed block" })
+        return (InitHarnessStatus { harness: "git", status: "removed", detail: "removed Blood Pact block from $hook_file" }, actions, chmods)
+    }
+
+    if has_block {
+        let stripped = strip_git_block(existing)
+        let prefix = if stripped.trim() != "" { "${stripped.trim()}\n\n" } else { "#!/bin/sh\n\n" }
+        let rebuilt = "$prefix$block\n"
+        if opts.status_only {
+            return (InitHarnessStatus { harness: "git", status: "wired", detail: "block present in $hook_file" }, actions, chmods)
+        }
+        if existing == rebuilt {
+            return (InitHarnessStatus { harness: "git", status: "unchanged", detail: "$hook_file already wired" }, actions, chmods)
+        }
+        if opts.dry_run {
+            actions.push(InitAction { target_kind: "git", action_kind: "update", target: hook_file.clone(), detail: "would update Blood Pact block" })
+            return (InitHarnessStatus { harness: "git", status: "planned", detail: "would update Blood Pact block in $hook_file" }, actions, chmods)
+        }
+        let wr = try { write_text_atomic(hook_file, rebuilt)? }
+        if wr is .Err(_) {
+            return (InitHarnessStatus { harness: "git", status: "error", detail: "failed to write $hook_file" }, actions, chmods)
+        }
+        chmods.push(hook_file.clone())
+        actions.push(InitAction { target_kind: "git", action_kind: "update", target: hook_file.clone(), detail: "updated Blood Pact pre-commit block" })
+        return (InitHarnessStatus { harness: "git", status: "wired", detail: "updated Blood Pact block in $hook_file" }, actions, chmods)
+    }
+
+    if opts.status_only {
+        return (InitHarnessStatus { harness: "git", status: "unwired", detail: "no Blood Pact block in $hook_file" }, actions, chmods)
+    }
+    if opts.dry_run {
+        actions.push(InitAction { target_kind: "git", action_kind: if exists { "update" } else { "create" }, target: hook_file.clone(), detail: "would install Blood Pact pre-commit block" })
+        return (InitHarnessStatus { harness: "git", status: "planned", detail: "would install Blood Pact block in $hook_file" }, actions, chmods)
+    }
+    let base = if exists && existing.trim() != "" { "${existing.trim()}\n\n" } else { "#!/bin/sh\n\n" }
+    let wr = try { write_text_atomic(hook_file, "$base$block\n")? }
+    if wr is .Err(_) {
+        return (InitHarnessStatus { harness: "git", status: "error", detail: "failed to write $hook_file" }, actions, chmods)
+    }
+    chmods.push(hook_file.clone())
+    actions.push(InitAction { target_kind: "git", action_kind: if exists { "update" } else { "create" }, target: hook_file.clone(), detail: "installed Blood Pact pre-commit block" })
+    (InitHarnessStatus { harness: "git", status: "wired", detail: "installed Blood Pact block in $hook_file" }, actions, chmods)
+}
+
+// ---------------------------------------------------------------------------
+// Starter validation & main init runner
+// ---------------------------------------------------------------------------
+
+priv fn validate_starter_dir(config_dir: str, now_iso: str) -> Option<str> needs { std.sys.Fs } {
+    let names: [str] = ["base-core.policy", "global.policy", "local.policy"]
+    let docs: Vec<PolicyDoc> = []
+    for i in 0..names.len() {
+        let p = std.path.join_in(.Posix, config_dir, names[i])
+        if !path_exists_safe(p) { continue }
+        let src = std.sys.Fs.read_text(p) catch { _ => return .Some("failed to read $p") }
+        let doc = parse_policy(src, p) catch {
+            PolicyParseError { file, line, col, message } => {
+                return .Some("starter policy parse error $file:$line:$col: $message")
+            }
+        }
+        docs.push(doc)
+    }
+    if docs.len() == 0 { return .None }
+    let compiled = compile_policies(docs.view_of())
+    let lint = lint_compiled_with_opts(compiled, LintOptions {
+        now_iso: now_iso.clone(),
+        pinned_scopes: .None,
+    })
+    if !lint.ok {
+        for i in 0..lint.diagnostics.len() {
+            if lint.diagnostics[i].severity is .Error {
+                return .Some("starter policy lint error (${lint.diagnostics[i].code}): ${lint.diagnostics[i].message}")
+            }
+        }
+        return .Some("starter policy lint failed")
+    }
+    .None
+}
+
+priv fn list_loaded_scopes_safe(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw_files: Vec<str> = []
+    let lr: Result<(), std.sys.IoError> = try {
+        collect_files_rec(config_dir, ".policy", mut raw_files)?
+    }
+    if lr is .Err(_) || raw_files.len() == 0 {
+        return []
+    }
+    let ordered = order_policy_files(raw_files.view_of())
+    let docs: Vec<PolicyDoc> = []
+    for i in 0..ordered.len() {
+        let src = std.sys.Fs.read_text(ordered[i]) catch { _ => continue }
+        let doc = parse_policy(src, ordered[i]) catch { _ => continue }
+        docs.push(doc)
+    }
+    if docs.len() == 0 { return [] }
+    let compiled = compile_policies(docs.view_of())
+    let names = compiled.scope_names.clone()
+    names.sort()
+    names
+}
+
+priv fn compute_active_host_label(harnesses: [InitHarnessStatus]) -> str {
+    let wired: Vec<str> = []
+    let manual: Vec<str> = []
+    for i in 0..harnesses.len() {
+        let h = harnesses[i]
+        if h.status == "wired" || h.status == "unchanged" || h.status == "shadow" {
+            wired.push(h.harness.clone())
+        } else if h.status == "manual" {
+            manual.push("${h.harness} (manual)")
+        }
+    }
+    if wired.len() > 0 {
+        return std.text.join(wired, ", ")
+    }
+    if manual.len() > 0 {
+        return std.text.join(manual, ", ")
+    }
+    "none"
+}
+
+pub fn run_init(opts: InitOptions) -> InitReport needs { std.sys.Fs } {
+    let posture_s = init_posture_name(opts.posture)
+    let default_config_dir = std.path.join_in(.Posix, opts.home_dir, ".config/pact")
+    let default_state_dir = std.path.join_in(.Posix, opts.home_dir, ".local/state/pact/blood-store")
+    let actions: Vec<InitAction> = []
+    let harness_statuses: Vec<InitHarnessStatus> = []
+    let errors: Vec<str> = []
+    let chmods: Vec<str> = []
+
+    // 1. Bootstrap config directory and starter policies (never overwrite custom files).
+    if !opts.status_only && !opts.uninstall {
+        let cfg_exists = path_exists_safe(opts.config_dir)
+        let global_path = std.path.join_in(.Posix, opts.config_dir, "global.policy")
+        let local_path = std.path.join_in(.Posix, opts.config_dir, "local.policy")
+        let base_path = std.path.join_in(.Posix, opts.config_dir, "base-core.policy")
+        let missing_global = !path_exists_safe(global_path)
+        let missing_local = !path_exists_safe(local_path)
+        let existing_global = if !missing_global {
+            std.sys.Fs.read_text(global_path) catch { _ => "" }
+        } else {
+            ""
+        }
+        let wants_base_core = match opts.posture {
+            .Guided => !missing_global && existing_global.contains("inherit \"pack:base:core\"")
+            .CheckIn | .Delegated => missing_global || existing_global.contains("inherit \"pack:base:core\"")
+        }
+        let seed_base_core = wants_base_core && !path_exists_safe(base_path)
+        let global_detail = match opts.posture {
+            .Guided => "starter global policy (guided: autonomy deep-pair)"
+            .CheckIn => "starter global policy (check-in: inherits pack:base:core)"
+            .Delegated => "starter global policy (delegated: check-in + pack:base:core + proactive read/verified workflow)"
+        }
+
+        if !cfg_exists || seed_base_core || missing_global || missing_local {
+            if opts.dry_run {
+                if !cfg_exists {
+                    actions.push(InitAction { target_kind: "config", action_kind: "ensure-dir", target: opts.config_dir.clone(), detail: "create config directory" })
+                }
+                if seed_base_core {
+                    actions.push(InitAction { target_kind: "config", action_kind: "create", target: base_path.clone(), detail: "embedded pack:base:core policy" })
+                }
+                if missing_global {
+                    actions.push(InitAction { target_kind: "config", action_kind: "create", target: global_path.clone(), detail: global_detail })
+                }
+                if missing_local {
+                    actions.push(InitAction { target_kind: "config", action_kind: "create", target: local_path.clone(), detail: "starter local policy" })
+                }
+            } else {
+                let mk_res: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(opts.config_dir)? }
+                if mk_res is .Err(_) {
+                    errors.push("failed to create config directory: ${opts.config_dir}")
+                } else {
+                    actions.push(InitAction { target_kind: "config", action_kind: "ensure-dir", target: opts.config_dir.clone(), detail: "config directory ready" })
+                    if seed_base_core {
+                        let wr: Result<(), std.sys.IoError> = try { write_text_atomic(base_path, starter_base_core_policy())? }
+                        if wr is .Ok(_) {
+                            actions.push(InitAction { target_kind: "config", action_kind: "create", target: base_path.clone(), detail: "embedded pack:base:core policy" })
+                        } else {
+                            errors.push("failed to write $base_path")
+                        }
+                    }
+                    if missing_global {
+                        let wr: Result<(), std.sys.IoError> = try { write_text_atomic(global_path, starter_global_policy(opts.posture))? }
+                        if wr is .Ok(_) {
+                            actions.push(InitAction { target_kind: "config", action_kind: "create", target: global_path.clone(), detail: global_detail })
+                        } else {
+                            errors.push("failed to write $global_path")
+                        }
+                    }
+                    if missing_local {
+                        let wr: Result<(), std.sys.IoError> = try { write_text_atomic(local_path, starter_local_policy())? }
+                        if wr is .Ok(_) {
+                            actions.push(InitAction { target_kind: "config", action_kind: "create", target: local_path.clone(), detail: "starter local policy" })
+                        } else {
+                            errors.push("failed to write $local_path")
+                        }
+                    }
+                    if validate_starter_dir(opts.config_dir, opts.now_iso) is .Some(err) {
+                        errors.push(err)
+                    }
+                }
+            }
+        } else if !opts.dry_run {
+            actions.push(InitAction { target_kind: "config", action_kind: "none", target: opts.config_dir.clone(), detail: "existing starter policies preserved" })
+        }
+
+        // Ensure state directory exists when writing.
+        if opts.dry_run {
+            if !path_exists_safe(opts.state_dir) {
+                actions.push(InitAction { target_kind: "state", action_kind: "ensure-dir", target: opts.state_dir.clone(), detail: "create Blood Pact store directory" })
+            }
+        } else {
+            let mk_st: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(opts.state_dir)? }
+            if mk_st is .Err(_) {
+                errors.push("failed to create state directory: ${opts.state_dir}")
+            } else {
+                actions.push(InitAction { target_kind: "state", action_kind: "ensure-dir", target: opts.state_dir.clone(), detail: "store directory ready" })
+            }
+        }
+    }
+
+    // 2. Detect or use explicit harness list.
+    let detections = detect_harnesses(opts.home_dir, opts.repo_dir)
+    let requested: Vec<str> = []
+    if opts.has_explicit_harnesses {
+        for i in 0..opts.harnesses.len() {
+            let h = to_lower_ascii(opts.harnesses[i].trim())
+            if h != "" { str_vec_push_unique(mut requested, h) }
+        }
+    } else {
+        for i in 0..detections.len() {
+            if detections[i].detected {
+                requested.push(detections[i].harness.clone())
+            }
+        }
+    }
+
+    for i in 0..requested.len() {
+        let h = requested[i].clone()
+        if h == "claude-code" {
+            let (st, acts) = wire_claude_code(opts, default_config_dir, default_state_dir)
+            harness_statuses.push(st)
+            for ai in 0..acts.len() { actions.push(acts[ai].clone()) }
+        } else if h == "pitchfork" {
+            let (st, acts) = wire_pitchfork(opts)
+            harness_statuses.push(st)
+            for ai in 0..acts.len() { actions.push(acts[ai].clone()) }
+        } else if h == "git" {
+            let (st, acts, cms) = wire_git_hook(opts)
+            harness_statuses.push(st)
+            for ai in 0..acts.len() { actions.push(acts[ai].clone()) }
+            for ci in 0..cms.len() { chmods.push(cms[ci].clone()) }
+        } else if h == "codex" || h == "opencode" {
+            let is_det = false
+            for di in 0..detections.len() {
+                if detections[di].harness == h && detections[di].detected {
+                    is_det = true
+                    break
+                }
+            }
+            let detail = if is_det {
+                if h == "codex" {
+                    "Codex has no documented hook format yet; wrap policy checks with `blood-pact check` / `blood-pact eval`."
+                } else {
+                    "OpenCode config left untouched; call `blood-pact check` / `blood-pact eval` from your workflow."
+                }
+            } else {
+                "not installed"
+            }
+            harness_statuses.push(InitHarnessStatus {
+                harness: h,
+                status: if is_det { "manual" } else { "not-detected" },
+                detail,
+            })
+        } else {
+            errors.push("unknown harness: $h (expected claude-code|pitchfork|git|codex|opencode)")
+            harness_statuses.push(InitHarnessStatus {
+                harness: h,
+                status: "error",
+                detail: "unknown harness name",
+            })
+        }
+    }
+
+    let loaded_scopes = list_loaded_scopes_safe(opts.config_dir)
+    let detected_repo_scope = if opts.repo_dir.trim() != "" {
+        repo_scope_name_from_root(opts.repo_dir)
+    } else {
+        ""
+    }
+    let repo_scope_loaded = detected_repo_scope != "" && str_vec_contains(loaded_scopes.view_of(), detected_repo_scope)
+    let active_host = compute_active_host_label(harness_statuses.view_of())
+
+    InitReport {
+        posture: posture_s,
+        config_dir: opts.config_dir.clone(),
+        state_dir: opts.state_dir.clone(),
+        blood_pact_bin: opts.blood_pact_bin.clone(),
+        dry_run: opts.dry_run,
+        status_only: opts.status_only,
+        uninstall: opts.uninstall,
+        active_host,
+        detected_repo_scope,
+        repo_scope_loaded,
+        loaded_scopes,
+        actions,
+        harnesses: harness_statuses,
+        errors,
+        chmod_targets: chmods,
+    }
+}
+
+pub fn init_report_to_val(rep: InitReport) -> Val {
+    let b = ObjBuilder.new()
+    b.set_str("posture", rep.posture)
+    b.set_str("configDir", rep.config_dir)
+    b.set_str("stateDir", rep.state_dir)
+    b.set_str("bloodPactBin", rep.blood_pact_bin)
+    b.set_bool("dryRun", rep.dry_run)
+    b.set_bool("statusOnly", rep.status_only)
+    b.set_bool("uninstall", rep.uninstall)
+    b.set_str("activeHost", rep.active_host)
+    b.set_str("detectedRepoScope", rep.detected_repo_scope)
+    b.set_bool("repoScopeLoaded", rep.repo_scope_loaded)
+    b.set("loadedScopes", val_list_from_strs(rep.loaded_scopes.view_of()))
+    let act_list: Vec<Val> = []
+    for i in 0..rep.actions.len() {
+        let a = rep.actions[i]
+        let ab = ObjBuilder.new()
+        ab.set_str("targetKind", a.target_kind)
+        ab.set_str("kind", a.action_kind)
+        ab.set_str("target", a.target)
+        ab.set_str("detail", a.detail)
+        act_list.push(ab.build())
+    }
+    b.set("actions", .List { items: act_list })
+    let h_list: Vec<Val> = []
+    for i in 0..rep.harnesses.len() {
+        let h = rep.harnesses[i]
+        let hb = ObjBuilder.new()
+        hb.set_str("harness", h.harness)
+        hb.set_str("status", h.status)
+        hb.set_str("detail", h.detail)
+        h_list.push(hb.build())
+    }
+    b.set("harnesses", .List { items: h_list })
+    b.set("errors", val_list_from_strs(rep.errors.view_of()))
+    b.build()
+}
+
+pub fn format_init_report_text(rep: InitReport) -> str {
+    let lines: Vec<str> = []
+    let mode_label = if rep.dry_run {
+        "dry-run"
+    } else if rep.status_only {
+        "status"
+    } else if rep.uninstall {
+        "uninstall"
+    } else {
+        "wire"
+    }
+    lines.push("blood-pact init ($mode_label, posture: ${rep.posture})")
+    lines.push("  config: ${rep.config_dir}")
+    lines.push("  state:  ${rep.state_dir}")
+    lines.push("  binary: ${rep.blood_pact_bin}")
+    if rep.status_only {
+        lines.push("  active host: ${rep.active_host}")
+        if rep.detected_repo_scope != "" {
+            let match_note = if rep.repo_scope_loaded { "loaded" } else { "not defined; falls back to global" }
+            lines.push("  repo scope:  ${rep.detected_repo_scope} ($match_note)")
+        } else {
+            lines.push("  repo scope:  (no git repo detected)")
+        }
+        let scopes_s = if rep.loaded_scopes.len() > 0 { std.text.join(rep.loaded_scopes, ", ") } else { "(none)" }
+        lines.push("  scopes:      $scopes_s")
+    }
+    if rep.posture == "guided" {
+        lines.push("  posture: guided (autonomy deep-pair; rep 0 — unfamiliar actions pause). Run `blood-pact explain ${rep.config_dir}` to inspect.")
+    } else if rep.posture == "delegated" {
+        lines.push("  posture: delegated (autonomy check-in + pack:base:core + proactive read-only and verified workflows).")
+    } else {
+        lines.push("  posture: check-in (autonomy check-in + pack:base:core quiet safety floor).")
+    }
+    for i in 0..rep.actions.len() {
+        let a = rep.actions[i]
+        lines.push("  [${a.target_kind}] ${a.action_kind}: ${a.target} — ${a.detail}")
+    }
+    for i in 0..rep.harnesses.len() {
+        let h = rep.harnesses[i]
+        lines.push("  ${h.harness}: ${h.status} — ${h.detail}")
+    }
+    for i in 0..rep.errors.len() {
+        lines.push("  ERROR: ${rep.errors[i]}")
+    }
+    std.text.join(lines, "\n")
+}

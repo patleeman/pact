@@ -1,0 +1,67 @@
+{
+  "policyFiles": ["../base/core.policy", "./compositions.policy"],
+  "cwd": "/tmp/pact-compositions",
+  "repoRoot": "/tmp/pact-compositions",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-compositions",
+    "repo.secrets_dir": "/tmp/pact-compositions/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows sending to routine_team (core_team - execs)",
+      "action": "comms.send",
+      "scope": "pack:everyday:compositions",
+      "raw": { "channel": "email", "recipients": ["alex@acme.example", "blair@acme.example"] },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks when recipient is exec removed by set difference and included in union",
+      "action": "comms.send",
+      "scope": "pack:everyday:compositions",
+      "raw": { "channel": "email", "recipients": ["ceo@acme.example"] },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks when recipient is in family half of never_auto_reply union",
+      "action": "comms.send",
+      "scope": "pack:everyday:compositions",
+      "raw": { "channel": "email", "recipients": ["mom@example.org"] },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids web.submit on host from record set_ref with read_only true",
+      "action": "web.submit",
+      "scope": "pack:everyday:compositions",
+      "raw": { "url": "https://api.social.example/post" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "allows web.read on host from record set_ref over https",
+      "action": "web.read",
+      "scope": "pack:everyday:compositions",
+      "raw": { "url": "https://microblog.example/feed" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids blocked spend category via sets.blocked_categories",
+      "action": "spend.commit",
+      "scope": "pack:everyday:compositions",
+      "raw": { "category": "wire", "amount_usd": 10 },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "allows small non-recurring spend matching not in and record numeric bound",
+      "action": "spend.commit",
+      "scope": "pack:everyday:compositions",
+      "raw": { "category": "books", "amount_usd": 20, "recurring": false },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks when spend category is not in record safe_categories",
+      "action": "spend.commit",
+      "scope": "pack:everyday:compositions",
+      "raw": { "category": "hardware", "amount_usd": 15, "recurring": false },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    }
+  ]
+}

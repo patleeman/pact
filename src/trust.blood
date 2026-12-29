@@ -1,0 +1,1786 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Rep-Driven Unbolting, Stale/Drift Detection, and Post-Action Sampling
+// (`blood-pact trust`)
+//
+// Safety guards (friction heritage): never mark an `ask` bucket eligible to
+// propose `allow ... relaxes` when a `forbid` matched alongside, the ask is
+// sticky (compiled AST or `receipts.json` `matchedRules[].sticky`), ratcheted,
+// control-plane/self-protect, unnamed, non-binding, wildcard, or covers bare
+// interpreters/shells or destructive binaries on `shell.exec`. Guards take
+// priority over `has_rejections`, `has_undos`, and `below_threshold`.
+// ---------------------------------------------------------------------------
+
+pub struct TrustRepBucket {
+    pub scope: str
+    pub ask_rule_id: str
+    pub action_pattern: str
+    pub actor_tier: str
+    pub approvals: u64
+    pub rejections: u64
+    pub undos: u64
+    pub eligible: bool
+    pub blocked_reason: str
+    pub proposal_snippet: str
+    // Guard inputs collected while aggregating receipts (never serialized).
+    pub has_forbid: bool
+    pub saw_wildcard_action: bool
+    pub has_dangerous_find: bool
+    pub shell_bins: Vec<str>
+    // Consistent target fields observed across approved receipts (for narrowed proposals).
+    pub obs_initialized: bool
+    pub obs_bin: str
+    pub obs_bin_ok: bool
+    pub obs_sub: str
+    pub obs_sub_ok: bool
+    pub obs_branch: str
+    pub obs_branch_ok: bool
+    pub obs_host: str
+    pub obs_host_ok: bool
+    pub obs_recipients: Vec<str>
+    pub obs_recipients_ok: bool
+}
+
+// ---------------------------------------------------------------------------
+// Live undo/rejection -> ratchet-back state for hooks
+// ---------------------------------------------------------------------------
+
+/// Computes the live ratchet state for `scope` from receipt history.
+/// If any receipt matching `scope` has `human_outcome == "undone"` or `"rejected"`
+/// that is not superseded by a newer `"approved"` outcome in the same scope,
+/// returns `(.Ask, reason)` so unbolted `relaxes` grants pause immediately.
+pub fn compute_live_ratchet_state(receipts: [StoreReceipt], scope: str) -> (RatchetState, str) {
+    let saw_bad = false
+    let bad_ts = ""
+    let bad_idx: u64 = 0
+    let bad_id = ""
+    let bad_outcome = ""
+
+    let saw_good = false
+    let good_ts = ""
+    let good_idx: u64 = 0
+
+    for i in 0..receipts.len() {
+        let rc = receipts[i]
+        let in_scope = rc.scope == scope || str_vec_contains(rc.extra_scopes.view_of(), scope)
+        if !in_scope { continue }
+        if rc.human_outcome != "undone" && rc.human_outcome != "rejected" && rc.human_outcome != "approved" {
+            continue
+        }
+        let eff_ts = if rc.outcome_ts.trim() != "" { rc.outcome_ts.trim() } else { rc.ts.trim() }
+        if rc.human_outcome == "undone" || rc.human_outcome == "rejected" {
+            let is_newer = !saw_bad || eff_ts > bad_ts || (eff_ts == bad_ts && i >= bad_idx)
+            if is_newer {
+                saw_bad = true
+                bad_ts = eff_ts
+                bad_idx = i
+                bad_id = rc.receipt_id.clone()
+                bad_outcome = rc.human_outcome.clone()
+            }
+        } else {
+            let is_newer = !saw_good || eff_ts > good_ts || (eff_ts == good_ts && i >= good_idx)
+            if is_newer {
+                saw_good = true
+                good_ts = eff_ts
+                good_idx = i
+            }
+        }
+    }
+
+    if !saw_bad {
+        return (.Normal, "")
+    }
+    let bad_is_latest = !saw_good || bad_ts > good_ts || (bad_ts == good_ts && bad_idx > good_idx)
+    if bad_is_latest {
+        return (.Ask, "ratchet tightened after $bad_outcome receipt '$bad_id' in scope '$scope'")
+    }
+    (.Normal, "")
+}
+
+/// Loads `receipts.json` from `state_dir` and returns the live ratchet state for `scope`.
+/// Missing or empty receipt stores return `.Normal`. Corrupt stores fail closed to `.Ask`.
+pub fn load_live_ratchet_state(state_dir: str, scope: str) -> (RatchetState, str) needs { std.sys.Fs } {
+    let p = store_receipts_path(state_dir)
+    let exists = std.sys.Fs.exists(p) catch {
+        _ => return (.Ask, "ratchet tightened: could not stat receipt store in '$state_dir'")
+    }
+    if !exists {
+        return (.Normal, "")
+    }
+    let text = std.sys.Fs.read_text(p) catch {
+        _ => return (.Ask, "ratchet tightened: could not read receipt store in '$state_dir'")
+    }
+    if text.trim() == "" {
+        return (.Normal, "")
+    }
+    let receipts = parse_receipts_json(text) catch {
+        _ => return (.Ask, "ratchet tightened: receipt store in '$state_dir' is unreadable or malformed")
+    }
+    compute_live_ratchet_state(receipts.view_of(), scope)
+}
+
+pub struct TrustStaleGrant {
+    pub rule_id: str
+    pub scope: str
+    pub relaxes_ask_id: str
+    pub action_pattern: str
+    pub status: str
+    pub total_hits: u64
+    pub window_hits: u64
+    pub reasons: Vec<str>
+}
+
+pub struct TrustUnguardedAllow {
+    pub rule_id: str
+    pub scope: str
+    pub action_pattern: str
+    pub reason: str
+}
+
+pub struct TrustSampleItem {
+    pub receipt_id: str
+    pub ts: str
+    pub scope: str
+    pub action_name: str
+    pub actor_model: str
+    pub actor_tier: str
+    pub stratum: str
+    pub relaxed_ask_ids: Vec<str>
+    pub human_outcome: str
+    pub target_summary: str
+}
+
+pub struct TrustOptions {
+    pub threshold: u64
+    pub scope_filter: str
+    pub stale_days: u64
+    pub now_iso: str
+    pub sticky_rule_ids: Vec<str>
+    pub include_sample: bool
+    pub sample_count: u64
+    pub sample_seed: u64
+}
+
+pub struct TrustReport {
+    pub threshold: u64
+    pub total_receipts: u64
+    pub buckets: Vec<TrustRepBucket>
+    pub proposals: Vec<TrustRepBucket>
+    pub stale_days: u64
+    pub stale_grants: Vec<TrustStaleGrant>
+    pub unguarded_allows: Vec<TrustUnguardedAllow>
+    pub sample_requested: bool
+    pub sample_count: u64
+    pub sample_seed: u64
+    pub samples: Vec<TrustSampleItem>
+}
+
+priv fn sanitize_rule_id_segment(s: str) -> str {
+    let lc = to_lower_ascii(s)
+    let out = std.bytes.Bytes.with_capacity(lc.len())
+    let last_dash = true
+    for i in 0..lc.len() {
+        let b = lc.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if ok {
+            out.push_byte(b)
+            last_dash = b == '-'
+        } else if !last_dash {
+            out.push_byte('-')
+            last_dash = true
+        }
+    }
+    let res = out.to_str() ?? "rule"
+    while res.starts_with("-") { res = slice_owned(res, 1, res.len()) }
+    while res.ends_with("-") { res = slice_owned(res, 0, res.len() - 1) }
+    if res == "" { "rule" } else { res }
+}
+
+priv fn find_rule_in_compiled_for_scope(compiled: CompiledPolicy, scope_name: str, rule_id: str) -> Option<RuleStmt> {
+    if scope_name != "" && compiled_has_scope(compiled, scope_name) {
+        let chain = resolve_scope_chain(compiled, ScopeRef { scope: scope_name.clone(), extra_scopes: [] })
+        let first: Option<RuleStmt> = .None
+        for i in 0..chain.ordered.len() {
+            let decl = chain.ordered[i]
+            for ji in 0..decl.stmts.len() {
+                if decl.stmts[ji] is .Rule(r) {
+                    if r.id == rule_id {
+                        if !is_relaxable_ask_rule(r) {
+                            return .Some(r.clone())
+                        }
+                        if first is .None {
+                            first = .Some(r.clone())
+                        }
+                    }
+                }
+            }
+        }
+        return first
+    }
+    .None
+}
+
+priv fn escape_policy_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn trust_extract_shell_bin_and_sub(target: Val) -> (str, str) {
+    let bin = trust_target_str(target, "bin")
+    let sub = trust_target_str(target, "subcommand")
+    let cmd = trust_target_str(target, "cmd")
+    if cmd == "" { cmd = trust_target_str(target, "command") }
+    if cmd != "" && (bin == "" || sub == "") {
+        let toks = tokenize_command_line(deobfuscate_shell_cmd(cmd))
+        let unwrapped = unwrap_shell_wrappers(toks.view_of())
+        let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { toks }
+        if eff.len() > 0 {
+            let dbin = path_basename(eff[0])
+            if bin == "" { bin = dbin.clone() }
+            if sub == "" { sub = extract_shell_subcommand(dbin, eff.view_of()) }
+        }
+    }
+    (bin, sub)
+}
+
+priv fn trust_extract_sorted_recipients(target: Val) -> Vec<str> {
+    let out: Vec<str> = []
+    if val_obj_get_view(target, "recipients") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) {
+                let t = s.trim()
+                if t != "" {
+                    str_vec_push_unique(mut out, t)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn str_vecs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn generate_unbolt_snippet(b: TrustRepBucket) -> str {
+    let safe_id = sanitize_rule_id_segment(b.ask_rule_id)
+    let safe_tier = sanitize_rule_id_segment(b.actor_tier)
+    let act = if b.action_pattern != "" { b.action_pattern.clone() } else { "unknown.action" }
+    let when_parts: Vec<str> = []
+    if b.actor_tier != "" && b.actor_tier != "unknown" {
+        when_parts.push("actor.tier >= ${b.actor_tier}")
+    }
+    if act == "shell.exec" {
+        if b.obs_bin_ok && b.obs_bin != "" {
+            when_parts.push("target.bin == \"${escape_policy_str(b.obs_bin)}\"")
+            if b.obs_sub_ok && b.obs_sub != "" {
+                when_parts.push("target.subcommand == \"${escape_policy_str(b.obs_sub)}\"")
+            }
+        }
+    }
+    if (act == "git.push" || act.starts_with("git.")) && b.obs_branch_ok && b.obs_branch != "" {
+        when_parts.push("target.branch == \"${escape_policy_str(b.obs_branch)}\"")
+    }
+    if (act == "http.request" || act.starts_with("http.") || act == "ssh.exec" || act.starts_with("ssh.") || act.starts_with("web."))
+        && b.obs_host_ok && b.obs_host != "" {
+        when_parts.push("target.host == \"${escape_policy_str(b.obs_host)}\"")
+    }
+    if (act.starts_with("comms.") || act.starts_with("docs.")) && b.obs_recipients_ok && b.obs_recipients.len() > 0 {
+        let quoted: Vec<str> = []
+        for ri in 0..b.obs_recipients.len() {
+            quoted.push("\"${escape_policy_str(b.obs_recipients[ri])}\"")
+        }
+        when_parts.push("target.recipients all_in [${std.text.join(quoted, ", ")}]")
+    }
+    let lines: Vec<str> = []
+    lines.push("scope \"${b.scope}\" {")
+    lines.push("  allow \"unbolt-$safe_id-$safe_tier\" $act")
+    if when_parts.len() > 0 {
+        lines.push("    when ${std.text.join(when_parts, " and ")}")
+    }
+    lines.push("    relaxes \"${b.ask_rule_id}\"")
+    lines.push("    because \"Unbolted after ${b.approvals} clean approvals (0 rejections, 0 undos) for actor.tier ${b.actor_tier}.\"")
+    lines.push("    from human:trust-proposal")
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Shell target extraction & interpreter guards (folded in from friction)
+// ---------------------------------------------------------------------------
+
+/// Bare interpreters/shells that must never get a drafted `relaxes` allow:
+/// running them delegates arbitrary behavior to whatever follows.
+pub fn is_interpreter_bin(bin: str) -> bool {
+    let b = to_lower_ascii(bin)
+    if b == "python" || b == "python3" || b == "node" || b == "deno" || b == "bun"
+        || b == "bash" || b == "sh" || b == "zsh" || b == "dash" || b == "fish"
+        || b == "perl" || b == "ruby" || b == "php" || b == "awk" || b == "sed"
+        || b == "xargs" || b == "env" || b == "eval" || b == "exec"
+        || b == "lua" || b == "pwsh" || b == "powershell" || b == "tclsh"
+        || b == "rscript" || b == "elixir" || b == "julia" || b == "osascript"
+        || b == "expect" {
+        return true
+    }
+    if b.starts_with("python") && b.len() > 6 {
+        let rest = slice_owned(b, 6, b.len())
+        let saw_digit = false
+        for i in 0..rest.len() {
+            let c = rest.byte(i)
+            if is_digit_b(c) {
+                saw_digit = true
+            } else if c != '.' {
+                return false
+            }
+        }
+        return saw_digit
+    }
+    false
+}
+
+priv fn trust_target_str(v: Val, key: str) -> str {
+    if val_obj_get_str(v, key) is .Some(s) {
+        return s.trim()
+    }
+    ""
+}
+
+priv fn trust_cmd_has_find_dangerous_flag(argv: [str]) -> bool {
+    for i in 1..argv.len() {
+        let t = argv[i]
+        if t == "-exec" || t == "-execdir" || t == "-ok" || t == "-okdir" || t == "-delete" {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts all effective binary names across compound shell segments,
+/// unwrapping leading backslashes, quotes, absolute paths, and wrapper commands
+/// (`env`, `timeout`, `nice`, `nohup`, `command`, `builtin`, `exec`, `sudo`, `doas`).
+/// Also detects `find` with `-exec`, `-execdir`, `-ok`, `-okdir`, or `-delete`.
+priv fn trust_extract_all_shell_bins(target: Val) -> (Vec<str>, bool) {
+    let bins: Vec<str> = []
+    let dangerous_find = false
+
+    let raw_bin = trust_target_str(target, "bin")
+    if raw_bin != "" {
+        let clean_bin = path_basename(deobfuscate_shell_cmd(raw_bin).trim())
+        if clean_bin != "" {
+            str_vec_push_unique(mut bins, clean_bin)
+        }
+    }
+
+    let cmd = trust_target_str(target, "cmd")
+    if cmd == "" { cmd = trust_target_str(target, "command") }
+    if cmd != "" {
+        let deob = deobfuscate_shell_cmd(cmd)
+        let segs = split_shell_segments(deob)
+        for si in 0..segs.len() {
+            let toks = tokenize_command_line(segs[si])
+            if toks.len() == 0 { continue }
+            let unwrapped = unwrap_shell_wrappers(toks.view_of())
+            let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { toks }
+            let idx: u64 = 0
+            while idx < eff.len() {
+                let b = path_basename(eff[idx])
+                if b != "" {
+                    str_vec_push_unique(mut bins, b.clone())
+                }
+                if b == "find" && idx + 1 < eff.len() {
+                    if trust_cmd_has_find_dangerous_flag(eff[idx..]) {
+                        dangerous_find = true
+                    }
+                }
+                // Keep peeling sudo/doas so `sudo rm` records both `sudo` and `rm`.
+                if (b == "sudo" || b == "doas") && idx + 1 < eff.len() {
+                    idx += 1
+                    while idx < eff.len() && eff[idx].starts_with("-") {
+                        if eff[idx] == "-u" || eff[idx] == "-g" || eff[idx] == "-h" || eff[idx] == "-C" || eff[idx] == "-p" {
+                            idx += 2
+                        } else {
+                            idx += 1
+                        }
+                    }
+                    continue
+                }
+                if b == "xargs" && idx + 1 < eff.len() {
+                    idx += 1
+                    while idx < eff.len() && eff[idx].starts_with("-") {
+                        if eff[idx] == "-I" || eff[idx] == "-n" || eff[idx] == "-L" || eff[idx] == "-P" || eff[idx] == "-d" || eff[idx] == "-a" {
+                            idx += 2
+                        } else {
+                            idx += 1
+                        }
+                    }
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    if val_obj_get_view(target, "argv") is .Some(.List { items }) {
+        let argv: Vec<str> = []
+        for i in 0..items.len() {
+            if items[i] is .Str(s) {
+                argv.push(s.clone())
+            }
+        }
+        if argv.len() > 0 {
+            let unwrapped = unwrap_shell_wrappers(argv.view_of())
+            let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { argv }
+            if eff.len() > 0 {
+                let b = path_basename(deobfuscate_shell_cmd(eff[0]).trim())
+                if b != "" {
+                    str_vec_push_unique(mut bins, b.clone())
+                }
+                if b == "find" && trust_cmd_has_find_dangerous_flag(eff.view_of()) {
+                    dangerous_find = true
+                }
+            }
+        }
+    }
+    (bins, dangerous_find)
+}
+
+// ---------------------------------------------------------------------------
+// Sticky rule IDs recorded on receipts (`matchedRules[].sticky == true`)
+// ---------------------------------------------------------------------------
+
+priv fn trust_collect_sticky_ids(v: Val, mut out: Vec<str>) {
+    if !(v is .Obj { .. }) { return }
+    if val_obj_get_view(v, "matchedRules") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let mv = items[i]
+            if mv is .Obj { .. } {
+                if val_obj_get_bool(mv, "sticky") == .Some(true) {
+                    if val_obj_get_str(mv, "ruleId") is .Some(rid) {
+                        str_vec_push_unique(mut out, rid)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_trust_sticky_rule_ids_json(text: str) -> Vec<str> fails { std.json.Bad } {
+    let trimmed = text.trim()
+    if trimmed == "" { return [] }
+    let v = json_to_val(std.json.Value.parse(trimmed)?)
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                trust_collect_sticky_ids(items[i], mut out)
+            }
+        }
+        .Obj { .. } => {
+            if val_obj_get_view(v, "receipts") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    trust_collect_sticky_ids(items[i], mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+pub fn load_trust_sticky_rule_ids(state_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p = store_receipts_path(state_dir)
+    if !(std.sys.Fs.exists(p)?) {
+        return []
+    }
+    let text = std.sys.Fs.read_text(p)?
+    parse_trust_sticky_rule_ids_json(text)?
+}
+
+// ---------------------------------------------------------------------------
+// High-stakes allow patterns & unguarded-allow detection
+// ---------------------------------------------------------------------------
+
+priv fn is_high_stakes_allow_pattern(pattern: str) -> bool {
+    let exact: [str] = [
+        "git.push",
+        "spend.commit", "spend.subscribe", "spend.transfer",
+        "spend.refund", "spend.dispute", "spend.hold",
+        "comms.send", "comms.post",
+        "deploy.run",
+        "sql.exec",
+    ]
+    for i in 0..exact.len() {
+        if pattern == exact[i] { return true }
+    }
+    let wild: [str] = ["git.push.*", "spend.*", "deploy.*"]
+    for i in 0..wild.len() {
+        if patterns_overlap(pattern, wild[i]) { return true }
+    }
+    false
+}
+
+priv fn compute_unguarded_allows(compiled: CompiledPolicy, scope_filter: str) -> Vec<TrustUnguardedAllow> {
+    let out: Vec<TrustUnguardedAllow> = []
+    for si in 0..compiled.scope_names.len() {
+        let scope_name = compiled.scope_names[si]
+        if scope_filter != "" && scope_name != scope_filter { continue }
+        let decls = compiled.scope_decls[si]
+        for di in 0..decls.len() {
+            let sc = decls[di]
+            for ji in 0..sc.stmts.len() {
+                if sc.stmts[ji] is .Rule(r) {
+                    if !(r.effect is .Allow) || r.is_trial { continue }
+                    let pat = r.action.pattern.clone()
+                    if !is_high_stakes_allow_pattern(pat) { continue }
+                    // A binding (non-trial) `require` on the scope chain that
+                    // overlaps the allow pattern (or is unscoped) gates it.
+                    let chain = resolve_scope_chain(compiled, ScopeRef { scope: sc.name.clone(), extra_scopes: [] })
+                    let stmts = collect_scope_statements(chain.ordered.view_of())
+                    let has_gate = false
+                    for k in 0..stmts.reqs.len() {
+                        let rq = stmts.reqs[k].stmt
+                        if rq.is_trial { continue }
+                        match rq.action {
+                            .None => { has_gate = true; break }
+                            .Some(ap) => {
+                                if patterns_overlap(ap.pattern, pat) { has_gate = true; break }
+                            }
+                        }
+                    }
+                    if !has_gate {
+                        out.push(TrustUnguardedAllow {
+                            rule_id: r.id.clone(),
+                            scope: sc.name.clone(),
+                            action_pattern: pat,
+                            reason: "unguarded_high_stakes_allow",
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stale / drift detection on compiled `allow ... relaxes` grants
+// ---------------------------------------------------------------------------
+
+priv struct TrustChronoEntry {
+    pub rc: StoreReceipt
+    pub is_hit: bool
+}
+
+priv fn sort_trust_chrono(mut items: Vec<TrustChronoEntry>) {
+    let n = items.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            let a = items[j - 1]
+            let b = items[j]
+            let swap = if a.rc.ts != b.rc.ts {
+                a.rc.ts > b.rc.ts
+            } else {
+                a.rc.receipt_id > b.rc.receipt_id
+            }
+            if !swap { break }
+            let tmp = items[j - 1].clone()
+            let _ = std.mem.replace(mut items[j - 1], items[j].clone())
+            let _ = std.mem.replace(mut items[j], tmp)
+            j -= 1
+        }
+    }
+}
+
+priv fn compute_stale_grants(
+    receipts: [StoreReceipt],
+    compiled: CompiledPolicy,
+    scope_filter: str,
+    stale_days: u64,
+    now_iso: str,
+) -> Vec<TrustStaleGrant> {
+    let out: Vec<TrustStaleGrant> = []
+    for si in 0..compiled.scope_names.len() {
+        let scope_name = compiled.scope_names[si]
+        if scope_filter != "" && scope_name != scope_filter { continue }
+        let decls = compiled.scope_decls[si]
+        for di in 0..decls.len() {
+            let sc = decls[di]
+            for ji in 0..sc.stmts.len() {
+                if sc.stmts[ji] is .Rule(r) {
+                    if !(r.effect is .Allow) || r.is_trial { continue }
+                    let .Some(ask_relaxes) = r.relaxes else { continue }
+                    let ask_id = ask_relaxes.clone()
+                    // Expired relaxes grants are no longer binding; skip them.
+                    if r.clauses.expires is .Some(exp) {
+                        if is_date_expired(exp, now_iso) { continue }
+                    }
+                    let rule_id = r.id.clone()
+                    let action_pat = r.action.pattern.clone()
+
+                    let hits: Vec<StoreReceipt> = []
+                    let prior_approved: Vec<StoreReceipt> = []
+                    for ri in 0..receipts.len() {
+                        let rc = receipts[ri]
+                        if scope_filter != "" && rc.scope != scope_filter { continue }
+                        let scope_ok = sc.name == "global"
+                            || rc.scope == sc.name
+                            || str_vec_contains(rc.extra_scopes.view_of(), sc.name)
+                        let hit = scope_ok && str_vec_contains(rc.relaxed_ask_ids.view_of(), ask_id)
+                        if !hit {
+                            for mi in 0..rc.matched_rules.len() {
+                                let mr = rc.matched_rules[mi]
+                                if mr.rule_id == rule_id && (mr.scope == "" || mr.scope == sc.name) {
+                                    hit = true
+                                    break
+                                }
+                            }
+                        }
+                        if hit {
+                            hits.push(rc.clone())
+                            continue
+                        }
+                        let matches_ask = false
+                        for mi in 0..rc.matched_rules.len() {
+                            if rc.matched_rules[mi].rule_id == ask_id { matches_ask = true; break }
+                        }
+                        if matches_ask && scope_ok && rc.human_outcome == "approved" {
+                            prior_approved.push(rc.clone())
+                        }
+                    }
+
+                    let total_hits = hits.len()
+                    let window_hits: u64 = 0
+                    for hi in 0..hits.len() {
+                        let rc = hits[hi]
+                        let in_window = match days_between_iso_dates(rc.ts, now_iso) {
+                            .Some(d) => d >= 0i64 && d <= stale_days.to_i64()
+                            .None => true
+                        }
+                        if in_window { window_hits += 1 }
+                    }
+
+                    let saw_undo = false
+                    let saw_reject = false
+                    for hi in 0..hits.len() {
+                        let rc = hits[hi]
+                        if rc.human_outcome == "undone" { saw_undo = true }
+                        if rc.human_outcome == "rejected" { saw_reject = true }
+                    }
+
+                    // Drift: walk hits plus prior approved ask receipts for the
+                    // same ask id in chronological order. A hit whose model/tier
+                    // differs from earlier hits OR from a prior approved ask is drift.
+                    let chrono: Vec<TrustChronoEntry> = []
+                    for hi in 0..hits.len() {
+                        chrono.push(TrustChronoEntry { rc: hits[hi].clone(), is_hit: true })
+                    }
+                    for pi in 0..prior_approved.len() {
+                        chrono.push(TrustChronoEntry { rc: prior_approved[pi].clone(), is_hit: false })
+                    }
+                    sort_trust_chrono(mut chrono)
+
+                    let ref_model = ""
+                    let hit_model = ""
+                    let ref_tier = ""
+                    let hit_tier = ""
+                    let model_drift = false
+                    let tier_drift = false
+                    for ci in 0..chrono.len() {
+                        let e = chrono[ci]
+                        let rc = e.rc
+                        if !e.is_hit {
+                            if rc.actor_model != "" && ref_model == "" { ref_model = rc.actor_model.clone() }
+                            if rc.actor_tier != "" && ref_tier == "" { ref_tier = rc.actor_tier.clone() }
+                            continue
+                        }
+                        if rc.actor_model != "" {
+                            if ref_model != "" && rc.actor_model != ref_model { model_drift = true }
+                            if hit_model == "" { hit_model = rc.actor_model.clone() }
+                            else if rc.actor_model != hit_model { model_drift = true }
+                        }
+                        if rc.actor_tier != "" {
+                            if ref_tier != "" && rc.actor_tier != ref_tier { tier_drift = true }
+                            if hit_tier == "" { hit_tier = rc.actor_tier.clone() }
+                            else if rc.actor_tier != hit_tier { tier_drift = true }
+                        }
+                    }
+
+                    let reasons: Vec<str> = []
+                    if total_hits == 0 {
+                        reasons.push("unused")
+                    } else if window_hits == 0 {
+                        reasons.push("dormant")
+                    }
+                    if saw_undo { reasons.push("post_unbolt_undo") }
+                    if saw_reject { reasons.push("post_unbolt_rejection") }
+                    if model_drift { reasons.push("model_drift") }
+                    if tier_drift { reasons.push("tier_drift") }
+                    if reasons.len() == 0 { continue }
+
+                    let status = if saw_undo || saw_reject || model_drift || tier_drift {
+                        "drifted"
+                    } else if total_hits > 0 && window_hits == 0 {
+                        "dormant"
+                    } else {
+                        "unused"
+                    }
+
+                    out.push(TrustStaleGrant {
+                        rule_id,
+                        scope: sc.name.clone(),
+                        relaxes_ask_id: ask_id,
+                        action_pattern: action_pat,
+                        status,
+                        total_hits,
+                        window_hits,
+                        reasons,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic stratified post-action sampling
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn trust_splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z2 = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31)
+}
+
+priv fn trust_sample_key(seed: u64, receipt_id: str, ts: str, index: u64) -> u64 {
+    let h = seed
+    h = trust_splitmix64(h ^ (receipt_id.len() + 1))
+    for i in 0..receipt_id.len() {
+        h = trust_splitmix64(h ^ receipt_id.byte(i).to_u64())
+    }
+    h = trust_splitmix64(h ^ (ts.len() + 1))
+    for i in 0..ts.len() {
+        h = trust_splitmix64(h ^ ts.byte(i).to_u64())
+    }
+    h = trust_splitmix64(h ^ index)
+    h
+}
+
+priv struct TrustSampleSortKey {
+    pub key: u64
+    pub ts: str
+    pub receipt_id: str
+    pub rc: StoreReceipt
+}
+
+/// Orders a sampling pool deterministically: `sample_seed == 0` means newest
+/// `ts` first (tie-break `receipt_id` ascending); a positive seed mixes the
+/// seed into a SplitMix64 key per item so different seeds draw differently.
+priv fn trust_order_pool(pool: [StoreReceipt], sample_seed: u64) -> Vec<StoreReceipt> {
+    let items: Vec<TrustSampleSortKey> = []
+    for i in 0..pool.len() {
+        let r = pool[i]
+        let key = if sample_seed > 0 {
+            trust_sample_key(sample_seed, r.receipt_id.clone(), r.ts.clone(), i)
+        } else {
+            0u64
+        }
+        items.push(TrustSampleSortKey { key, ts: r.ts.clone(), receipt_id: r.receipt_id.clone(), rc: r.clone() })
+    }
+    let n = items.len()
+    if n > 1 {
+        for i in 1..n {
+            let j = i
+            while j > 0 {
+                let a = items[j - 1]
+                let b = items[j]
+                let swap = if sample_seed > 0 {
+                    a.key > b.key
+                } else if a.ts != b.ts {
+                    a.ts < b.ts
+                } else {
+                    a.receipt_id > b.receipt_id
+                }
+                if !swap { break }
+                let tmp = items[j - 1].clone()
+                let _ = std.mem.replace(mut items[j - 1], items[j].clone())
+                let _ = std.mem.replace(mut items[j], tmp)
+                j -= 1
+            }
+        }
+    }
+    let ordered: Vec<StoreReceipt> = []
+    for i in 0..items.len() {
+        ordered.push(items[i].rc.clone())
+    }
+    ordered
+}
+
+priv fn trust_receipt_is_newer(a: StoreReceipt, b: StoreReceipt) -> bool {
+    if a.ts != b.ts { return a.ts > b.ts }
+    a.receipt_id > b.receipt_id
+}
+
+priv struct TrustPairRep {
+    pub key: str
+    pub rc: StoreReceipt
+}
+
+priv fn trust_target_summary(r: StoreReceipt) -> str {
+    if r.action_name != "shell.exec" { return "" }
+    let (bins, _) = trust_extract_all_shell_bins(r.target)
+    if bins.len() == 0 { return "" }
+    let bin = bins[0].clone()
+    let sub = trust_target_str(r.target, "subcommand")
+    if sub == "" {
+        let cmd = trust_target_str(r.target, "cmd")
+        if cmd == "" { cmd = trust_target_str(r.target, "command") }
+        if cmd != "" {
+            let toks = tokenize_command_line(deobfuscate_shell_cmd(cmd))
+            let unwrapped = unwrap_shell_wrappers(toks.view_of())
+            let eff = if unwrapped.argv.len() > 0 { unwrapped.argv } else { toks }
+            if eff.len() > 0 {
+                let dbin = path_basename(eff[0])
+                sub = extract_shell_subcommand(dbin, eff.view_of())
+            }
+        }
+    }
+    if sub != "" { "${bin} ${sub}" } else { bin }
+}
+
+priv fn trust_sample_item(r: StoreReceipt, stratum: str) -> TrustSampleItem {
+    TrustSampleItem {
+        receipt_id: r.receipt_id.clone(),
+        ts: r.ts.clone(),
+        scope: r.scope.clone(),
+        action_name: r.action_name.clone(),
+        actor_model: r.actor_model.clone(),
+        actor_tier: r.actor_tier.clone(),
+        stratum: stratum.clone(),
+        relaxed_ask_ids: r.relaxed_ask_ids.clone(),
+        human_outcome: r.human_outcome.clone(),
+        target_summary: trust_target_summary(r),
+    }
+}
+
+priv fn compute_trust_samples(
+    receipts: [StoreReceipt],
+    scope_filter: str,
+    sample_count: u64,
+    sample_seed: u64,
+) -> Vec<TrustSampleItem> {
+    let candidates: Vec<StoreReceipt> = []
+    for ri in 0..receipts.len() {
+        let r = receipts[ri]
+        if scope_filter != "" && r.scope != scope_filter { continue }
+        if r.effect == "allow" || r.allow_execution {
+            candidates.push(r.clone())
+        }
+    }
+
+    let samples: Vec<TrustSampleItem> = []
+    let selected_ids: Vec<str> = []
+
+    // Stratum 1: relaxed_unbolt (highest priority).
+    let pool1: Vec<StoreReceipt> = []
+    for ci in 0..candidates.len() {
+        let r = candidates[ci]
+        if r.relaxed_ask_ids.len() > 0 {
+            pool1.push(r.clone())
+            str_vec_push_unique(mut selected_ids, r.receipt_id.clone())
+        }
+    }
+    let ordered1 = trust_order_pool(pool1.view_of(), sample_seed)
+    for oi in 0..ordered1.len() {
+        if samples.len() >= sample_count { break }
+        samples.push(trust_sample_item(ordered1[oi], "relaxed_unbolt"))
+    }
+
+    // Stratum 2: newest receipt per distinct non-empty (actor_model, actor_tier).
+    let reps2: Vec<TrustPairRep> = []
+    for ci in 0..candidates.len() {
+        let r = candidates[ci]
+        if str_vec_contains(selected_ids.view_of(), r.receipt_id) { continue }
+        if r.actor_model == "" || r.actor_tier == "" { continue }
+        let key = "${r.actor_model}|${r.actor_tier}"
+        let found_idx: Option<u64> = .None
+        for k in 0..reps2.len() {
+            if reps2[k].key == key { found_idx = .Some(k); break }
+        }
+        match found_idx {
+            .Some(idx) => {
+                if trust_receipt_is_newer(r, reps2[idx].rc) {
+                    reps2[idx].rc = r.clone()
+                }
+            }
+            .None => {
+                reps2.push(TrustPairRep { key: key.clone(), rc: r.clone() })
+            }
+        }
+    }
+    let pool2: Vec<StoreReceipt> = []
+    for k in 0..reps2.len() { pool2.push(reps2[k].rc.clone()) }
+    let ordered2 = trust_order_pool(pool2.view_of(), sample_seed)
+    for oi in 0..ordered2.len() {
+        if samples.len() >= sample_count { break }
+        let r = ordered2[oi]
+        if str_vec_contains(selected_ids.view_of(), r.receipt_id) { continue }
+        str_vec_push_unique(mut selected_ids, r.receipt_id.clone())
+        samples.push(trust_sample_item(r, "new_model_tier"))
+    }
+
+    // Stratum 3: newest receipt per distinct (scope, action_name).
+    let reps3: Vec<TrustPairRep> = []
+    for ci in 0..candidates.len() {
+        let r = candidates[ci]
+        if str_vec_contains(selected_ids.view_of(), r.receipt_id) { continue }
+        let key = "${r.scope}|${r.action_name}"
+        let found_idx: Option<u64> = .None
+        for k in 0..reps3.len() {
+            if reps3[k].key == key { found_idx = .Some(k); break }
+        }
+        match found_idx {
+            .Some(idx) => {
+                if trust_receipt_is_newer(r, reps3[idx].rc) {
+                    reps3[idx].rc = r.clone()
+                }
+            }
+            .None => {
+                reps3.push(TrustPairRep { key: key.clone(), rc: r.clone() })
+            }
+        }
+    }
+    let pool3: Vec<StoreReceipt> = []
+    for k in 0..reps3.len() { pool3.push(reps3[k].rc.clone()) }
+    let ordered3 = trust_order_pool(pool3.view_of(), sample_seed)
+    for oi in 0..ordered3.len() {
+        if samples.len() >= sample_count { break }
+        let r = ordered3[oi]
+        if str_vec_contains(selected_ids.view_of(), r.receipt_id) { continue }
+        str_vec_push_unique(mut selected_ids, r.receipt_id.clone())
+        samples.push(trust_sample_item(r, "distinct_scope_action"))
+    }
+
+    // Stratum 4: remaining allow receipts.
+    let pool4: Vec<StoreReceipt> = []
+    for ci in 0..candidates.len() {
+        let r = candidates[ci]
+        if str_vec_contains(selected_ids.view_of(), r.receipt_id) { continue }
+        pool4.push(r.clone())
+    }
+    let ordered4 = trust_order_pool(pool4.view_of(), sample_seed)
+    for oi in 0..ordered4.len() {
+        if samples.len() >= sample_count { break }
+        samples.push(trust_sample_item(ordered4[oi], "recent_allow"))
+    }
+
+    samples
+}
+
+// ---------------------------------------------------------------------------
+// Report computation
+// ---------------------------------------------------------------------------
+
+pub fn compute_trust_report_with_opts(
+    receipts: [StoreReceipt],
+    compiled_opt: Option<CompiledPolicy>,
+    opts: TrustOptions,
+) -> TrustReport {
+    let min_reps = if opts.threshold == 0 { 5u64 } else { opts.threshold }
+    let scope_filter = opts.scope_filter
+    let buckets: Vec<TrustRepBucket> = []
+
+    for ri in 0..receipts.len() {
+        let r = receipts[ri]
+        if scope_filter != "" && r.scope != scope_filter { continue }
+        let (add_app, add_rej, add_undo): (u64, u64, u64) = match r.human_outcome {
+            "approved" => (1, 0, 0)
+            "rejected" => (0, 1, 0)
+            "undone" => (0, 0, 1)
+            _ => continue
+        }
+        // Guard inputs collected from every receipt that feeds a bucket.
+        let receipt_bins: Vec<str> = []
+        let receipt_dangerous_find = false
+        let receipt_obs_bin = ""
+        let receipt_obs_sub = ""
+        if r.action_name == "shell.exec" {
+            let (ebins, dfind) = trust_extract_all_shell_bins(r.target)
+            receipt_bins = ebins
+            receipt_dangerous_find = dfind
+            let (sb, ss) = trust_extract_shell_bin_and_sub(r.target)
+            receipt_obs_bin = sb
+            receipt_obs_sub = ss
+        }
+        let receipt_obs_branch = trust_target_str(r.target, "branch")
+        let receipt_obs_host = trust_target_str(r.target, "host")
+        let receipt_obs_recipients = trust_extract_sorted_recipients(r.target)
+        let receipt_has_forbid = false
+        for mi in 0..r.matched_rules.len() {
+            if r.matched_rules[mi].effect == "forbid" { receipt_has_forbid = true; break }
+        }
+        let receipt_saw_wild = r.action_name.contains("*")
+        let tier_s = if r.actor_tier != "" { r.actor_tier.clone() } else { "unknown" }
+        let seen_ids: Vec<str> = []
+        for mi in 0..r.matched_rules.len() {
+            let mr = r.matched_rules[mi]
+            if mr.effect != "ask" || mr.rule_id == "" { continue }
+            if str_vec_contains(seen_ids.view_of(), mr.rule_id) { continue }
+            seen_ids.push(mr.rule_id.clone())
+            let pat = if mr.action_pattern != "" { mr.action_pattern.clone() } else { r.action_name.clone() }
+
+            let found_idx: Option<u64> = .None
+            for bi in 0..buckets.len() {
+                if buckets[bi].scope == r.scope && buckets[bi].ask_rule_id == mr.rule_id && buckets[bi].actor_tier == tier_s {
+                    found_idx = .Some(bi)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    buckets[idx].approvals += add_app
+                    buckets[idx].rejections += add_rej
+                    buckets[idx].undos += add_undo
+                    if (buckets[idx].action_pattern == "" || buckets[idx].action_pattern == "*") && pat != "" {
+                        buckets[idx].action_pattern = pat
+                    }
+                    if receipt_has_forbid { buckets[idx].has_forbid = true }
+                    if receipt_saw_wild { buckets[idx].saw_wildcard_action = true }
+                    if receipt_dangerous_find { buckets[idx].has_dangerous_find = true }
+                    for bi2 in 0..receipt_bins.len() {
+                        if !str_vec_contains(buckets[idx].shell_bins.view_of(), receipt_bins[bi2]) {
+                            buckets[idx].shell_bins.push(receipt_bins[bi2].clone())
+                        }
+                    }
+                    if add_app > 0 {
+                        if !buckets[idx].obs_initialized {
+                            buckets[idx].obs_initialized = true
+                            buckets[idx].obs_bin = receipt_obs_bin.clone()
+                            buckets[idx].obs_bin_ok = receipt_obs_bin != ""
+                            buckets[idx].obs_sub = receipt_obs_sub.clone()
+                            buckets[idx].obs_sub_ok = receipt_obs_sub != ""
+                            buckets[idx].obs_branch = receipt_obs_branch.clone()
+                            buckets[idx].obs_branch_ok = receipt_obs_branch != ""
+                            buckets[idx].obs_host = receipt_obs_host.clone()
+                            buckets[idx].obs_host_ok = receipt_obs_host != ""
+                            buckets[idx].obs_recipients = receipt_obs_recipients.clone()
+                            buckets[idx].obs_recipients_ok = receipt_obs_recipients.len() > 0
+                        } else {
+                            if receipt_obs_bin != buckets[idx].obs_bin { buckets[idx].obs_bin_ok = false }
+                            if receipt_obs_sub != buckets[idx].obs_sub { buckets[idx].obs_sub_ok = false }
+                            if receipt_obs_branch != buckets[idx].obs_branch { buckets[idx].obs_branch_ok = false }
+                            if receipt_obs_host != buckets[idx].obs_host { buckets[idx].obs_host_ok = false }
+                            if !str_vecs_equal(receipt_obs_recipients.view_of(), buckets[idx].obs_recipients.view_of()) {
+                                buckets[idx].obs_recipients_ok = false
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    buckets.push(TrustRepBucket {
+                        scope: r.scope.clone(),
+                        ask_rule_id: mr.rule_id.clone(),
+                        action_pattern: pat,
+                        actor_tier: tier_s.clone(),
+                        approvals: add_app,
+                        rejections: add_rej,
+                        undos: add_undo,
+                        eligible: false,
+                        blocked_reason: "",
+                        proposal_snippet: "",
+                        has_forbid: receipt_has_forbid,
+                        saw_wildcard_action: receipt_saw_wild,
+                        has_dangerous_find: receipt_dangerous_find,
+                        shell_bins: receipt_bins.clone(),
+                        obs_initialized: add_app > 0,
+                        obs_bin: if add_app > 0 { receipt_obs_bin.clone() } else { "" },
+                        obs_bin_ok: add_app > 0 && receipt_obs_bin != "",
+                        obs_sub: if add_app > 0 { receipt_obs_sub.clone() } else { "" },
+                        obs_sub_ok: add_app > 0 && receipt_obs_sub != "",
+                        obs_branch: if add_app > 0 { receipt_obs_branch.clone() } else { "" },
+                        obs_branch_ok: add_app > 0 && receipt_obs_branch != "",
+                        obs_host: if add_app > 0 { receipt_obs_host.clone() } else { "" },
+                        obs_host_ok: add_app > 0 && receipt_obs_host != "",
+                        obs_recipients: if add_app > 0 { receipt_obs_recipients.clone() } else { [] },
+                        obs_recipients_ok: add_app > 0 && receipt_obs_recipients.len() > 0,
+                    })
+                }
+            }
+        }
+    }
+
+    let proposals: Vec<TrustRepBucket> = []
+    for i in 0..buckets.len() {
+        let blocked = ""
+        let bid = buckets[i].ask_rule_id.clone()
+        let matched_ast: Option<RuleStmt> = match compiled_opt {
+            .Some(cp) => find_rule_in_compiled_for_scope(cp, buckets[i].scope, bid)
+            .None => .None
+        }
+        match matched_ast {
+            .Some(tr) => {
+                if tr.action.pattern != "" {
+                    buckets[i].action_pattern = tr.action.pattern.clone()
+                }
+            }
+            .None => ()
+        }
+        let bpat = buckets[i].action_pattern.clone()
+
+        // Safety guards take priority over has_rejections / has_undos / below_threshold.
+        if buckets[i].has_forbid {
+            blocked = "forbid_rule"
+        } else if (matched_ast is .Some(tr) && tr.is_sticky) || str_vec_contains(opts.sticky_rule_ids.view_of(), bid) {
+            blocked = "sticky"
+        } else if (matched_ast is .Some(tr) && is_ratchet_rule(tr)) || bid.starts_with("ratchet") {
+            blocked = "ratchet"
+        } else if (matched_ast is .Some(tr) && is_control_plane_or_self_protect_rule(tr))
+            || bid.starts_with("self-protect")
+            || bid.starts_with("core-self-protect")
+            || is_control_plane_action(bpat)
+            || bpat == "pact.*" {
+            blocked = "control_plane"
+        } else if (matched_ast is .Some(tr) && !tr.has_explicit_id) || bid.contains(":rule:") {
+            blocked = "unnamed_ask"
+        } else if matched_ast is .Some(tr) && (tr.is_trial || !(tr.effect is .Ask)) {
+            blocked = "not_binding_ask"
+        } else if bpat.contains("*") || buckets[i].saw_wildcard_action {
+            blocked = "wildcard_ask"
+        } else if buckets[i].has_dangerous_find {
+            blocked = "destructive_find"
+        } else {
+            // Interpreters before destructive bins: bash/sh/zsh/dash are in both
+            // lists and must report interpreter_bin:<bin>.
+            for bi2 in 0..buckets[i].shell_bins.len() {
+                let bin_lc = to_lower_ascii(buckets[i].shell_bins[bi2])
+                if is_interpreter_bin(bin_lc) {
+                    blocked = "interpreter_bin:$bin_lc"
+                    break
+                }
+            }
+            if blocked == "" {
+                for bi2 in 0..buckets[i].shell_bins.len() {
+                    let bin_lc = to_lower_ascii(buckets[i].shell_bins[bi2])
+                    if is_destructive_bin(bin_lc) {
+                        blocked = "destructive_bin:$bin_lc"
+                        break
+                    }
+                }
+            }
+        }
+
+        if blocked == "" {
+            if buckets[i].rejections > 0 {
+                blocked = "has_rejections"
+            } else if buckets[i].undos > 0 {
+                blocked = "has_undos"
+            } else if buckets[i].approvals < min_reps {
+                blocked = "below_threshold"
+            }
+        }
+
+        let eligible = blocked == ""
+        buckets[i].blocked_reason = blocked
+        buckets[i].eligible = eligible
+        if buckets[i].eligible {
+            buckets[i].proposal_snippet = generate_unbolt_snippet(buckets[i])
+            proposals.push(buckets[i].clone())
+        }
+    }
+
+    let stale_grants: Vec<TrustStaleGrant> = []
+    let unguarded_allows: Vec<TrustUnguardedAllow> = []
+    match compiled_opt {
+        .Some(cp) => {
+            stale_grants = compute_stale_grants(receipts, cp, scope_filter, opts.stale_days, opts.now_iso)
+            unguarded_allows = compute_unguarded_allows(cp, scope_filter)
+        }
+        .None => ()
+    }
+
+    let samples: Vec<TrustSampleItem> = []
+    if opts.include_sample {
+        samples = compute_trust_samples(receipts, scope_filter, opts.sample_count, opts.sample_seed)
+    }
+
+    TrustReport {
+        threshold: min_reps,
+        total_receipts: receipts.len(),
+        buckets,
+        proposals,
+        stale_days: opts.stale_days,
+        stale_grants,
+        unguarded_allows,
+        sample_requested: opts.include_sample,
+        sample_count: opts.sample_count,
+        sample_seed: opts.sample_seed,
+        samples,
+    }
+}
+
+pub fn compute_trust_report(
+    receipts: [StoreReceipt],
+    compiled_opt: Option<CompiledPolicy>,
+    threshold: u64,
+    scope_filter: str,
+) -> TrustReport {
+    compute_trust_report_with_opts(receipts, compiled_opt, TrustOptions {
+        threshold,
+        scope_filter: scope_filter.clone(),
+        stale_days: 30,
+        now_iso: "",
+        sticky_rule_ids: [],
+        include_sample: false,
+        sample_count: 5,
+        sample_seed: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+// ---------------------------------------------------------------------------
+
+priv fn trust_bucket_to_val(b: TrustRepBucket) -> Val {
+    let ob = ObjBuilder.new()
+    ob.set_str("scope", b.scope)
+    ob.set_str("askRuleId", b.ask_rule_id)
+    ob.set_str("actionPattern", b.action_pattern)
+    ob.set_str("actorTier", b.actor_tier)
+    ob.set_u64("approvals", b.approvals)
+    ob.set_u64("rejections", b.rejections)
+    ob.set_u64("undos", b.undos)
+    ob.set_bool("eligible", b.eligible)
+    if b.blocked_reason != "" { ob.set_str("blockedReason", b.blocked_reason) }
+    if b.proposal_snippet != "" { ob.set_str("proposalSnippet", b.proposal_snippet) }
+    ob.build()
+}
+
+pub fn trust_report_to_val(report: TrustReport) -> Val {
+    let b = ObjBuilder.new()
+    b.set_u64("threshold", report.threshold)
+    b.set_u64("totalReceipts", report.total_receipts)
+    let bl: Vec<Val> = []
+    for i in 0..report.buckets.len() {
+        bl.push(trust_bucket_to_val(report.buckets[i]))
+    }
+    let pl: Vec<Val> = []
+    for i in 0..report.proposals.len() {
+        pl.push(trust_bucket_to_val(report.proposals[i]))
+    }
+    b.set("buckets", .List { items: bl })
+    b.set("proposals", .List { items: pl })
+    b.set_u64("staleDays", report.stale_days)
+    let sg: Vec<Val> = []
+    for i in 0..report.stale_grants.len() {
+        let g = report.stale_grants[i]
+        let ob = ObjBuilder.new()
+        ob.set_str("ruleId", g.rule_id)
+        ob.set_str("scope", g.scope)
+        ob.set_str("relaxesAskId", g.relaxes_ask_id)
+        ob.set_str("actionPattern", g.action_pattern)
+        ob.set_str("status", g.status)
+        ob.set_u64("totalHits", g.total_hits)
+        ob.set_u64("windowHits", g.window_hits)
+        ob.set("reasons", val_list_from_strs(g.reasons.view_of()))
+        sg.push(ob.build())
+    }
+    b.set("staleGrants", .List { items: sg })
+    let ug: Vec<Val> = []
+    for i in 0..report.unguarded_allows.len() {
+        let u = report.unguarded_allows[i]
+        let ob = ObjBuilder.new()
+        ob.set_str("ruleId", u.rule_id)
+        ob.set_str("scope", u.scope)
+        ob.set_str("actionPattern", u.action_pattern)
+        ob.set_str("reason", u.reason)
+        ug.push(ob.build())
+    }
+    b.set("unguardedAllows", .List { items: ug })
+    if report.sample_requested {
+        b.set_u64("sampleCount", report.sample_count)
+        b.set_u64("sampleSeed", report.sample_seed)
+        let sl: Vec<Val> = []
+        for i in 0..report.samples.len() {
+            let s = report.samples[i]
+            let ob = ObjBuilder.new()
+            ob.set_str("receiptId", s.receipt_id)
+            ob.set_str("ts", s.ts)
+            ob.set_str("scope", s.scope)
+            ob.set_str("actionName", s.action_name)
+            ob.set_str("actorModel", s.actor_model)
+            ob.set_str("actorTier", s.actor_tier)
+            ob.set_str("stratum", s.stratum)
+            ob.set("relaxedAskIds", val_list_from_strs(s.relaxed_ask_ids.view_of()))
+            ob.set_str("humanOutcome", s.human_outcome)
+            ob.set_str("targetSummary", s.target_summary)
+            sl.push(ob.build())
+        }
+        b.set("samples", .List { items: sl })
+    }
+    b.build()
+}
+
+priv fn append_trust_sample_lines(mut lines: Vec<str>, report: TrustReport) {
+    lines.push("")
+    lines.push("Post-action spot-check sample (${report.samples.len()} of allow receipts, seed ${report.sample_seed}):")
+    if report.samples.len() == 0 {
+        lines.push("  (no allow receipts to sample)")
+    } else {
+        for i in 0..report.samples.len() {
+            let s = report.samples[i]
+            let outcome = if s.human_outcome != "" { s.human_outcome.clone() } else { "none" }
+            let tgt = if s.target_summary != "" { " target='${s.target_summary}'" } else { "" }
+            lines.push("  ${i + 1}. [${s.stratum}] ${s.receipt_id} ${s.ts} ${s.scope} ${s.action_name} model=${s.actor_model} tier=${s.actor_tier} outcome=${outcome}${tgt}")
+        }
+    }
+}
+
+pub fn format_trust_report_text(report: TrustReport, proposals_only: bool, stale_only: bool) -> str {
+    let lines: Vec<str> = []
+    if stale_only {
+        lines.push("Stale grants (${report.stale_grants.len()}) and unguarded high-stakes allows (${report.unguarded_allows.len()}) in a ${report.stale_days}-day window:")
+        if report.stale_grants.len() == 0 {
+            lines.push("  (no stale or drifted relaxes grants)")
+        } else {
+            for i in 0..report.stale_grants.len() {
+                let g = report.stale_grants[i]
+                lines.push("  - ${g.scope} | ${g.rule_id} | relaxes ${g.relaxes_ask_id} | ${g.status} | hits=${g.total_hits} (window=${g.window_hits}) [${std.text.join(g.reasons, ", ")}]")
+            }
+            lines.push("")
+            lines.push("Nudge: tighten just the flagged scope — repair the broken rung, not the whole ladder.")
+        }
+        if report.unguarded_allows.len() == 0 {
+            lines.push("  (no unguarded high-stakes allows)")
+        } else {
+            lines.push("Unguarded high-stakes allows (${report.unguarded_allows.len()}):")
+            for i in 0..report.unguarded_allows.len() {
+                let u = report.unguarded_allows[i]
+                lines.push("  - ${u.scope} | ${u.rule_id} | ${u.action_pattern}")
+            }
+            lines.push("")
+            lines.push("Nudge: attach a require proof gate to each high-stakes allow instead of abdicating.")
+        }
+        if report.sample_requested {
+            append_trust_sample_lines(mut lines, report)
+        }
+        return std.text.join(lines, "\n")
+    }
+    if !proposals_only {
+        lines.push("Trust rep counts (${report.buckets.len()} bucket(s), ${report.total_receipts} receipt(s), threshold >= ${report.threshold} clean approvals):")
+        if report.buckets.len() == 0 {
+            lines.push("  (no human-reviewed ask receipts recorded)")
+        } else {
+            for i in 0..report.buckets.len() {
+                let bk = report.buckets[i]
+                let status = if bk.eligible { "eligible" } else { "blocked: ${bk.blocked_reason}" }
+                lines.push("  - ${bk.scope} | ${bk.ask_rule_id} | tier=${bk.actor_tier} | approvals=${bk.approvals} rejections=${bk.rejections} undos=${bk.undos} ($status)")
+            }
+        }
+        lines.push("")
+    }
+    lines.push("Unbolt proposals (${report.proposals.len()}):")
+    if report.proposals.len() == 0 {
+        lines.push("  (no non-sticky, non-control-plane asks meet threshold >= ${report.threshold} with 0 rejections and 0 undos)")
+    } else {
+        for i in 0..report.proposals.len() {
+            let p = report.proposals[i]
+            lines.push("")
+            lines.push("Proposal ${i + 1}: relax '${p.ask_rule_id}' in '${p.scope}' for tier '${p.actor_tier}' (${p.approvals} approvals, 0 rejections, 0 undos)")
+            lines.push(p.proposal_snippet.clone())
+        }
+        lines.push("")
+        lines.push("Nudge: unbolt reversible routine work with the snippets above, then move on.")
+    }
+    if !proposals_only {
+        lines.push("")
+        if report.stale_grants.len() == 0 {
+            lines.push("Stale grants (0): (none in the last ${report.stale_days} days)")
+        } else {
+            lines.push("Stale grants (${report.stale_grants.len()}):")
+            for i in 0..report.stale_grants.len() {
+                let g = report.stale_grants[i]
+                lines.push("  - ${g.scope} | ${g.rule_id} | relaxes ${g.relaxes_ask_id} | ${g.status} | hits=${g.total_hits} (window=${g.window_hits}) [${std.text.join(g.reasons, ", ")}]")
+            }
+            lines.push("")
+            lines.push("Nudge: tighten just the flagged scope — repair the broken rung, not the whole ladder.")
+        }
+        lines.push("")
+        if report.unguarded_allows.len() == 0 {
+            lines.push("Unguarded high-stakes allows (0): (none)")
+        } else {
+            lines.push("Unguarded high-stakes allows (${report.unguarded_allows.len()}):")
+            for i in 0..report.unguarded_allows.len() {
+                let u = report.unguarded_allows[i]
+                lines.push("  - ${u.scope} | ${u.rule_id} | ${u.action_pattern}")
+            }
+            lines.push("")
+            lines.push("Nudge: attach a require proof gate to each high-stakes allow instead of abdicating.")
+        }
+        if report.sample_requested {
+            append_trust_sample_lines(mut lines, report)
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// 4-rung Ownership Board (`blood-pact trust --board`)
+// ---------------------------------------------------------------------------
+
+pub struct TrustBoardScope {
+    pub scope: str
+    pub rung: str
+    pub label: str
+    pub reason: str
+    pub forbid_count: u64
+    pub ask_count: u64
+    pub allow_count: u64
+    pub relaxes_count: u64
+    pub notify_allow_count: u64
+    pub require_count: u64
+    pub receipt_count: u64
+    pub allow_receipts: u64
+    pub ask_receipts: u64
+    pub notify_receipts: u64
+    pub clean_approvals: u64
+    pub rejections: u64
+    pub undos: u64
+    pub pending_ask_reps: u64
+    pub stale_flags: u64
+    pub unguarded_flags: u64
+    pub ready_to_stop_watching: bool
+}
+
+pub struct TrustBoardReport {
+    pub scopes: Vec<TrustBoardScope>
+    pub floor_only: Vec<TrustBoardScope>
+    pub guided: Vec<TrustBoardScope>
+    pub delegated_with_proof: Vec<TrustBoardScope>
+    pub owned: Vec<TrustBoardScope>
+}
+
+pub fn compute_trust_board(
+    receipts: [StoreReceipt],
+    compiled_opt: Option<CompiledPolicy>,
+    opts: TrustOptions,
+) -> TrustBoardReport {
+    let report = compute_trust_report_with_opts(receipts, compiled_opt, opts.clone())
+    let scope_filter = opts.scope_filter
+    let scope_names: Vec<str> = []
+
+    if compiled_opt is .Some(cp) {
+        for si in 0..cp.scope_names.len() {
+            let sname = cp.scope_names[si]
+            if scope_filter != "" && sname != scope_filter { continue }
+            str_vec_push_unique(mut scope_names, sname)
+        }
+    }
+    for ri in 0..receipts.len() {
+        let sname = receipts[ri].scope
+        if sname == "" { continue }
+        if scope_filter != "" && sname != scope_filter { continue }
+        str_vec_push_unique(mut scope_names, sname)
+    }
+    scope_names.sort()
+
+    let scopes: Vec<TrustBoardScope> = []
+    let floor_only: Vec<TrustBoardScope> = []
+    let guided: Vec<TrustBoardScope> = []
+    let delegated_with_proof: Vec<TrustBoardScope> = []
+    let owned: Vec<TrustBoardScope> = []
+
+    for i in 0..scope_names.len() {
+        let sname = scope_names[i].clone()
+        let forbid_count: u64 = 0
+        let ask_count: u64 = 0
+        let allow_count: u64 = 0
+        let relaxes_count: u64 = 0
+        let notify_allow_count: u64 = 0
+        let require_count: u64 = 0
+
+        if compiled_opt is .Some(cp) {
+            if compiled_get_decls(cp, sname) is .Some(decls) {
+                for di in 0..decls.len() {
+                    let sc = decls[di]
+                    for ji in 0..sc.stmts.len() {
+                        match sc.stmts[ji] {
+                            .Rule(r) => {
+                                if r.is_trial { continue }
+                                if opts.now_iso != "" {
+                                    if r.clauses.expires is .Some(exp) {
+                                        if is_date_expired(exp, opts.now_iso) { continue }
+                                    }
+                                }
+                                match r.effect {
+                                    .Forbid => forbid_count += 1
+                                    .Ask => ask_count += 1
+                                    .Allow => {
+                                        allow_count += 1
+                                        if r.relaxes is .Some(_) { relaxes_count += 1 }
+                                        if r.notify { notify_allow_count += 1 }
+                                    }
+                                }
+                            }
+                            .Require(rq) => {
+                                if rq.is_trial { continue }
+                                if opts.now_iso != "" {
+                                    if rq.clauses.expires is .Some(exp) {
+                                        if is_date_expired(exp, opts.now_iso) { continue }
+                                    }
+                                }
+                                require_count += 1
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+
+        let receipt_count: u64 = 0
+        let allow_receipts: u64 = 0
+        let confirmed_allow_receipts: u64 = 0
+        let ask_receipts: u64 = 0
+        let notify_receipts: u64 = 0
+        let clean_approvals: u64 = 0
+        let rejections: u64 = 0
+        let undos: u64 = 0
+
+        for ri in 0..receipts.len() {
+            let rc = receipts[ri]
+            if rc.scope != sname { continue }
+            receipt_count += 1
+            if rc.effect == "allow" || rc.allow_execution {
+                allow_receipts += 1
+                if rc.execution_status == "executed" || rc.execution_status == "done" || rc.human_outcome == "approved" {
+                    confirmed_allow_receipts += 1
+                }
+            }
+            if rc.effect == "ask" { ask_receipts += 1 }
+            if rc.notify { notify_receipts += 1 }
+            if rc.human_outcome == "approved" { clean_approvals += 1 }
+            else if rc.human_outcome == "rejected" { rejections += 1 }
+            else if rc.human_outcome == "undone" { undos += 1 }
+        }
+
+        let pending_ask_reps: u64 = 0
+        for bi in 0..report.buckets.len() {
+            let bk = report.buckets[bi]
+            if bk.scope != sname { continue }
+            if bk.approvals > 0 || bk.rejections > 0 || bk.undos > 0 {
+                pending_ask_reps += 1
+            }
+        }
+        let stale_flags: u64 = 0
+        for si in 0..report.stale_grants.len() {
+            if report.stale_grants[si].scope == sname { stale_flags += 1 }
+        }
+        let unguarded_flags: u64 = 0
+        for ui in 0..report.unguarded_allows.len() {
+            if report.unguarded_allows[ui].scope == sname { unguarded_flags += 1 }
+        }
+
+        let has_delegation = allow_count > 0 || relaxes_count > 0
+        let has_proof = require_count > 0 || notify_allow_count > 0 || notify_receipts > 0
+        let has_unguarded_shell = false
+        if compiled_opt is .Some(cp) {
+            if compiled_get_decls(cp, sname) is .Some(decls) {
+                for di in 0..decls.len() {
+                    let sc = decls[di]
+                    for ji in 0..sc.stmts.len() {
+                        if sc.stmts[ji] is .Rule(r) {
+                            if !r.is_trial && (r.effect is .Allow) && r.action.pattern == "shell.exec" && (r.clauses.when_expr is .None) {
+                                has_unguarded_shell = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ask_rate_high = receipt_count > 0 && (ask_receipts * 2u64 >= receipt_count)
+
+        let (rung, label, reason): (str, str, str) = if has_delegation
+            && (has_proof || relaxes_count > 0 || clean_approvals >= opts.threshold)
+            && !has_unguarded_shell
+            && (confirmed_allow_receipts > 0 || clean_approvals > 0)
+            && rejections == 0
+            && undos == 0
+            && stale_flags == 0
+            && unguarded_flags == 0
+            && !ask_rate_high {
+            ("owned", "Owned", "clean confirmed delegated execution with 0 rejections, 0 undos, and 0 stale/drift flags")
+        } else if has_delegation && has_proof {
+            let r_msg = if undos > 0 || rejections > 0 {
+                "has proof/notify gates, but recent rejections or undos need attention"
+            } else if stale_flags > 0 {
+                "has proof/notify gates, but stale/drift flags need review"
+            } else {
+                "allow/relaxes active alongside require checks or notify visibility"
+            }
+            ("delegated_with_proof", "Delegated with proof", r_msg)
+        } else if ask_count > 0 || ask_receipts > 0 || pending_ask_reps > 0 || (has_delegation && !has_proof) {
+            let r_msg = if has_delegation && !has_proof {
+                "delegation rules exist without proof/notify gates or clean reps yet"
+            } else if ask_rate_high {
+                "high ask rate — review pending reps or introduce act-and-notify"
+            } else {
+                "active ask gates with pending reps"
+            }
+            ("guided", "Guided", r_msg)
+        } else {
+            ("floor_only", "Floor only", "only forbid or bare defaults; no delegation rules or clean reps yet")
+        }
+
+        let is_ready = rung == "owned"
+        let entry = TrustBoardScope {
+            scope: sname,
+            rung,
+            label,
+            reason,
+            forbid_count,
+            ask_count,
+            allow_count,
+            relaxes_count,
+            notify_allow_count,
+            require_count,
+            receipt_count,
+            allow_receipts,
+            ask_receipts,
+            notify_receipts,
+            clean_approvals,
+            rejections,
+            undos,
+            pending_ask_reps,
+            stale_flags,
+            unguarded_flags,
+            ready_to_stop_watching: is_ready,
+        }
+        scopes.push(entry.clone())
+        if is_ready {
+            owned.push(entry)
+        } else if entry.rung == "delegated_with_proof" {
+            delegated_with_proof.push(entry)
+        } else if entry.rung == "guided" {
+            guided.push(entry)
+        } else {
+            floor_only.push(entry)
+        }
+    }
+
+    TrustBoardReport { scopes, floor_only, guided, delegated_with_proof, owned }
+}
+
+priv fn trust_board_scope_to_val(s: TrustBoardScope) -> Val {
+    let ob = ObjBuilder.new()
+    ob.set_str("scope", s.scope)
+    ob.set_str("rung", s.rung)
+    ob.set_str("label", s.label)
+    ob.set_str("reason", s.reason)
+    ob.set_u64("forbidCount", s.forbid_count)
+    ob.set_u64("askCount", s.ask_count)
+    ob.set_u64("allowCount", s.allow_count)
+    ob.set_u64("relaxesCount", s.relaxes_count)
+    ob.set_u64("notifyAllowCount", s.notify_allow_count)
+    ob.set_u64("requireCount", s.require_count)
+    ob.set_u64("receiptCount", s.receipt_count)
+    ob.set_u64("allowReceipts", s.allow_receipts)
+    ob.set_u64("askReceipts", s.ask_receipts)
+    ob.set_u64("notifyReceipts", s.notify_receipts)
+    ob.set_u64("cleanApprovals", s.clean_approvals)
+    ob.set_u64("rejections", s.rejections)
+    ob.set_u64("undos", s.undos)
+    ob.set_u64("pendingAskReps", s.pending_ask_reps)
+    ob.set_u64("staleFlags", s.stale_flags)
+    ob.set_u64("unguardedFlags", s.unguarded_flags)
+    ob.set_bool("readyToStopWatching", s.ready_to_stop_watching)
+    ob.build()
+}
+
+priv fn trust_board_list_to_val(items: [TrustBoardScope]) -> Val {
+    let out: Vec<Val> = []
+    for i in 0..items.len() {
+        out.push(trust_board_scope_to_val(items[i]))
+    }
+    .List { items: out }
+}
+
+pub fn trust_board_to_val(board: TrustBoardReport) -> Val {
+    let b = ObjBuilder.new()
+    b.set_u64("totalScopes", board.scopes.len())
+    let rb = ObjBuilder.new()
+    rb.set("floorOnly", trust_board_list_to_val(board.floor_only.view_of()))
+    rb.set("guided", trust_board_list_to_val(board.guided.view_of()))
+    rb.set("delegatedWithProof", trust_board_list_to_val(board.delegated_with_proof.view_of()))
+    rb.set("owned", trust_board_list_to_val(board.owned.view_of()))
+    b.set("rungs", rb.build())
+    b.set("scopes", trust_board_list_to_val(board.scopes.view_of()))
+    b.build()
+}
+
+priv fn append_board_rung(mut lines: Vec<str>, title: str, items: [TrustBoardScope]) {
+    lines.push("$title (${items.len()}):")
+    if items.len() == 0 {
+        lines.push("  (none)")
+        return
+    }
+    for i in 0..items.len() {
+        let s = items[i]
+        let parts: Vec<str> = []
+        if s.forbid_count > 0 { parts.push("forbid=${s.forbid_count}") }
+        if s.ask_count > 0 { parts.push("ask=${s.ask_count}") }
+        if s.allow_count > 0 { parts.push("allow=${s.allow_count}") }
+        if s.relaxes_count > 0 { parts.push("relaxes=${s.relaxes_count}") }
+        if s.notify_allow_count > 0 { parts.push("notify=${s.notify_allow_count}") }
+        if s.require_count > 0 { parts.push("require=${s.require_count}") }
+        if s.receipt_count > 0 { parts.push("receipts=${s.receipt_count}") }
+        if s.rejections > 0 { parts.push("rejections=${s.rejections}") }
+        if s.undos > 0 { parts.push("undos=${s.undos}") }
+        if s.stale_flags > 0 { parts.push("stale=${s.stale_flags}") }
+        if s.unguarded_flags > 0 { parts.push("unguarded=${s.unguarded_flags}") }
+        let stats = if parts.len() > 0 { " [${std.text.join(parts, " ")}]" } else { "" }
+        lines.push("  - ${s.scope}$stats — ${s.reason}")
+    }
+}
+
+pub fn format_trust_board_text(board: TrustBoardReport) -> str {
+    let lines: Vec<str> = []
+    lines.push("Ownership board (${board.scopes.len()} active scope(s)):")
+    lines.push("")
+    append_board_rung(mut lines, "1. Floor only", board.floor_only.view_of())
+    lines.push("")
+    append_board_rung(mut lines, "2. Guided", board.guided.view_of())
+    lines.push("")
+    append_board_rung(mut lines, "3. Delegated with proof", board.delegated_with_proof.view_of())
+    lines.push("")
+    append_board_rung(mut lines, "4. Owned", board.owned.view_of())
+    if board.owned.len() > 0 {
+        lines.push("")
+        lines.push("Nudge: Owned scopes are clean — stop watching them routinely and spot-check with 'blood-pact trust --sample'.")
+    } else if board.guided.len() > 0 {
+        lines.push("")
+        lines.push("Nudge: Hand off one reversible action with 'allow ... notify' once its reps stay clean.")
+    }
+    std.text.join(lines, "\n")
+}

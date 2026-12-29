@@ -1,0 +1,165 @@
+{
+  "cwd": "/tmp/pact-cloudflare",
+  "repoRoot": "/tmp/pact-cloudflare",
+  "cases": [
+    {
+      "name": "forbids writing plaintext secrets to wrangler config",
+      "action": "secret.write",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "kind": "wrangler" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids writing plaintext secrets to cloudflare-config",
+      "action": "secret.write",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "kind": "cloudflare-config" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids reading local .dev.vars secret file",
+      "action": "fs.read",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "path": ".dev.vars" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids overwriting .dev.vars.production",
+      "action": "fs.write",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "path": "apps/api/.dev.vars.production" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids inline CLOUDFLARE_API_TOKEN on command line",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "CLOUDFLARE_API_TOKEN=placeholder wrangler deploy" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before wrangler deploy",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler deploy --env prod" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before npx cf deploy",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "npx cf deploy" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before remote D1 execute",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler d1 execute app-db --remote --command \"SELECT count(*) FROM users\"" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before R2 bucket delete",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler r2 bucket delete prod-uploads" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "blocks command smuggling via wrangler dev && wrangler deploy --env prod",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler dev && wrangler deploy --env prod" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows local wrangler dev",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler dev --local" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows wrangler types",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "npx wrangler types" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows local D1 execute",
+      "action": "shell.exec",
+      "scope": "pack:domain:cloudflare",
+      "raw": { "cmd": "wrangler d1 execute app-db --local --file ./migrations/0001_init.sql" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes workers fact and key prefs when editing wrangler.toml",
+      "kind": "context",
+      "scope": "pack:domain:cloudflare",
+      "surface": "editor",
+      "facts": { "path": "apps/api/wrangler.toml" },
+      "expect": {
+        "autonomy": "check-in",
+        "facts": {
+          "cf.workers": "Match full path segments longest-first; disable workers.dev on private services; deploy targets first; drop GET/HEAD bodies; avoid self-fetch 522; 32-invocation cap."
+        },
+        "prefs": [
+          "cf.do_hibernation",
+          "cf.queues_dlq",
+          "cf.sandboxes_isolation",
+          "cf.workers_mcp_caps",
+          "cf.workflows_determinism"
+        ]
+      }
+    },
+    {
+      "name": "pushes durable objects fact for durable-objects directory",
+      "kind": "context",
+      "scope": "pack:domain:cloudflare",
+      "surface": "editor",
+      "facts": { "path": "src/durable-objects/room.ts" },
+      "expect": {
+        "facts": {
+          "cf.durable_objects": "Deploy DO host before consumers; no .bind on RPC stubs; call this not own stub; page >32 MiB RPC; store WS state in attachment/storage; key limiters on auth or cf-connecting-ip."
+        }
+      }
+    },
+    {
+      "name": "pushes queues fact for queues directory",
+      "kind": "context",
+      "scope": "pack:domain:cloudflare",
+      "surface": "cli",
+      "facts": { "path": "src/queues/consumer.ts" },
+      "expect": {
+        "facts": {
+          "cf.queues": "Ack/retry per message (never throw from queue()); use idempotency keys; set delaySeconds and maxConcurrency; alert on DLQ backlog."
+        }
+      }
+    },
+    {
+      "name": "pushes mcp fact for Workers MCP server file",
+      "kind": "context",
+      "scope": "pack:domain:cloudflare",
+      "surface": "chat",
+      "facts": { "path": "src/mcp/tools.ts" },
+      "expect": {
+        "facts": {
+          "cf.mcp": "Cap MCP POST bodies (64 KB) and results; return normal results (not isError) for empty state; set annotations.title and accurate hints; never self-fetch."
+        }
+      }
+    },
+    {
+      "name": "pushes r2 fact for r2 directory",
+      "kind": "context",
+      "scope": "pack:domain:cloudflare",
+      "surface": "editor",
+      "facts": { "path": "src/r2/upload.ts" },
+      "expect": {
+        "facts": {
+          "cf.r2": "Write derived files outside watched prefix; head() before indexing; check content-length; register notifications explicitly; cap R2 SQL 8 MB; retry 422 only; verify credential_status."
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+# Everyday pack: crm (records, notes, updates, stage changes, deletions).
+# Purely objective defaults — no hardcoded pipeline stage names or discount rules.
+scope "pack:everyday:crm" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:everyday
+
+  allow "crm-allow-read" crm.read
+    because "Reading CRM records has no side effects."
+    from pack:everyday
+
+  allow "crm-allow-note" crm.note
+    because "Logging internal notes is reversible and non-destructive."
+    from pack:everyday
+
+  require "crm-require-reviewer-update" reviewer for crm.update
+    when actor.tier < frontier
+    because "Require independent review before non-frontier or unknown models update CRM records."
+    from pack:everyday
+
+  ask "crm-ask-update" crm.update
+    because "Confirm record fields and values before updating CRM records."
+    from pack:everyday
+
+  ask "crm-ask-stage-change" crm.stage_change
+    because "Confirm before changing a record's stage."
+    from pack:everyday
+
+  ask "crm-ask-delete" crm.delete
+    because "Confirm before deleting CRM records."
+    from pack:everyday
+
+  forbid "crm-forbid-prod-delete" crm.delete
+    when stage >= prod
+    because "Never delete production or unresolved-stage CRM records."
+    from pack:everyday
+
+  forbid "crm-forbid-public-update" crm.update
+    when target.is_public == true
+    because "Never write CRM updates directly to public surfaces."
+    from pack:everyday
+}

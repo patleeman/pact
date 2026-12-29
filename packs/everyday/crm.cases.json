@@ -1,0 +1,53 @@
+{
+  "policyFiles": ["../base/core.policy", "./crm.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows reading CRM records",
+      "action": "crm.read",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "contact" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows logging CRM notes",
+      "action": "crm.note",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "account", "owner": "alex@example.org" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "requires reviewer before unknown-tier model updates CRM records",
+      "action": "crm.update",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "account", "field_names": ["status"] },
+      "expect": { "effect": "require_failed", "allowExecution": false, "actorTier": "unknown" }
+    },
+    {
+      "name": "asks before stage changes",
+      "action": "crm.stage_change",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "opportunity", "amount_usd": 500 },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids deleting prod/unresolved CRM records",
+      "action": "crm.delete",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "account" },
+      "expect": { "effect": "forbid", "allowExecution": false, "stage": "prod" }
+    },
+    {
+      "name": "forbids public CRM updates",
+      "action": "crm.update",
+      "scope": "pack:everyday:crm",
+      "raw": { "object_type": "account", "is_public": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

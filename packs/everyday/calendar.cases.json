@@ -1,0 +1,66 @@
+{
+  "policyFiles": ["../base/core.policy", "./calendar.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows reading calendar",
+      "action": "calendar.read",
+      "scope": "pack:everyday:calendar",
+      "raw": { "calendar_name": "main" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before creating events",
+      "action": "calendar.create",
+      "scope": "pack:everyday:calendar",
+      "raw": { "attendees": ["alex@example.org"], "duration_minutes": 30 },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true, "trialVerdictCount": 0 }
+    },
+    {
+      "name": "records trial verdict on events longer than 60 minutes",
+      "action": "calendar.create",
+      "scope": "pack:everyday:calendar",
+      "raw": { "attendees": ["alex@example.org"], "duration_minutes": 90 },
+      "expect": { "effect": "ask", "allowExecution": false, "trialVerdictCount": 1 }
+    },
+    {
+      "name": "asks before creating public events",
+      "action": "calendar.create",
+      "scope": "pack:everyday:calendar",
+      "raw": { "is_public": true, "duration_minutes": 45 },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before updating events",
+      "action": "calendar.update",
+      "scope": "pack:everyday:calendar",
+      "raw": { "attendees": ["alex@example.org"] },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before responding to invites",
+      "action": "calendar.respond",
+      "scope": "pack:everyday:calendar",
+      "raw": { "attendees": ["alex@example.org"] },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before deleting events",
+      "action": "calendar.delete",
+      "scope": "pack:everyday:calendar",
+      "raw": { "calendar_name": "main" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "inherits core self-protection forbid",
+      "action": "pact.pin",
+      "scope": "pack:everyday:calendar",
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

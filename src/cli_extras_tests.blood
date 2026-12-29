@@ -1,0 +1,398 @@
+namespace blood_pact
+
+priv fn make_init_opts(home: str, cfg: str, state: str, repo: str, posture: InitPosture) -> InitOptions {
+    InitOptions {
+        home_dir: home.clone(),
+        config_dir: cfg.clone(),
+        state_dir: state.clone(),
+        repo_dir: repo.clone(),
+        posture: posture.clone(),
+        harnesses: [],
+        has_explicit_harnesses: false,
+        dry_run: false,
+        status_only: false,
+        uninstall: false,
+        blood_pact_bin: "blood-pact",
+        now_iso: "2026-12-29T12:00:00.000Z",
+    }
+}
+
+test "init dry-run writes nothing and reports planned starter and harness actions" {
+    provide { std.sys.MemFs } {
+        let home = "/home/user"
+        let cfg = "/home/user/.config/pact"
+        let state = "/home/user/.local/state/pact/blood-store"
+        let repo = "/home/user/repo"
+
+        std.sys.Fs.make_dir_all("/home/user/.claude")?
+        std.sys.Fs.make_dir_all("/home/user/.local/share/pitchfork")?
+        std.sys.Fs.write("/home/user/.local/share/pitchfork/settings.json", std.bytes.of_str("{\"theme\":\"dark\"}\n"))?
+        std.sys.Fs.make_dir_all("/home/user/repo/.git/hooks")?
+
+        let opts = make_init_opts(home, cfg, state, repo, .CheckIn)
+        opts.dry_run = true
+        let rep = run_init(opts)
+
+        assert rep.dry_run
+        assert rep.errors.len() == 0
+        assert !(std.sys.Fs.exists("/home/user/.config/pact/global.policy")?)
+        assert !(std.sys.Fs.exists("/home/user/.config/pact/base-core.policy")?)
+        assert !(std.sys.Fs.exists("/home/user/.claude/settings.json")?)
+        assert !(std.sys.Fs.exists("/home/user/repo/.git/hooks/pre-commit")?)
+        assert rep.actions.len() >= 5
+
+        let txt = format_init_report_text(rep)
+        assert txt.contains("dry-run")
+        assert txt.contains("claude-code: planned")
+        assert txt.contains("pitchfork: planned")
+        assert txt.contains("git: planned")
+    }
+}
+
+test "init bootstraps all three postures cleanly with zero lint errors" {
+    provide { std.sys.MemFs } {
+        let postures: [InitPosture] = [.Guided, .CheckIn, .Delegated]
+        let tags: [str] = ["guided", "check-in", "delegated"]
+        for pi in 0..postures.len() {
+            let tag = tags[pi]
+            let home = "/h-$tag"
+            let cfg = "/h-$tag/.config/pact"
+            let state = "/h-$tag/.local/state/pact/blood-store"
+            let opts = make_init_opts(home, cfg, state, "", postures[pi])
+            let rep = run_init(opts)
+            assert rep.errors.len() == 0
+
+            let global_path = "$cfg/global.policy"
+            let local_path = "$cfg/local.policy"
+            let base_path = "$cfg/base-core.policy"
+            assert std.sys.Fs.exists(global_path)?
+            assert std.sys.Fs.exists(local_path)?
+            let g_src = std.sys.Fs.read_text(global_path)?
+            let l_src = std.sys.Fs.read_text(local_path)?
+
+            let docs: Vec<PolicyDoc> = []
+            if tag == "guided" {
+                assert g_src.contains("autonomy deep-pair")
+                assert !(std.sys.Fs.exists(base_path)?)
+            } else {
+                assert std.sys.Fs.exists(base_path)?
+                let b_src = std.sys.Fs.read_text(base_path)?
+                docs.push(parse_policy(b_src, base_path)?)
+                if tag == "delegated" {
+                    assert g_src.contains("delegated-readonly-docs")
+                    assert g_src.contains("delegated-verify-tests")
+                }
+            }
+            docs.push(parse_policy(g_src, global_path)?)
+            docs.push(parse_policy(l_src, local_path)?)
+            let compiled = compile_policies(docs.view_of())
+            let lint = lint_compiled_with_opts(compiled, LintOptions {
+                now_iso: "2026-12-29T12:00:00.000Z",
+                pinned_scopes: .None,
+            })
+            assert lint.ok
+            assert lint.errors == 0
+            assert lint.warnings == 0
+        }
+    }
+}
+
+test "init is idempotent, preserves custom global policy and unrelated hooks, and uninstalls cleanly" {
+    provide { std.sys.MemFs } {
+        let home = "/u"
+        let cfg = "/u/.config/pact"
+        let state = "/u/.local/state/pact/blood-store"
+        let repo = "/u/repo"
+
+        // Pre-seed custom global.policy
+        std.sys.Fs.make_dir_all(cfg)?
+        let custom = "scope \"global\" {\n  autonomy check-in\n    from human:custom\n}\n"
+        std.sys.Fs.write("$cfg/global.policy", std.bytes.of_str(custom))?
+
+        // Pre-seed Claude Code settings with an unrelated existing hook
+        std.sys.Fs.make_dir_all("/u/.claude")?
+        let claude_pre = r#"{"env":{"FOO":"1"},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo existing"}]}]}}"#
+        std.sys.Fs.write("/u/.claude/settings.json", std.bytes.of_str("$claude_pre\n"))?
+
+        // Pre-seed Pitchfork settings
+        std.sys.Fs.make_dir_all("/u/.local/share/pitchfork")?
+        std.sys.Fs.write("/u/.local/share/pitchfork/settings.json", std.bytes.of_str("{\"theme\":\"paper\"}\n"))?
+
+        // Pre-seed Git repo with existing pre-commit hook
+        std.sys.Fs.make_dir_all("/u/repo/.git/hooks")?
+        std.sys.Fs.write("/u/repo/.git/hooks/pre-commit", std.bytes.of_str("#!/bin/sh\necho user-hook\n"))?
+
+        // First run wires all three.
+        let r1 = run_init(make_init_opts(home, cfg, state, repo, .CheckIn))
+        assert r1.errors.len() == 0
+        assert (std.sys.Fs.read_text("$cfg/global.policy")?) == custom
+
+        let c_txt = std.sys.Fs.read_text("/u/.claude/settings.json")?
+        assert c_txt.contains("blood-pact hook pre-tool-use")
+        assert c_txt.contains("echo existing")
+        assert c_txt.contains("\"FOO\": \"1\"")
+
+        let p_txt = std.sys.Fs.read_text("/u/.local/share/pitchfork/settings.json")?
+        assert p_txt.contains("\"engine\": \"blood-pact\"")
+        assert p_txt.contains("\"theme\": \"paper\"")
+
+        let g_txt = std.sys.Fs.read_text("/u/repo/.git/hooks/pre-commit")?
+        assert g_txt.contains("echo user-hook")
+        assert g_txt.contains("blood-pact")
+
+        // Second run is a clean no-op (unchanged).
+        let r2 = run_init(make_init_opts(home, cfg, state, repo, .CheckIn))
+        assert r2.errors.len() == 0
+        for hi in 0..r2.harnesses.len() {
+            assert r2.harnesses[hi].status == "unchanged"
+        }
+
+        // Uninstall removes only Blood Pact managed wiring.
+        let u_opts = make_init_opts(home, cfg, state, repo, .CheckIn)
+        u_opts.uninstall = true
+        let r3 = run_init(u_opts)
+        assert r3.errors.len() == 0
+
+        let c_after = std.sys.Fs.read_text("/u/.claude/settings.json")?
+        assert !c_after.contains("blood-pact")
+        assert c_after.contains("echo existing")
+
+        let p_after = std.sys.Fs.read_text("/u/.local/share/pitchfork/settings.json")?
+        assert !p_after.contains("\"pact\"")
+        assert p_after.contains("\"theme\": \"paper\"")
+
+        let g_after = std.sys.Fs.read_text("/u/repo/.git/hooks/pre-commit")?
+        assert !g_after.contains("blood-pact")
+        assert g_after.contains("echo user-hook")
+    }
+}
+
+test "init leaves malformed JSON config files untouched and reports error" {
+    provide { std.sys.MemFs } {
+        let home = "/bad"
+        std.sys.Fs.make_dir_all("/bad/.claude")?
+        let broken = "{ not valid json"
+        std.sys.Fs.write("/bad/.claude/settings.json", std.bytes.of_str(broken))?
+        let rep = run_init(make_init_opts(home, "/bad/.config/pact", "/bad/.local/state/pact/blood-store", "", .CheckIn))
+        assert rep.harnesses.len() == 1
+        assert rep.harnesses[0].status == "error"
+        assert (std.sys.Fs.read_text("/bad/.claude/settings.json")?) == broken
+    }
+}
+
+priv fn make_watch_sample_receipt(
+    id: str,
+    ts: str,
+    action: str,
+    effect: str,
+    posture: str,
+    relaxed: [str],
+    target_cmd: str,
+) -> StoreReceipt {
+    let tb = ObjBuilder.new()
+    if target_cmd != "" { tb.set_str("cmd", target_cmd) }
+    let rel_v: Vec<str> = []
+    for i in 0..relaxed.len() { rel_v.push(relaxed[i].clone()) }
+    StoreReceipt {
+        receipt_id: id.clone(),
+        request_id: "",
+        ts: ts.clone(),
+        scope: "global",
+        extra_scopes: [],
+        harness: "claude-code",
+        actor_id: "agent-1",
+        actor_role: "worker",
+        actor_provider: "",
+        actor_model: "",
+        actor_tier: "mid",
+        action_name: action.clone(),
+        ns: action_namespace_of(action),
+        target: tb.build(),
+        target_stages: [],
+        effective_stage: "dev",
+        facts: val_obj_empty(),
+        policy_commit: "abc123456789",
+        effect: effect.clone(),
+        allow_execution: effect == "allow",
+        posture: posture.clone(),
+        matched_rules: [MatchedRuleSummary { rule_id: "r1", scope: "global", effect: effect.clone(), action_pattern: action.clone(), because: "test", sticky: false }],
+        relaxed_ask_ids: rel_v,
+        reversible: true,
+        side_effects: "read",
+        lease_id: "",
+        execution_status: "executed",
+        human_outcome: "",
+        outcome_ts: "",
+        notify: false,
+        notify_reason: "",
+    }
+}
+
+test "watch snapshot filters notable, all, only effects, relaxes, trial, limit, and JSON" {
+    let e_allow = WatchEntry { receipt: make_watch_sample_receipt("r1", "2026-12-29T10:00:01.000Z", "shell.exec", "allow", "logged", [], "ls"), has_trial: false }
+    let e_ask = WatchEntry { receipt: make_watch_sample_receipt("r2", "2026-12-29T10:00:02.000Z", "git.push", "ask", "ask", [], "git push"), has_trial: false }
+    let e_forbid = WatchEntry { receipt: make_watch_sample_receipt("r3", "2026-12-29T10:00:03.000Z", "shell.exec", "forbid", "enforce", [], "sudo rm -rf /"), has_trial: false }
+    let e_trial = WatchEntry { receipt: make_watch_sample_receipt("r4", "2026-12-29T10:00:04.000Z", "shell.exec", "allow", "watch", [], "cargo test"), has_trial: true }
+    let e_relax = WatchEntry { receipt: make_watch_sample_receipt("r5", "2026-12-29T10:00:05.000Z", "git.push", "allow", "logged", ["ask-push"], "git push origin feat"), has_trial: false }
+    let all_entries: [WatchEntry] = [e_allow, e_ask, e_forbid, e_trial, e_relax]
+
+    // Notable default hides mundane allow (e_allow), keeps ask/forbid/trial/relaxes.
+    let opts_def = watch_options_default("/s")
+    opts_def.once = true
+    let txt_def = render_watch_snapshot(all_entries, opts_def)
+    assert !txt_def.contains("10:00:01")
+    assert txt_def.contains("10:00:02")
+    assert txt_def.contains("10:00:03")
+    assert txt_def.contains("[trial]")
+    assert txt_def.contains("[relaxes ask-push]")
+    assert txt_def.contains("1 allows hidden")
+
+    // --only forbid
+    let opts_f = watch_options_default("/s")
+    opts_f.only = ["forbid"]
+    let txt_f = render_watch_snapshot(all_entries, opts_f)
+    assert txt_f.contains("FORBID")
+    assert !txt_f.contains("10:00:02")
+
+    // --only trial
+    let opts_t = watch_options_default("/s")
+    opts_t.only = ["trial"]
+    let txt_t = render_watch_snapshot(all_entries, opts_t)
+    assert txt_t.contains("10:00:04")
+    assert !txt_t.contains("10:00:03")
+
+    // --only relaxes
+    let opts_rel = watch_options_default("/s")
+    opts_rel.only = ["relaxes"]
+    let txt_rel = render_watch_snapshot(all_entries, opts_rel)
+    assert txt_rel.contains("10:00:05")
+    assert !txt_rel.contains("10:00:02")
+
+    // --all --limit 2 --json -> pure NDJSON with last 2 entries, no summary line.
+    let opts_j = watch_options_default("/s")
+    opts_j.show_all = true
+    opts_j.limit = 2
+    opts_j.json = true
+    let ndjson = render_watch_snapshot(all_entries, opts_j)
+    assert !ndjson.contains("summary:")
+    let jlines = ndjson.trim().split("\n")
+    assert jlines.len() == 2
+    assert jlines[0].contains("\"receiptId\":\"r4\"")
+    assert jlines[1].contains("\"receiptId\":\"r5\"")
+}
+
+test "watch notify filter, notable default, badge, summary, and receipt round-trip" {
+    let r_plain = make_watch_sample_receipt("rn1", "2026-12-29T11:00:01.000Z", "fs.read", "allow", "logged", [], "")
+    let r_notify = make_watch_sample_receipt("rn2", "2026-12-29T11:00:02.000Z", "git.push", "allow", "logged", [], "git push origin feat")
+    r_notify.notify = true
+    r_notify.notify_reason = "Push feature branches and report in chat."
+
+    // Receipt JSON round-trip preserves notify and notifyReason.
+    let rt_json = val_to_json(receipt_to_val(r_notify.clone()))
+    assert rt_json.contains("\"notify\":true")
+    assert rt_json.contains("\"notifyReason\":\"Push feature branches and report in chat.\"")
+    let parsed = parse_receipts_json("[$rt_json]")?
+    assert parsed.len() == 1
+    assert parsed[0].notify
+    assert parsed[0].notify_reason == "Push feature branches and report in chat."
+
+    // Plain receipt omits notify when false.
+    let plain_json = val_to_json(receipt_to_val(r_plain.clone()))
+    assert !plain_json.contains("\"notify\"")
+
+    let entries: [WatchEntry] = [
+        WatchEntry { receipt: r_plain, has_trial: false },
+        WatchEntry { receipt: r_notify, has_trial: false },
+    ]
+
+    // Notable default keeps notify allow while hiding mundane allow.
+    let opts_def = watch_options_default("/s")
+    opts_def.once = true
+    let txt_def = render_watch_snapshot(entries, opts_def)
+    assert !txt_def.contains("11:00:01")
+    assert txt_def.contains("11:00:02")
+    assert txt_def.contains("[notify]")
+    assert txt_def.contains("notify 1")
+    assert txt_def.contains("1 allows hidden")
+
+    // --only notify returns only notify receipts.
+    let opts_n = watch_options_default("/s")
+    opts_n.only = ["notify"]
+    let txt_n = render_watch_snapshot(entries, opts_n)
+    assert txt_n.contains("11:00:02")
+    assert !txt_n.contains("11:00:01")
+    assert txt_n.contains("[notify]")
+}
+
+test "embedded starter baseline matches packs/base/core.policy and gives every ask an explicit ID" {
+    let disk = provide { std.sys.Host } {
+        std.sys.Fs.read_text("packs/base/core.policy")?
+    }
+    let embedded = starter_base_core_policy()
+    assert embedded.trim() == disk.trim()
+
+    let doc = parse_policy(embedded, "base-core.policy")?
+    let compiled = compile_policies([doc])
+    let ask_count: u64 = 0
+    for si in 0..compiled.scope_decls.len() {
+        let decls = compiled.scope_decls[si]
+        for di in 0..decls.len() {
+            let sc = decls[di]
+            for ji in 0..sc.stmts.len() {
+                if sc.stmts[ji] is .Rule(r) {
+                    if r.effect is .Ask {
+                        ask_count += 1
+                        assert r.has_explicit_id
+                        assert !r.id.contains(":rule:")
+                    }
+                }
+            }
+        }
+    }
+    assert ask_count >= 13
+
+    let del = starter_global_policy(.Delegated)
+    assert del.contains("check(\"tests\")")
+    assert !del.contains("project-tests")
+}
+
+test "hook scope auto-selects matching repo:<name> scope and init status reports coverage" {
+    let pol = r#"
+scope "global" {
+  autonomy check-in
+    from human:test
+}
+scope "repo:my-app" {
+  inherit "global"
+  ask "ask-deploy" shell.exec when target.bin == "deploy" because "Confirm deploy." from human:test
+}
+"#
+    let doc = parse_policy(pol, "sc.policy")?
+    let compiled = compile_policies([doc])
+    assert repo_scope_name_from_root("/workspace/my-app/") == "repo:my-app"
+    assert select_hook_scope(.None, compiled, "/workspace/my-app") == "repo:my-app"
+    assert select_hook_scope(.None, compiled, "/workspace/other-repo") == "global"
+    assert select_hook_scope(.Some("global"), compiled, "/workspace/my-app") == "global"
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/st/.config/pact")?
+        std.sys.Fs.write("/st/.config/pact/scopes.policy", std.bytes.of_str(pol))?
+        std.sys.Fs.make_dir_all("/st/.claude")?
+        let opts = make_init_opts("/st", "/st/.config/pact", "/st/.local/state/pact/blood-store", "/workspace/my-app", .CheckIn)
+        opts.status_only = true
+        let rep = run_init(opts)
+        assert rep.detected_repo_scope == "repo:my-app"
+        assert rep.repo_scope_loaded
+        assert str_vec_contains(rep.loaded_scopes.view_of(), "global")
+        assert str_vec_contains(rep.loaded_scopes.view_of(), "repo:my-app")
+        let txt = format_init_report_text(rep)
+        assert txt.contains("active host:")
+        assert txt.contains("repo scope:  repo:my-app (loaded)")
+        assert txt.contains("scopes:      global, repo:my-app")
+        let j = val_to_json(init_report_to_val(rep))
+        assert j.contains("\"activeHost\"")
+        assert j.contains("\"detectedRepoScope\":\"repo:my-app\"")
+        assert j.contains("\"repoScopeLoaded\":true")
+        assert j.contains("\"loadedScopes\"")
+    }
+}

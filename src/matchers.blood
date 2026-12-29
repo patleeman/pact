@@ -1,0 +1,844 @@
+namespace blood_pact
+
+// Boundary-safe matchers: `within`, `host_in`, `cidr` (IPv4 + IPv6), and `matches` (glob).
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0 || c == '\n' || c == '\r' { return true }
+    }
+    false
+}
+
+priv fn match_ci_bytes(s: str, pos: u64, pat_lower: str) -> bool {
+    let pl = pat_lower.len()
+    if pos + pl > s.len() { return false }
+    for i in 0..pl {
+        let c = s.byte(pos + i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != pat_lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn decode_percent_once(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '%' {
+            // 4-byte overlong UTF-8 traversal sequences
+            if match_ci_bytes(s, i, "%f0%80%80%ae") {
+                out.push_byte('.')
+                i += 12
+                continue
+            }
+            if match_ci_bytes(s, i, "%f0%80%80%af") || match_ci_bytes(s, i, "%f0%80%81%9c") {
+                out.push_byte('/')
+                i += 12
+                continue
+            }
+            // 3-byte overlong UTF-8 and fullwidth Unicode dot/slash/backslash
+            if match_ci_bytes(s, i, "%e0%80%ae") || match_ci_bytes(s, i, "%ef%bc%8e") {
+                out.push_byte('.')
+                i += 9
+                continue
+            }
+            if match_ci_bytes(s, i, "%e0%80%af") || match_ci_bytes(s, i, "%e0%81%9c") ||
+               match_ci_bytes(s, i, "%ef%bc%8f") || match_ci_bytes(s, i, "%ef%bc%bc") {
+                out.push_byte('/')
+                i += 9
+                continue
+            }
+            // 2-byte overlong UTF-8 traversal sequences
+            if match_ci_bytes(s, i, "%c0%ae") {
+                out.push_byte('.')
+                i += 6
+                continue
+            }
+            if match_ci_bytes(s, i, "%c0%af") || match_ci_bytes(s, i, "%c0%2f") ||
+               match_ci_bytes(s, i, "%c0%5c") || match_ci_bytes(s, i, "%c0%9c") ||
+               match_ci_bytes(s, i, "%c0%bc") || match_ci_bytes(s, i, "%c1%9c") ||
+               match_ci_bytes(s, i, "%c1%1c") || match_ci_bytes(s, i, "%c1%pc") ||
+               match_ci_bytes(s, i, "%c1%af") {
+                out.push_byte('/')
+                i += 6
+                continue
+            }
+            // IIS %uXXXX Unicode encodings
+            if match_ci_bytes(s, i, "%u002e") || match_ci_bytes(s, i, "%uff0e") {
+                out.push_byte('.')
+                i += 6
+                continue
+            }
+            if match_ci_bytes(s, i, "%u002f") || match_ci_bytes(s, i, "%u005c") ||
+               match_ci_bytes(s, i, "%u2215") || match_ci_bytes(s, i, "%u2216") ||
+               match_ci_bytes(s, i, "%uff0f") || match_ci_bytes(s, i, "%uff3c") {
+                out.push_byte('/')
+                i += 6
+                continue
+            }
+            if i + 2 < n && is_hex_b(s.byte(i + 1)) && is_hex_b(s.byte(i + 2)) {
+                let v = (hex_digit_val(s.byte(i + 1)) << 4) | hex_digit_val(s.byte(i + 2))
+                if v == 0 || v == 10 || v == 13 { return .None }
+                if v < 128 {
+                    out.push_byte(v.to_u8())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn normalize_exotic_utf8_and_params(s: str) -> Option<str> {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        // Raw fullwidth Unicode dot (U+FF0E), slash (U+FF0F), backslash (U+FF3C)
+        if i + 2 < n && c == 0xef && s.byte(i + 1) == 0xbc {
+            let b2 = s.byte(i + 2)
+            if b2 == 0x8e { out.push_byte('.'); i += 3; continue }
+            if b2 == 0x8f || b2 == 0xbc { out.push_byte('/'); i += 3; continue }
+        }
+        // Raw Windows backslash -> POSIX forward slash
+        if c == '\\' {
+            out.push_byte('/')
+            i += 1
+            continue
+        }
+        // Normalize Tomcat/proxy matrix params immediately after `..` (e.g. `..;/` -> `../`)
+        if c == '.' && i + 2 < n && s.byte(i + 1) == '.' && s.byte(i + 2) == ';' {
+            out.push_byte('.')
+            out.push_byte('.')
+            let j = i + 2
+            while j < n && s.byte(j) != '/' && s.byte(j) != '\\' {
+                j += 1
+            }
+            i = j
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn decode_path_for_canonical(input: str) -> Option<str> {
+    if has_ctrl_byte(input) { return .None }
+    let cur = input.clone()
+    let pass: u64 = 0
+    while pass < 10 {
+        let .Some(next) = decode_percent_once(cur) else { return .None }
+        if next == cur { break }
+        cur = next
+        pass += 1
+    }
+    if has_ctrl_byte(cur) { return .None }
+    normalize_exotic_utf8_and_params(cur)
+}
+
+priv fn has_windows_drive_prefix(p: str) -> bool {
+    p.len() >= 3 && is_alpha_b(p.byte(0)) && p.byte(1) == ':' && p.byte(2) == '/'
+}
+
+pub fn try_canonicalize_path_pure(input_path: str, base_cwd: str) -> Option<str> {
+    if input_path.trim() == "" { return .None }
+    let .Some(decoded_in) = decode_path_for_canonical(input_path) else { return .None }
+    if decoded_in.trim() == "" { return .None }
+    let combined = if decoded_in.starts_with("/") {
+        decoded_in
+    } else if has_windows_drive_prefix(decoded_in) {
+        "/$decoded_in"
+    } else if base_cwd.trim() == "" {
+        "/$decoded_in"
+    } else {
+        let .Some(decoded_cwd) = decode_path_for_canonical(base_cwd) else { return .None }
+        let cwd_norm = if has_windows_drive_prefix(decoded_cwd) { "/$decoded_cwd" } else { decoded_cwd }
+        std.path.join_in(.Posix, cwd_norm, decoded_in)
+    }
+    .Some(std.path.normalize_in(.Posix, combined))
+}
+
+pub fn canonicalize_path_pure(input_path: str, base_cwd: str) -> str {
+    try_canonicalize_path_pure(input_path, base_cwd) ?? ""
+}
+
+/// Resolves `input_path` against `base_cwd` using the real filesystem (`std.sys.Fs.resolve`)
+/// to expand symlinks on existing paths and longest existing parent prefixes + remaining segments.
+/// Falls back to pure lexical normalization when the path cannot be resolved (e.g. missing parent
+/// before `..`, or symlink loop `ELOOP`).
+pub fn resolve_path_with_fs(input_path: str, base_cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if input_path.trim() == "" { return .None }
+    let .Some(decoded_in) = decode_path_for_canonical(input_path) else { return .None }
+    if decoded_in.trim() == "" { return .None }
+    let resolved_cwd = if base_cwd.trim() == "" {
+        ""
+    } else {
+        let .Some(dcwd) = decode_path_for_canonical(base_cwd) else { return .None }
+        match (try { std.sys.Fs.resolve(dcwd)? }) {
+            .Ok(rc) => rc
+            .Err(_) => dcwd
+        }
+    }
+    let joined = if decoded_in.starts_with("/") {
+        decoded_in.clone()
+    } else if has_windows_drive_prefix(decoded_in) {
+        "/$decoded_in"
+    } else if resolved_cwd == "" {
+        "/$decoded_in"
+    } else {
+        std.path.join_in(.Posix, resolved_cwd, decoded_in)
+    }
+    // Try resolving symlinks BEFORE pure `..` folding so `symlink_to_outside/../secret`
+    // expands the symlink target first, matching POSIX path resolution.
+    match (try { std.sys.Fs.resolve(joined)? }) {
+        .Ok(r) => return .Some(std.path.normalize_in(.Posix, r))
+        .Err(_) => ()
+    }
+    // Fall back: try resolving the lexically normalized path (handles `missing/../existing`).
+    let pure_norm = std.path.normalize_in(.Posix, joined)
+    match (try { std.sys.Fs.resolve(pure_norm)? }) {
+        .Ok(r) => return .Some(std.path.normalize_in(.Posix, r))
+        .Err(_) => ()
+    }
+    // Walk up to the longest existing parent prefix, resolve symlinks there, and reattach tail.
+    let tail_parts: Vec<str> = []
+    let cur = pure_norm.clone()
+    let depth: u64 = 0
+    while depth < 64 && cur != "/" && cur != "" {
+        let base = path_basename(cur)
+        let parent_res = try { std.path.parent_in(.Posix, cur)? }
+        let .Ok(parent) = parent_res else { break }
+        if parent == cur { break }
+        tail_parts.push(base)
+        cur = parent
+        match (try { std.sys.Fs.resolve(cur)? }) {
+            .Ok(rp) => {
+                let rebuilt = std.path.normalize_in(.Posix, rp)
+                let ti = tail_parts.len()
+                while ti > 0 {
+                    ti -= 1
+                    rebuilt = std.path.join_in(.Posix, rebuilt, tail_parts[ti])
+                }
+                return .Some(std.path.normalize_in(.Posix, rebuilt))
+            }
+            .Err(_) => ()
+        }
+        depth += 1
+    }
+    .Some(pure_norm)
+}
+
+pub fn resolve_root_with_fs(root_path: str) -> str needs { std.sys.Fs } {
+    if root_path.trim() == "" { return "" }
+    let .Some(decoded) = decode_path_for_canonical(root_path) else { return root_path.clone() }
+    match (try { std.sys.Fs.resolve(decoded)? }) {
+        .Ok(r) => std.path.normalize_in(.Posix, r)
+        .Err(_) => std.path.normalize_in(.Posix, decoded)
+    }
+}
+
+pub fn is_within_path(candidate_path: str, root_path: str, base_cwd: str) -> bool {
+    if candidate_path.trim() == "" || root_path.trim() == "" { return false }
+    let .Some(candidate) = try_canonicalize_path_pure(candidate_path, base_cwd) else { return false }
+    let .Some(root) = try_canonicalize_path_pure(root_path, base_cwd) else { return false }
+    if candidate == root { return true }
+    let prefix = if root.ends_with("/") { root } else { "$root/" }
+    candidate.starts_with(prefix)
+}
+
+pub fn normalize_host(host: str) -> str {
+    let h = to_lower_ascii(host.trim())
+    if h.starts_with("[") {
+        if find_byte(h, ']', 0) is .Some(close) {
+            h = slice_owned(h, 1, close)
+        }
+    } else {
+        if rfind_byte(h, ':') is .Some(colon) {
+            if find_byte(h, ':', 0) is .Some(first_colon) {
+                if first_colon == colon && colon > 0 {
+                    let port_s = slice_owned(h, colon + 1, h.len())
+                    if all_digits_nonempty(port_s) {
+                        h = slice_owned(h, 0, colon)
+                    }
+                }
+            }
+        }
+    }
+    while h.ends_with(".") {
+        h = slice_owned(h, 0, h.len() - 1)
+    }
+    h
+}
+
+pub fn is_host_in_one(host: str, allowed_raw: str) -> bool {
+    let norm_host = normalize_host(host)
+    if norm_host == "" { return false }
+    let allowed = normalize_host(allowed_raw)
+    if allowed == "" { return false }
+    if norm_host == allowed { return true }
+    if norm_host.len() > allowed.len() {
+        let suffix = ".$allowed"
+        return norm_host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn is_host_in_list(host: str, allowed: [str]) -> bool {
+    for i in 0..allowed.len() {
+        if is_host_in_one(host, allowed[i]) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct IpBits {
+    pub hi: u64
+    pub lo: u64
+    pub version: u8
+}
+
+priv fn parse_ipv4_number(part: str) -> Option<u64> {
+    if part.len() == 0 { return .None }
+    let max_u32: u64 = 4294967295
+    // Hexadecimal (0x... / 0X...)
+    if part.len() >= 2 && part.byte(0) == '0' && (part.byte(1) == 'x' || part.byte(1) == 'X') {
+        if part.len() == 2 { return .None }
+        let acc: u64 = 0
+        for i in 2..part.len() {
+            let c = part.byte(i)
+            if !is_hex_b(c) { return .None }
+            if acc > (max_u32 >> 4) { return .None }
+            acc = (acc << 4) | hex_digit_val(c)
+        }
+        return .Some(acc)
+    }
+    // Octal (leading 0 with len > 1)
+    if part.len() >= 2 && part.byte(0) == '0' {
+        let acc: u64 = 0
+        for i in 1..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '7' { return .None }
+            if acc > (max_u32 >> 3) { return .None }
+            acc = (acc << 3) | (c - '0').to_u64()
+        }
+        return .Some(acc)
+    }
+    // Decimal
+    let acc: u64 = 0
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if !is_digit_b(c) { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (max_u32 - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_ipv4_strict(input: str) -> Option<IpBits> {
+    let parts = input.split(".")
+    if parts.len() != 4 { return .None }
+    let value: u64 = 0
+    for i in 0..4 {
+        let part = parts[i]
+        if part.len() == 0 || part.len() > 3 || !all_digits_nonempty(part) { return .None }
+        let .Some(n) = parse_u64_strict(part) else { return .None }
+        if n > 255 { return .None }
+        value = (value << 8) | n
+    }
+    .Some(IpBits { hi: 0, lo: value, version: 4 })
+}
+
+priv fn parse_ipv4(input: str) -> Option<IpBits> {
+    let parts = input.split(".")
+    let n = parts.len()
+    if n > 1 && parts[n - 1] == "" {
+        n -= 1
+    }
+    if n == 0 || n > 4 { return .None }
+    let vals: Vec<u64> = []
+    for i in 0..n {
+        let .Some(v) = parse_ipv4_number(parts[i]) else { return .None }
+        vals.push(v)
+    }
+    for i in 0..(n - 1) {
+        if vals[i] > 255 { return .None }
+    }
+    let last = vals[n - 1]
+    let max_last: u64 = if n == 4 { 255 }
+        else if n == 3 { 65535 }
+        else if n == 2 { 16777215 }
+        else { 4294967295 }
+    if last > max_last { return .None }
+    let value: u64 = 0
+    for i in 0..(n - 1) {
+        value = value + (vals[i] << (8 * (3 - i)))
+    }
+    value = value + last
+    .Some(IpBits { hi: 0, lo: value, version: 4 })
+}
+
+pub fn format_ipv4(lo: u64) -> str {
+    let a = (lo >> 24) & 0xff
+    let b = (lo >> 16) & 0xff
+    let c = (lo >> 8) & 0xff
+    let d = lo & 0xff
+    "$a.$b.$c.$d"
+}
+
+pub fn canonicalize_ip_host(host: str) -> str {
+    let h = to_lower_ascii(host.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = slice_owned(h, 1, h.len() - 1)
+    }
+    if parse_ip(h) is .Some(raw) {
+        let un = unmap_ipv4(raw)
+        if un.version == 4 {
+            return format_ipv4(un.lo)
+        }
+    }
+    h
+}
+
+priv fn parse_hex_group(g: str) -> Option<u64> {
+    if g.len() == 0 || g.len() > 4 { return .None }
+    let acc: u64 = 0
+    for i in 0..g.len() {
+        let c = g.byte(i)
+        if !is_hex_b(c) { return .None }
+        acc = (acc << 4) | hex_digit_val(c)
+    }
+    .Some(acc)
+}
+
+priv fn push_ipv6_groups(s: str, mut out: Vec<u64>) -> bool {
+    if s == "" { return true }
+    let parts = s.split(":")
+    for i in 0..parts.len() {
+        let .Some(g) = parse_hex_group(parts[i]) else { return false }
+        out.push(g)
+    }
+    true
+}
+
+priv fn parse_ipv6(input: str) -> Option<IpBits> {
+    let s = to_lower_ascii(input.trim())
+    if find_byte(s, '%', 0) is .Some(pct) {
+        s = slice_owned(s, 0, pct)
+    }
+    if s == "" { return .None }
+
+    // Fold trailing IPv4 part (e.g. ::ffff:127.0.0.1, ::ffff:0177.0.0.1, 64:ff9b::169.254.169.254).
+    let tail_v4: Option<IpBits> = .None
+    if rfind_byte(s, ':') is .Some(last_colon) {
+        let after = slice_owned(s, last_colon + 1, s.len())
+        if after.contains(".") {
+            let .Some(v4) = parse_ipv4(after) else { return .None }
+            tail_v4 = .Some(v4)
+            s = slice_owned(s, 0, last_colon + 1)
+        }
+    }
+
+    let groups: Vec<u64> = []
+    if tail_v4 is .Some(v4) {
+        let v4_hi = (v4.lo >> 16) & 0xffff
+        let v4_lo = v4.lo & 0xffff
+        // Check if s ends with "::"
+        if s.ends_with("::") {
+            let left = slice_owned(s, 0, s.len() - 2)
+            if left.contains("::") { return .None }
+            let lg: Vec<u64> = []
+            if !push_ipv6_groups(left, mut lg) { return .None }
+            if lg.len() + 2 >= 8 { return .None }
+            let missing = 8 - lg.len() - 2
+            for x in lg { groups.push(x) }
+            for _ in 0..missing { groups.push(0) }
+            groups.push(v4_hi)
+            groups.push(v4_lo)
+        } else {
+            let trimmed = slice_owned(s, 0, s.len() - 1)
+            if (try trimmed.find("::")).ok() is .Some(dbl) {
+                let left = slice_owned(trimmed, 0, dbl)
+                let right = slice_owned(trimmed, dbl + 2, trimmed.len())
+                if right.contains("::") { return .None }
+                let lg: Vec<u64> = []
+                let rg: Vec<u64> = []
+                if !push_ipv6_groups(left, mut lg) { return .None }
+                if !push_ipv6_groups(right, mut rg) { return .None }
+                if lg.len() + rg.len() + 2 >= 8 { return .None }
+                let missing = 8 - lg.len() - rg.len() - 2
+                for x in lg { groups.push(x) }
+                for _ in 0..missing { groups.push(0) }
+                for x in rg { groups.push(x) }
+                groups.push(v4_hi)
+                groups.push(v4_lo)
+            } else {
+                if !push_ipv6_groups(trimmed, mut groups) { return .None }
+                groups.push(v4_hi)
+                groups.push(v4_lo)
+            }
+        }
+    } else if (try s.find("::")).ok() is .Some(dbl) {
+        let left = slice_owned(s, 0, dbl)
+        let right = slice_owned(s, dbl + 2, s.len())
+        if right.contains("::") { return .None }
+        let lg: Vec<u64> = []
+        let rg: Vec<u64> = []
+        if !push_ipv6_groups(left, mut lg) { return .None }
+        if !push_ipv6_groups(right, mut rg) { return .None }
+        if lg.len() + rg.len() >= 8 { return .None }
+        let missing = 8 - lg.len() - rg.len()
+        for x in lg { groups.push(x) }
+        for _ in 0..missing { groups.push(0) }
+        for x in rg { groups.push(x) }
+    } else {
+        if !push_ipv6_groups(s, mut groups) { return .None }
+    }
+
+    if groups.len() != 8 { return .None }
+    let hi: u64 = (groups[0] << 48) | (groups[1] << 32) | (groups[2] << 16) | groups[3]
+    let lo: u64 = (groups[4] << 48) | (groups[5] << 32) | (groups[6] << 16) | groups[7]
+    .Some(IpBits { hi, lo, version: 6 })
+}
+
+pub fn parse_ip(input: str) -> Option<IpBits> {
+    let trimmed = input.trim()
+    if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed = slice_owned(trimmed, 1, trimmed.len() - 1)
+    }
+    if trimmed == "" { return .None }
+    if trimmed.contains(":") { return parse_ipv6(trimmed) }
+    parse_ipv4(trimmed)
+}
+
+priv fn prefix_matches_bits(a: IpBits, b: IpBits, prefix: u64) -> bool {
+    if a.version != b.version { return false }
+    if prefix == 0 { return true }
+    if a.version == 4 {
+        if prefix > 32 { return false }
+        let shift = 32 - prefix
+        if shift == 32 { return true }
+        return (a.lo >> shift) == (b.lo >> shift)
+    }
+    if prefix > 128 { return false }
+    if prefix <= 64 {
+        let shift = 64 - prefix
+        return (a.hi >> shift) == (b.hi >> shift)
+    }
+    if a.hi != b.hi { return false }
+    let shift = 128 - prefix
+    (a.lo >> shift) == (b.lo >> shift)
+}
+
+priv fn parse_cidr_match(ip_bits: IpBits, cidr: str) -> bool {
+    let .Some(slash) = find_byte(cidr, '/', 0) else { return false }
+    if slash == 0 { return false }
+    if find_byte(cidr, '/', slash + 1) is .Some(_) { return false }
+    let ip_part = slice_owned(cidr, 0, slash)
+    let pref_part = slice_owned(cidr, slash + 1, cidr.len())
+    if pref_part.len() == 0 || pref_part.len() > 3 || !all_digits_nonempty(pref_part) { return false }
+    let .Some(prefix) = parse_u64_strict(pref_part) else { return false }
+    let .Some(net_bits) = parse_ip(ip_part) else { return false }
+    let eff_bits = if net_bits.version == 4 { unmap_ipv4(ip_bits) } else { ip_bits }
+    prefix_matches_bits(eff_bits, net_bits, prefix)
+}
+
+pub fn is_ip_in_cidr_one(ip: str, cidr: str) -> bool {
+    let .Some(bits) = parse_ip(ip) else { return false }
+    parse_cidr_match(bits, cidr)
+}
+
+pub fn is_ip_in_cidr_list(ip: str, cidrs: [str]) -> bool {
+    let .Some(bits) = parse_ip(ip) else { return false }
+    for i in 0..cidrs.len() {
+        if parse_cidr_match(bits, cidrs[i]) { return true }
+    }
+    false
+}
+
+priv fn unmap_ipv4(bits: IpBits) -> IpBits {
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    if bits.version == 6 && bits.hi == 0 && (bits.lo >> 32) == 0xffff {
+        return IpBits { hi: 0, lo: bits.lo & 0xffffffff, version: 4 }
+    }
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if bits.version == 6 && bits.hi == 0x0064_ff9b_0000_0000 && (bits.lo >> 32) == 0 {
+        return IpBits { hi: 0, lo: bits.lo & 0xffffffff, version: 4 }
+    }
+    bits
+}
+
+pub fn is_loopback_ip(host_or_ip: str) -> bool {
+    let h = to_lower_ascii(host_or_ip.trim())
+    if h == "localhost" || h == "localhost." { return true }
+    let .Some(raw) = parse_ip(h) else { return false }
+    let target = unmap_ipv4(raw)
+    if target.version == 4 {
+        return parse_cidr_match(target, "127.0.0.0/8") ||
+               parse_cidr_match(target, "0.0.0.0/8")
+    }
+    (target.hi == 0 && target.lo == 1) || (target.hi == 0 && target.lo == 0)
+}
+
+pub fn is_private_ip(host_or_ip: str) -> bool {
+    let h = to_lower_ascii(host_or_ip.trim())
+    if h == "localhost" || h == "localhost." { return true }
+    let .Some(raw) = parse_ip(h) else { return false }
+    let target = unmap_ipv4(raw)
+    if target.version == 4 {
+        return parse_cidr_match(target, "10.0.0.0/8") ||
+               parse_cidr_match(target, "172.16.0.0/12") ||
+               parse_cidr_match(target, "192.168.0.0/16") ||
+               parse_cidr_match(target, "169.254.0.0/16") ||
+               parse_cidr_match(target, "100.64.0.0/10") ||
+               parse_cidr_match(target, "127.0.0.0/8") ||
+               parse_cidr_match(target, "0.0.0.0/8")
+    }
+    parse_cidr_match(target, "fc00::/7") ||
+    parse_cidr_match(target, "fe80::/10") ||
+    parse_cidr_match(target, "::1/128") ||
+    (target.hi == 0 && target.lo == 0)
+}
+
+/// Safe linear-time (no ReDoS!) glob matcher.
+/// - When pattern contains `**`: `*` matches any byte except `/`, `**/` matches zero or more dirs, `**` matches any byte (incl `\n`).
+/// - Otherwise: `*` matches any byte including `\n` (dotAll for multiline shell scripts).
+/// - `?` matches any single byte except `/`.
+pub fn matches_glob(value: str, pattern: str) -> bool {
+    let path_like = pattern.contains("**")
+    if path_like {
+        return matches_glob_dp(value, pattern, true)
+    }
+    let vn = value.len()
+    let pn = pattern.len()
+    let vi: u64 = 0
+    let pi: u64 = 0
+    let star_pi: u64 = 0
+    let star_vi: u64 = 0
+    let star_cross_slash = false
+    let has_star = false
+
+    while vi < vn {
+        if pi < pn && pattern.byte(pi) == '*' {
+            if pi + 1 < pn && pattern.byte(pi + 1) == '*' {
+                if pi + 2 < pn && pattern.byte(pi + 2) == '/' {
+                    // `**/` matches zero or more non-empty dir segments ending in `/`.
+                    // Recursive fallback only on rare `**/` patterns using bounded DP/memo.
+                    return matches_glob_dp(value, pattern, path_like)
+                }
+                has_star = true
+                star_cross_slash = true
+                pi += 2
+                star_pi = pi
+                star_vi = vi
+            } else {
+                has_star = true
+                star_cross_slash = !path_like
+                pi += 1
+                star_pi = pi
+                star_vi = vi
+            }
+        } else if pi < pn && pattern.byte(pi) == '?' && value.byte(vi) != '/' {
+            vi += 1
+            pi += 1
+        } else if pi < pn && pattern.byte(pi) == value.byte(vi) {
+            vi += 1
+            pi += 1
+        } else if has_star && (star_cross_slash || value.byte(star_vi) != '/') {
+            star_vi += 1
+            vi = star_vi
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    if pi < pn && pi + 1 < pn && pattern.byte(pi) == '*' && pattern.byte(pi + 1) == '*' {
+        pi += 2
+    }
+    pi == pn
+}
+
+/// Exact DP matcher for patterns containing `**/`, polynomial O(n * m) with zero ReDoS risk.
+priv fn matches_glob_dp(value: str, pattern: str, path_like: bool) -> bool {
+    let vn = value.len()
+    let pn = pattern.len()
+    let stride = vn + 1
+    let dp: Vec<bool> = Vec.filled<bool>((pn + 1) * stride, false)
+    dp[0] = true
+
+    let pi: u64 = 0
+    while pi < pn {
+        let base = pi * stride
+        if pattern.byte(pi) == '*' && pi + 1 < pn && pattern.byte(pi + 1) == '*' {
+            if pi + 2 < pn && pattern.byte(pi + 2) == '/' {
+                let next_base = (pi + 3) * stride
+                for vi in 0..=vn {
+                    if !dp[base + vi] { continue }
+                    // Zero dirs.
+                    dp[next_base + vi] = true
+                    // One or more dirs: advance to after any `/` starting from vi.
+                    let j = vi
+                    while j < vn {
+                        if value.byte(j) == '/' {
+                            dp[next_base + j + 1] = true
+                        }
+                        j += 1
+                    }
+                }
+                pi += 3
+                continue
+            }
+            let next_base = (pi + 2) * stride
+            let seen = false
+            for vi in 0..=vn {
+                if dp[base + vi] { seen = true }
+                if seen { dp[next_base + vi] = true }
+            }
+            pi += 2
+            continue
+        }
+        let next_base = (pi + 1) * stride
+        let pc = pattern.byte(pi)
+        if pc == '*' {
+            for vi in 0..=vn {
+                if !dp[base + vi] { continue }
+                dp[next_base + vi] = true
+                let j = vi
+                while j < vn {
+                    if path_like && value.byte(j) == '/' { break }
+                    dp[next_base + j + 1] = true
+                    j += 1
+                }
+            }
+        } else if pc == '?' {
+            for vi in 0..vn {
+                if dp[base + vi] && value.byte(vi) != '/' {
+                    dp[next_base + vi + 1] = true
+                }
+            }
+        } else {
+            for vi in 0..vn {
+                if dp[base + vi] && value.byte(vi) == pc {
+                    dp[next_base + vi + 1] = true
+                }
+            }
+        }
+        pi += 1
+    }
+    dp[pn * stride + vn]
+}
+
+// ---------------------------------------------------------------------------
+// Membership matchers (`all_in` / `any_in`): exact, `*@domain`, `*.domain`
+// Case-insensitive, boundary-safe, strictly fail-closed on empty/undefined.
+// ---------------------------------------------------------------------------
+
+priv fn strip_trailing_dots(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with(".") {
+        out = slice_owned(out, 0, out.len() - 1)
+    }
+    out
+}
+
+pub fn membership_entry_matches(candidate_raw: str, pattern_raw: str) -> bool {
+    let cand = to_lower_ascii(candidate_raw.trim())
+    let pat = to_lower_ascii(pattern_raw.trim())
+    if cand == "" || pat == "" { return false }
+    if cand == pat { return true }
+    if pat.starts_with("*@") {
+        let dom = strip_trailing_dots(slice_owned(pat, 2, pat.len()))
+        if dom == "" || dom.starts_with(".") || dom.contains("@") || dom.contains("*") {
+            return false
+        }
+        let .Some(at) = rfind_byte(cand, '@') else { return false }
+        let cand_dom = strip_trailing_dots(slice_owned(cand, at + 1, cand.len()))
+        if cand_dom == "" { return false }
+        return cand_dom == dom
+    }
+    if pat.starts_with("*.") {
+        let dom = strip_trailing_dots(slice_owned(pat, 2, pat.len()))
+        if dom == "" || dom.starts_with(".") || dom.contains("@") || dom.contains("*") {
+            return false
+        }
+        // Strict subdomain match only: never match emails (`*@domain` / `*@sub.domain`)
+        // and never match the bare domain itself.
+        if cand.contains("@") { return false }
+        let cand_dom = normalize_host(cand)
+        if cand_dom == "" || cand_dom.len() <= dom.len() { return false }
+        let suffix = ".$dom"
+        return cand_dom.ends_with(suffix)
+    }
+    false
+}
+
+priv fn membership_list_matches_one(cand: str, rhs_items: [Val]) -> bool {
+    for i in 0..rhs_items.len() {
+        if rhs_items[i] is .Str(pat) {
+            if membership_entry_matches(cand, pat) { return true }
+        }
+    }
+    false
+}
+
+pub fn matches_all_in(lhs: Val, rhs: Val) -> bool {
+    let .List { items: rhs_items } = rhs else { return false }
+    if rhs_items.len() == 0 { return false }
+    let has_rhs_entry = false
+    for i in 0..rhs_items.len() {
+        if rhs_items[i] is .Str(p) {
+            if p.trim() != "" { has_rhs_entry = true; break }
+        }
+    }
+    if !has_rhs_entry { return false }
+    match lhs {
+        .Str(s) => {
+            if s.trim() == "" { return false }
+            membership_list_matches_one(s, rhs_items.view_of())
+        }
+        .List { items: litems } => {
+            if litems.len() == 0 { return false }
+            for i in 0..litems.len() {
+                let .Str(s) = litems[i] else { return false }
+                if s.trim() == "" { return false }
+                if !membership_list_matches_one(s, rhs_items.view_of()) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn matches_any_in(lhs: Val, rhs: Val) -> bool {
+    let .List { items: rhs_items } = rhs else { return false }
+    if rhs_items.len() == 0 { return false }
+    match lhs {
+        .Str(s) => {
+            if s.trim() == "" { return false }
+            membership_list_matches_one(s, rhs_items.view_of())
+        }
+        .List { items: litems } => {
+            if litems.len() == 0 { return false }
+            for i in 0..litems.len() {
+                if litems[i] is .Str(s) {
+                    if s.trim() != "" && membership_list_matches_one(s, rhs_items.view_of()) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}

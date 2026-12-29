@@ -1,0 +1,273 @@
+namespace blood_pact
+
+@derive(Copy, Eq, Ord, Show)
+pub enum SideEffects {
+    Read
+    Write
+    Unknown
+    External
+}
+
+pub fn side_effects_name(s: SideEffects) -> str {
+    match s {
+        .Read => "read"
+        .Write => "write"
+        .Unknown => "unknown"
+        .External => "external"
+    }
+}
+
+pub fn side_effects_from_str(s: str) -> Option<SideEffects> {
+    match s {
+        "read" => .Some(.Read)
+        "write" => .Some(.Write)
+        "unknown" => .Some(.Unknown)
+        "external" => .Some(.External)
+        _ => .None
+    }
+}
+
+pub fn worse_side_effect(a: SideEffects, b: SideEffects) -> SideEffects {
+    let ra: u64 = match a { .Read => 0, .Write => 1, .Unknown => 2, .External => 3 }
+    let rb: u64 = match b { .Read => 0, .Write => 1, .Unknown => 2, .External => 3 }
+    if rb > ra { b } else { a }
+}
+
+pub struct ActorInfo {
+    pub id: str
+    pub role: str
+    pub harness: str
+    pub provider: str
+    pub model: str
+    pub tier: Tier
+}
+
+pub fn actor_default() -> ActorInfo {
+    ActorInfo {
+        id: "",
+        role: "",
+        harness: "",
+        provider: "",
+        model: "",
+        tier: .Unknown,
+    }
+}
+
+pub struct ScopeRef {
+    pub scope: str
+    pub extra_scopes: Vec<str>
+}
+
+pub struct RawActionInput {
+    pub action: str
+    pub scope: ScopeRef
+    pub raw: Val
+    pub target: Val
+    pub reversible: Option<bool>
+    pub side_effects: Option<SideEffects>
+    pub actor: Option<ActorInfo>
+    pub target_stages: Vec<Stage>
+}
+
+pub struct CanonicalAction {
+    pub name: str
+    pub ns: str
+    pub scope: ScopeRef
+    pub actor: ActorInfo
+    pub target: Val
+    pub target_stages: Vec<Stage>
+    pub stage: Stage
+    pub reversible: bool
+    pub side_effects: SideEffects
+    pub normalized: bool
+    pub has_opaque_exec: bool
+}
+
+pub struct DecomposedSegment {
+    pub index: u64
+    pub raw: str
+    pub bin: str
+    pub subcommand: str
+    pub action: CanonicalAction
+}
+
+pub struct NormCtx {
+    pub cwd: str
+    pub repo_root: str
+}
+
+/// Reserved keys stripped from raw tool arguments before merging into `target` (Pact v1 §5).
+pub fn is_reserved_target_key(key: str) -> bool {
+    let k = to_lower_ascii(key)
+    k == "reviewerpassed" || k == "reviewer_passed" || k == "reviewer" ||
+    k == "provenancevalid" || k == "provenance_valid" || k == "provenance" ||
+    k == "replaydiffpassed" || k == "replay_diff_passed" || k == "replaydiff" || k == "replay_diff" ||
+    k == "reversible" || k == "sideeffects" || k == "side_effects" ||
+    k == "stage" || k == "targetstages" || k == "target_stages" ||
+    k == "actor" || k == "task" || k == "taskid" || k == "task_id" ||
+    k == "repo" || k == "cap" || k == "caps" || k == "os" || k == "arch"
+}
+
+pub fn strip_reserved_target_keys(v: Val) -> Val {
+    match v {
+        .Obj { keys, vals } => {
+            let b = ObjBuilder.new()
+            for i in 0..keys.len() {
+                if !is_reserved_target_key(keys[i]) {
+                    b.set(keys[i], vals[i].clone())
+                }
+            }
+            b.build()
+        }
+        _ => v.clone()
+    }
+}
+
+/// Cooperative self-protection paths for Pact configuration and receipt/pin storage (§4).
+pub fn is_pact_self_protect_path(realpath: str) -> bool {
+    let p = to_lower_ascii(realpath)
+    if p.ends_with("/.config/pact") || p.contains("/.config/pact/") { return true }
+    if p.ends_with("/pact.db") || p.ends_with("/receipts.db") || p.ends_with("/pact-receipts.db") { return true }
+    if p.contains("/pact.db-") || p.contains("/receipts.db-") || p.contains("/pact-receipts.db-") { return true }
+    if p.contains("/.pact/pins") || p.contains("/.pact/state") { return true }
+    false
+}
+
+
+pub fn action_namespace_of(action_name: str) -> str {
+    if find_byte(action_name, '.', 0) is .Some(dot) {
+        return slice_owned(action_name, 0, dot)
+    }
+    action_name.clone()
+}
+
+
+priv struct NormRes {
+    target: Val
+    reversible: Option<bool>
+    side_effects: Option<SideEffects>
+}
+
+
+/// Seam 3: universal envelope. Unknown tools strictly default to `reversible: false`,
+/// `side_effects: .Unknown`, `normalized: false`.
+/// Reserved keys (`reviewerPassed`, `reversible`, `stage`, `actor`, etc.) are stripped
+/// from raw tool arguments before merging into `target`.
+pub fn normalize_action(input: RawActionInput, ctx: NormCtx) -> CanonicalAction {
+    if input.action == "shell.exec" {
+        if try_promote_shell(input, ctx) is .Some(promoted) {
+            return promoted
+        }
+    }
+    let ns = action_namespace_of(input.action)
+    let safe_raw = strip_reserved_target_keys(input.raw)
+    let merged = val_merge_obj(safe_raw, input.target)
+    let actor = match input.actor { .Some(a) => a.clone(), .None => actor_default() }
+    let target_stages: Vec<Stage> = input.target_stages.clone()
+
+    let res_opt: Option<NormRes> = match ns {
+        "fs" => .Some(norm_fs(merged, input.action, ctx))
+        "http" => .Some(norm_http(merged, input.action))
+        "net" => .Some(norm_net(merged))
+        "ssh" => .Some(norm_ssh(merged))
+        "shell" => .Some(norm_shell(merged, ctx))
+        "git" => .Some(norm_git(merged, input.action, ctx))
+        "agent" => .Some(norm_agent(merged, input.action))
+        "comms" => .Some(norm_comms(merged, input.action))
+        "calendar" => .Some(norm_calendar(merged, input.action))
+        "spend" => .Some(norm_spend(merged, input.action))
+        "docs" => .Some(norm_docs(merged, input.action, ctx))
+        "web" => .Some(norm_web(merged, input.action))
+        "crm" => .Some(norm_crm(merged, input.action))
+        "sql" => if input.action == "sql.query" || input.action == "sql.exec" {
+            .Some(norm_sql(merged))
+        } else {
+            .None
+        }
+        _ => .None
+    }
+
+    let opaque = false
+    if ns == "shell" {
+        let cmd_s = val_obj_get_str(merged, "cmd") ?? val_obj_get_str(merged, "command") ?? ""
+        let bin_s = if res_opt is .Some(r0) { val_obj_get_str(r0.target, "bin") ?? "" } else { "" }
+        let argv_s = if res_opt is .Some(r0) { val_obj_get_str_list(r0.target, "argv") } else { [] }
+        opaque = detect_shell_opaque_exec(cmd_s, bin_s, argv_s.view_of())
+        if target_stages.len() == 0 {
+            let ss = resolve_shell_segment_stages(bin_s, argv_s.view_of())
+            for i in 0..ss.len() { target_stages.push(ss[i]) }
+        }
+    } else if ns == "sql" && target_stages.len() == 0 {
+        if res_opt is .Some(r0) {
+            let env_s = val_obj_get_str(r0.target, "env") ?? "unknown"
+            target_stages.push(resolve_stage_from_label(env_s))
+        } else {
+            target_stages.push(.Prod)
+        }
+    }
+
+    let eff_stage: Stage = .Prototype
+    if target_stages.len() > 0 {
+        eff_stage = target_stages[0]
+        for i in 1..target_stages.len() {
+            eff_stage = stage_max(eff_stage, target_stages[i])
+        }
+    }
+
+    match res_opt {
+        .Some(res) => {
+            let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
+            let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .Unknown }
+            let target_out = if target_stages.len() > 0 {
+                let tb = ObjBuilder.new()
+                match res.target {
+                    .Obj { keys, vals } => {
+                        for i in 0..keys.len() { tb.set(keys[i], vals[i].clone()) }
+                    }
+                    _ => ()
+                }
+                tb.set_str("stage", stage_name(eff_stage))
+                if opaque { tb.set_bool("has_opaque_exec", true) }
+                tb.build()
+            } else if opaque {
+                let tb = ObjBuilder.new()
+                match res.target {
+                    .Obj { keys, vals } => {
+                        for i in 0..keys.len() { tb.set(keys[i], vals[i].clone()) }
+                    }
+                    _ => ()
+                }
+                tb.set_bool("has_opaque_exec", true)
+                tb.build()
+            } else {
+                res.target
+            }
+            CanonicalAction {
+                name: input.action.clone(),
+                ns,
+                scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+                actor,
+                target: target_out,
+                target_stages,
+                stage: eff_stage,
+                reversible: eff_rev,
+                side_effects: eff_se,
+                normalized: true,
+                has_opaque_exec: opaque,
+            }
+        }
+        .None => CanonicalAction {
+            name: input.action.clone(),
+            ns,
+            scope: ScopeRef { scope: input.scope.scope.clone(), extra_scopes: input.scope.extra_scopes.clone() },
+            actor,
+            target: merged,
+            target_stages,
+            stage: eff_stage,
+            reversible: input.reversible ?? false,
+            side_effects: input.side_effects ?? .Unknown,
+            normalized: false,
+            has_opaque_exec: false,
+        }
+    }
+}

@@ -1,0 +1,329 @@
+namespace blood_pact
+
+test "parse_check_registry parses valid argv arrays and rejects malformed definitions" {
+    let raw = "{\"tests\":[\"blood\",\"--db\",\".blood-db\",\"test\"],\"packs\":[\"./blood-pact\",\"check\",\"packs/\"]}"
+    let .Ok(reg) = parse_check_registry(raw, "/repo/pact.checks.json") else {
+        assert false
+        return
+    }
+    assert reg.checks.len() == 2
+    assert reg.digest.starts_with("sha256:")
+    assert reg.digest.len() == 71
+    // Deterministic digest.
+    let .Ok(reg2) = parse_check_registry(raw, "/other/pact.checks.json") else {
+        assert false
+        return
+    }
+    assert reg.digest == reg2.digest
+    // Any edit changes digest.
+    let .Ok(reg3) = parse_check_registry("$raw\n", "/repo/pact.checks.json") else {
+        assert false
+        return
+    }
+    assert reg.digest != reg3.digest
+    // Lookup works.
+    let .Some(def) = registry_find_check(reg, "tests") else {
+        assert false
+        return
+    }
+    assert def.argv == ["blood", "--db", ".blood-db", "test"]
+    assert registry_find_check(reg, "missing") is .None
+
+    // Reject invalid shapes.
+    assert parse_check_registry("", "x") is .Err(_)
+    assert parse_check_registry("[]", "x") is .Err(_)
+    assert parse_check_registry("{\"tests\":\"blood test\"}", "x") is .Err(_)
+    assert parse_check_registry("{\"tests\":[]}", "x") is .Err(_)
+    assert parse_check_registry("{\"tests\":[\"\"]}", "x") is .Err(_)
+    assert parse_check_registry("{\"tests\":[\"ok\", 123]}", "x") is .Err(_)
+    assert parse_check_registry("{\" \":[\"echo\"]}", "x") is .Err(_)
+}
+
+test "evidence store enforces tree_sha, base_tree_sha, registry_digest, expiry, and revocation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let cfg = "/mem/pact-state"
+        std.sys.Fs.make_dir_all(cfg)?
+        assert evidence_file_path(cfg) == "/mem/pact-state/evidence.json"
+        let repo = "/repo/demo"
+        let t1 = "1111111111111111111111111111111111111111"
+        let t2 = "2222222222222222222222222222222222222222"
+        let b1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let b2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let d1 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let d2 = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let now = "2026-12-29T12:00:00Z"
+
+        // Record passing check on (repo, t1, d1).
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "check",
+            repo: repo.clone(),
+            tree_sha: t1.clone(),
+            base_tree_sha: "",
+            name: "tests",
+            registry_digest: d1.clone(),
+            passed: true,
+            timestamp: now.clone(),
+            meta: val_obj_empty(),
+        }) is .Ok(())
+
+        // Reject invalid direct kinds/missing required fields.
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "bogus", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: "", name: "x",
+            registry_digest: d1.clone(), passed: true, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Err(_)
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "review", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: "", name: "review",
+            registry_digest: "", passed: true, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Err(_)
+
+        let recs = load_evidence_records(cfg)
+        assert valid_checks_from_evidence(recs.view_of(), repo, t1, d1, true, now) == ["tests"]
+        // Unapproved registry hides passed checks.
+        assert valid_checks_from_evidence(recs.view_of(), repo, t1, d1, false, now).len() == 0
+        // Different tree_sha or different registry_digest invalidates check.
+        assert valid_checks_from_evidence(recs.view_of(), repo, t2, d1, true, now).len() == 0
+        assert valid_checks_from_evidence(recs.view_of(), repo, t1, d2, true, now).len() == 0
+
+        // Re-running same check with passed=false replaces pass and revokes it.
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "check", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: "", name: "tests",
+            registry_digest: d1.clone(), passed: false, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Ok(())
+        let recs2 = load_evidence_records(cfg)
+        assert valid_checks_from_evidence(recs2.view_of(), repo, t1, d1, true, now).len() == 0
+
+        // Review requires matching BOTH base_tree_sha and tree_sha, validates optional
+        // meta.tier / meta.depth, and escalates cleanly from quick -> full on same tree pair.
+        let bad_depth = ObjBuilder.new()
+        bad_depth.set_str("depth", "deepest")
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "review", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: b1.clone(), name: "review",
+            registry_digest: "", passed: true, timestamp: now.clone(), meta: bad_depth.build(),
+        }) is .Err(_)
+
+        let bad_tier = ObjBuilder.new()
+        bad_tier.set_str("tier", "mega")
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "review", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: b1.clone(), name: "review",
+            registry_digest: "", passed: true, timestamp: now.clone(), meta: bad_tier.build(),
+        }) is .Err(_)
+
+        let rmeta_quick = ObjBuilder.new()
+        rmeta_quick.set_str("reviewer_thread_id", "thr_rev_quick")
+        rmeta_quick.set_str("tier", "mid")
+        rmeta_quick.set_str("depth", "quick")
+        rmeta_quick.set_str("expires_at", "2026-12-30T00:00:00Z")
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "review", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: b1.clone(), name: "review",
+            registry_digest: "", passed: true, timestamp: now.clone(), meta: rmeta_quick.build(),
+        }) is .Ok(())
+        let recs_q = load_evidence_records(cfg)
+        let saw_quick = false
+        for i in 0..recs_q.len() {
+            if recs_q[i].kind == "review" && recs_q[i].name == "review" {
+                saw_quick = val_obj_get_str(recs_q[i].meta, "depth") == .Some("quick")
+                    && val_obj_get_str(recs_q[i].meta, "tier") == .Some("mid")
+            }
+        }
+        assert saw_quick
+
+        // Escalating to full/frontier on same (repo, base_tree_sha, tree_sha, name) keeps both tiers.
+        let rmeta = ObjBuilder.new()
+        rmeta.set_str("reviewer_thread_id", "thr_rev_01")
+        rmeta.set_str("tier", "frontier")
+        rmeta.set_str("depth", "full")
+        rmeta.set_str("expires_at", "2026-12-30T00:00:00Z")
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "review", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: b1.clone(), name: "review",
+            registry_digest: "", passed: true, timestamp: now.clone(), meta: rmeta.build(),
+        }) is .Ok(())
+        let recs3 = load_evidence_records(cfg)
+        let saw_full = false
+        let saw_quick3 = false
+        let review_count: u64 = 0
+        for i in 0..recs3.len() {
+            if recs3[i].kind == "review" && recs3[i].name == "review" {
+                review_count += 1
+                if val_obj_get_str(recs3[i].meta, "depth") == .Some("full")
+                    && val_obj_get_str(recs3[i].meta, "tier") == .Some("frontier") {
+                    saw_full = true
+                }
+                if val_obj_get_str(recs3[i].meta, "depth") == .Some("quick")
+                    && val_obj_get_str(recs3[i].meta, "tier") == .Some("mid") {
+                    saw_quick3 = true
+                }
+            }
+        }
+        assert review_count == 2
+        assert saw_full
+        assert saw_quick3
+        assert valid_review_from_evidence(recs3.view_of(), repo, b1, t1, now)
+        assert !valid_review_from_evidence(recs3.view_of(), repo, b2, t1, now)
+        assert !valid_review_from_evidence(recs3.view_of(), repo, b1, t2, now)
+        assert !valid_review_from_evidence(recs3.view_of(), repo, b1, t1, "2026-12-31T00:00:00Z")
+
+        // Human approval approves registry digest across unrelated source tree changes;
+        // passed=false explicitly revokes it.
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "human_approval", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: "", name: "pact.checks.json",
+            registry_digest: d2.clone(), passed: true, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Ok(())
+        let recs4 = load_evidence_records(cfg)
+        assert has_valid_human_approval_in(recs4.view_of(), repo, d2, now)
+        assert !has_valid_human_approval_in(recs4.view_of(), repo, d1, now)
+
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "human_approval", repo: repo.clone(), tree_sha: t2.clone(), base_tree_sha: "", name: "pact.checks.json",
+            registry_digest: d2.clone(), passed: false, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Ok(())
+        let recs5 = load_evidence_records(cfg)
+        assert !has_valid_human_approval_in(recs5.view_of(), repo, d2, now)
+        assert has_explicit_revocation_in(recs5.view_of(), repo, d2, now)
+
+        // Corrupt evidence.json fails closed on read and refuses blind overwrite on write.
+        std.sys.Fs.write(evidence_file_path(cfg), std.bytes.of_str("{broken"))?
+        assert load_evidence_records(cfg).len() == 0
+        assert record_evidence(cfg, EvidenceRecord {
+            kind: "human_approval", repo: repo.clone(), tree_sha: t1.clone(), base_tree_sha: "", name: "pact.checks.json",
+            registry_digest: d1.clone(), passed: true, timestamp: now.clone(), meta: val_obj_empty(),
+        }) is .Err(_)
+    }
+}
+
+priv fn make_test_write(path: str, ctx: NormCtx) -> CanonicalAction {
+    let b = ObjBuilder.new()
+    b.set_str("path", path)
+    normalize_action(
+        RawActionInput {
+            action: "fs.write",
+            scope: ScopeRef { scope: "global", extra_scopes: [] },
+            raw: b.build(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        ctx,
+    )
+}
+
+test "binding control-plane files trigger non-relaxable ask while AGENTS.md and SKILL.md do not" {
+    let pol = r#"
+scope "global" {
+  autonomy check-in
+    from human:test
+
+  allow "allow-repo-writes" fs.write
+    when target.realpath within "/repo"
+    because "Routine edits inside the repo are allowed."
+    from human:test
+
+  forbid "forbid-secrets" fs.write
+    when target.realpath matches "*/.env"
+    because "Never write secrets."
+    from human:test
+}
+"#
+    let doc = parse_policy(pol, "cp.policy")?
+    let compiled = compile_policies([doc])
+    let ctx = NormCtx { cwd: "/repo", repo_root: "/repo" }
+    let opts = eval_options_default("2026-12-29T12:00:00Z")
+
+    // Binding control-plane files require non-leaseable human ask.
+    let d_checks = evaluate_action(compiled, make_test_write("/repo/pact.checks.json", ctx), opts.clone())
+    assert d_checks.effect is .Ask
+    assert !d_checks.allow_execution
+    assert !d_checks.lease_eligible
+
+    let d_pol = evaluate_action(compiled, make_test_write("/repo/local.policy", ctx), opts.clone())
+    assert d_pol.effect is .Ask
+    assert !d_pol.lease_eligible
+
+    let d_pack = evaluate_action(compiled, make_test_write("/repo/packs/base/core.policy", ctx), opts.clone())
+    assert d_pack.effect is .Ask
+    assert !d_pack.lease_eligible
+
+    let d_pack_case = evaluate_action(compiled, make_test_write("/repo/packs/base/git-safe.cases.json", ctx), opts.clone())
+    assert d_pack_case.effect is .Ask
+    assert !d_pack_case.lease_eligible
+
+    // Ordinary guidance docs remain allowed!
+    let d_agents = evaluate_action(compiled, make_test_write("/repo/AGENTS.md", ctx), opts.clone())
+    assert d_agents.effect is .Allow
+    assert d_agents.allow_execution
+
+    let d_skill = evaluate_action(compiled, make_test_write("/repo/SKILL.md", ctx), opts.clone())
+    assert d_skill.effect is .Allow
+    assert d_skill.allow_execution
+
+    let d_src = evaluate_action(compiled, make_test_write("/repo/src/main.blood", ctx), opts.clone())
+    assert d_src.effect is .Allow
+
+    // Forbid still beats everything.
+    let d_env = evaluate_action(compiled, make_test_write("/repo/.env", ctx), opts.clone())
+    assert d_env.effect is .Forbid
+}
+
+test "init wires only PreToolUse, removes legacy PostToolUse, and preserves unrelated hooks" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let home = "/mem/home"
+        let cfg = "/mem/home/.config/pact"
+        let st = "/mem/home/.local/state/pact/blood-store"
+        let claude_settings = "/mem/home/.claude/settings.json"
+        std.sys.Fs.make_dir_all("/mem/home/.claude")?
+        // Seed unrelated hooks plus a legacy `blood-pact hook post-tool-use` entry.
+        let seed = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo pre-custom\"}]}],\"PostToolUse\":[{\"matcher\":\".*\",\"hooks\":[{\"type\":\"command\",\"command\":\"blood-pact hook post-tool-use\"}]},{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo post-custom\"}]}]}}\n"
+        std.sys.Fs.write(claude_settings, std.bytes.of_str(seed))?
+
+        let opts = InitOptions {
+            home_dir: home,
+            config_dir: cfg,
+            state_dir: st,
+            repo_dir: "",
+            posture: .CheckIn,
+            harnesses: ["claude-code"],
+            has_explicit_harnesses: true,
+            dry_run: false,
+            status_only: false,
+            uninstall: false,
+            blood_pact_bin: "blood-pact",
+            now_iso: "2026-12-29T12:00:00Z",
+        }
+
+        // Status detects legacy PostToolUse as needing cleanup.
+        let st_opts = opts.clone()
+        st_opts.status_only = true
+        let rs = run_init(st_opts)
+        assert rs.harnesses[0].status == "unwired"
+
+        let r1 = run_init(opts.clone())
+        assert r1.errors.len() == 0
+        assert r1.harnesses[0].status == "wired"
+
+        let after1 = std.sys.Fs.read_text(claude_settings)?
+        assert after1.contains("blood-pact hook pre-tool-use")
+        assert !after1.contains("blood-pact hook post-tool-use")
+        assert after1.contains("echo pre-custom")
+        assert after1.contains("echo post-custom")
+
+        // Second run is idempotent.
+        let r2 = run_init(opts.clone())
+        assert r2.errors.len() == 0
+        assert r2.harnesses[0].status == "unchanged"
+        let after2 = std.sys.Fs.read_text(claude_settings)?
+        assert after2 == after1
+
+        // Uninstall removes only Blood Pact entries and preserves unrelated hooks.
+        let uopts = opts.clone()
+        uopts.uninstall = true
+        let r3 = run_init(uopts)
+        assert r3.errors.len() == 0
+        assert r3.harnesses[0].status == "removed"
+        let after3 = std.sys.Fs.read_text(claude_settings)?
+        assert !after3.contains("blood-pact hook pre-tool-use")
+        assert !after3.contains("blood-pact hook post-tool-use")
+        assert after3.contains("echo pre-custom")
+        assert after3.contains("echo post-custom")
+    }
+}

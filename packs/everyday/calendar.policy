@@ -1,0 +1,39 @@
+# Everyday pack: calendar.
+# Purely objective scheduling defaults — no hardcoded working hours or org roles.
+# Add a pinned overlay with `set` / `record` declarations and `relaxes` for trusted invites.
+scope "pack:everyday:calendar" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:everyday
+
+  allow "calendar-allow-read" calendar.read
+    because "Reading calendar events and availability has no side effects."
+    from pack:everyday
+
+  ask "calendar-ask-create" calendar.create
+    because "Confirm time, attendees, and details before creating calendar events."
+    from pack:everyday
+
+  ask "calendar-ask-update" calendar.update
+    because "Confirm before modifying existing calendar events."
+    from pack:everyday
+
+  ask "calendar-ask-respond" calendar.respond
+    because "Confirm before accepting, declining, or changing RSVP status."
+    from pack:everyday
+
+  ask "calendar-ask-delete" calendar.delete
+    because "Confirm before deleting calendar events."
+    from pack:everyday
+
+  ask "calendar-ask-public" calendar.create
+    when target.is_public == true
+    because "Confirm before creating publicly visible calendar events."
+    from pack:everyday
+
+  trial ask "calendar-trial-long-event" calendar.create
+    when target.duration_minutes > 60
+    until 14d
+    because "Measure how often events longer than 60 minutes are proposed."
+    from pack:everyday
+}

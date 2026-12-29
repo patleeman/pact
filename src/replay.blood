@@ -1,0 +1,509 @@
+namespace blood_pact
+
+// Offline Replay Engine (canonical spec §10)
+
+pub struct ReplaySample {
+    pub receipt_id: str
+    pub action_name: str
+    pub from_effect: str
+    pub to_effect: str
+    pub target_summary: str
+    pub risk_flags: Vec<str>
+}
+
+pub struct RelaxedDelta {
+    pub rule_id: str
+    pub relaxes: str
+    pub count: u64
+}
+
+pub struct BlastRadiusReport {
+    pub base_commit: str
+    pub proposed_commit: str
+    pub total_receipts: u64
+    pub unchanged: u64
+    pub transition_keys: Vec<str>
+    pub transition_counts: Vec<u64>
+    pub ask_to_allow: u64
+    pub forbid_to_allow: u64
+    pub forbid_to_weaker: u64
+    pub require_failed_to_weaker: u64
+    pub allow_to_ask: u64
+    pub allow_to_forbid: u64
+    pub indeterminate: u64
+    pub indeterminate_reasons: Vec<str>
+    pub relaxed_deltas: Vec<RelaxedDelta>
+    pub blocked_by_forbid_increase: bool
+    pub warnings: Vec<str>
+    pub samples: Vec<ReplaySample>
+    pub diff_hash: str
+}
+
+pub struct ReplayOptions {
+    pub now_iso: str
+    pub pinned_scopes: Option<Vec<str>>
+    pub max_samples: u64
+}
+
+pub fn replay_options_default(now_iso: str) -> ReplayOptions {
+    ReplayOptions {
+        now_iso: now_iso.clone(),
+        pinned_scopes: .None,
+        max_samples: 5,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Offline Replay Engine (canonical spec §10)
+// ---------------------------------------------------------------------------
+
+priv fn is_secret_key_name(key: str) -> bool {
+    let k = to_lower_ascii(key)
+    k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("api_key")
+        || k.contains("api-key")
+        || k.contains("apikey")
+        || k.contains("authorization")
+        || k.contains("cookie")
+        || k.contains("credential")
+}
+
+pub fn redact_val_depth(v: Val, depth: u64) -> Val {
+    if depth > 4 { return .Str("[depth-limit]") }
+    match v {
+        .Str(s) => {
+            if s.len() > 500 {
+                .Str(slice_owned(s, 0, s.floor_char_boundary(500)))
+            } else {
+                .Str(s.clone())
+            }
+        }
+        .List { items } => {
+            let lim = std.num.min(items.len(), 50u64)
+            let out: Vec<Val> = []
+            for i in 0..lim {
+                out.push(redact_val_depth(items[i], depth + 1))
+            }
+            .List { items: out }
+        }
+        .Obj { keys, vals } => {
+            let b = ObjBuilder.new()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if is_secret_key_name(k) {
+                    b.set_str(k, "[redacted]")
+                } else {
+                    b.set(k, redact_val_depth(vals[i], depth + 1))
+                }
+            }
+            b.build()
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn has_redacted_val(v: Val) -> bool {
+    match v {
+        .Str(s) => s == "[redacted]"
+        .List { items } => {
+            for i in 0..items.len() {
+                if has_redacted_val(items[i]) { return true }
+            }
+            false
+        }
+        .Obj { vals, .. } => {
+            for i in 0..vals.len() {
+                if has_redacted_val(vals[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn inc_transition(mut keys: Vec<str>, mut counts: Vec<u64>, key: str) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            counts[i] += 1
+            return
+        }
+    }
+    keys.push(key.clone())
+    counts.push(1)
+}
+
+priv fn inc_relaxed_delta(mut deltas: Vec<RelaxedDelta>, rule_id: str, relaxes: str) {
+    for i in 0..deltas.len() {
+        if deltas[i].rule_id == rule_id && deltas[i].relaxes == relaxes {
+            deltas[i].count += 1
+            return
+        }
+    }
+    deltas.push(RelaxedDelta {
+        rule_id: rule_id.clone(),
+        relaxes: relaxes.clone(),
+        count: 1,
+    })
+}
+
+priv fn effect_str_rank(eff: str) -> u64 {
+    match eff {
+        "forbid" => 3
+        "require_failed" => 2
+        "ask" => 1
+        _ => 0
+    }
+}
+
+priv fn target_summary_of(target: Val) -> str {
+    let keys: [str] = ["host", "realpath", "path", "cmd", "statement", "url", "repo"]
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if val_obj_get_str(target, k) is .Some(sv) {
+            return "$k=$sv"
+        }
+    }
+    if target is .Obj { keys: tk, .. } {
+        if tk.len() == 0 { return "<no-target>" }
+        let lim = std.num.min(tk.len(), 3u64)
+        let parts: Vec<str> = []
+        for j in 0..lim { parts.push(tk[j].clone()) }
+        return std.text.join(parts, ",")
+    }
+    "<no-target>"
+}
+
+priv fn rule_signature(scope_name: str, r: RuleStmt) -> str {
+    let rid = r.id.clone()
+    let eff = effect_name(r.effect)
+    let trial = if r.is_trial { "trial:" } else { "" }
+    let sticky = if r.is_sticky { "sticky:" } else { "" }
+    let notify_s = if r.notify { "notify:" } else { "" }
+    let bc = r.clauses.because ?? ""
+    let rel = r.relaxes ?? (r.clauses.relaxes ?? "")
+    let exp = r.clauses.expires ?? ""
+    "$scope_name|$trial$sticky$notify_s$eff|$rid|${r.action.pattern}|$rel|$exp|$bc"
+}
+
+priv fn collect_rule_signatures(compiled: CompiledPolicy) -> Vec<str> {
+    let out: Vec<str> = []
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let .Some(decls) = compiled_get_decls(compiled, sname) else { continue }
+        for di in 0..decls.len() {
+            for ji in 0..decls[di].stmts.len() {
+                if decls[di].stmts[ji] is .Rule(r) {
+                    out.push(rule_signature(sname, r))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn receipt_to_canonical_for_replay(r: StoreReceipt) -> CanonicalAction {
+    let stages: Vec<Stage> = []
+    for i in 0..r.target_stages.len() {
+        stages.push(resolve_stage_from_label(r.target_stages[i]))
+    }
+    let se = side_effects_from_str(r.side_effects) ?? .Unknown
+    CanonicalAction {
+        name: r.action_name.clone(),
+        ns: if r.ns != "" { r.ns.clone() } else { action_namespace_of(r.action_name) },
+        scope: ScopeRef { scope: r.scope.clone(), extra_scopes: r.extra_scopes.clone() },
+        actor: ActorInfo {
+            id: r.actor_id.clone(),
+            role: r.actor_role.clone(),
+            harness: r.harness.clone(),
+            provider: r.actor_provider.clone(),
+            model: r.actor_model.clone(),
+            tier: tier_from_str(r.actor_tier) ?? .Unknown,
+        },
+        target: r.target.clone(),
+        target_stages: stages,
+        stage: resolve_stage_from_label(r.effective_stage),
+        reversible: r.reversible,
+        side_effects: se,
+        normalized: true,
+        has_opaque_exec: false,
+    }
+}
+
+/// Deterministic offline replay (canonical spec §10):
+/// - Re-evaluates historical receipts against the proposed policy.
+/// - Reports `indeterminate` whenever zero historical receipts exist, a changed
+///   non-trial rule matches zero receipts, or a receipt contains redacted fields.
+/// - Computes a SHA-256 diffHash binding base commit, proposed commit, counts,
+///   transitions, and flipped receipt IDs.
+pub fn replay_policy(
+    base_compiled: CompiledPolicy,
+    proposed_compiled: CompiledPolicy,
+    receipts: [StoreReceipt],
+    opts: ReplayOptions,
+) -> BlastRadiusReport {
+    let t_keys: Vec<str> = []
+    let t_counts: Vec<u64> = []
+    let unchanged: u64 = 0
+    let ask_to_allow: u64 = 0
+    let forbid_to_allow: u64 = 0
+    let forbid_to_weaker: u64 = 0
+    let require_failed_to_weaker: u64 = 0
+    let allow_to_ask: u64 = 0
+    let allow_to_forbid: u64 = 0
+    let indeterminate: u64 = 0
+    let indet_reasons: Vec<str> = []
+    let relaxed_deltas: Vec<RelaxedDelta> = []
+    let samples: Vec<ReplaySample> = []
+    let flipped_ids: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    let wildcard_allow = false
+    for si in 0..proposed_compiled.scope_names.len() {
+        let sname = proposed_compiled.scope_names[si]
+        let .Some(decls) = compiled_get_decls(proposed_compiled, sname) else { continue }
+        for di in 0..decls.len() {
+            for ji in 0..decls[di].stmts.len() {
+                if decls[di].stmts[ji] is .Rule(r) {
+                    if !r.is_trial && (r.effect is .Allow) && r.action.pattern == "*" {
+                        wildcard_allow = true
+                    }
+                }
+            }
+        }
+    }
+
+    let irrev_flips: u64 = 0
+    for i in 0..receipts.len() {
+        let r = receipts[i]
+        if has_redacted_val(r.target) || has_redacted_val(r.facts) {
+            indeterminate += 1
+            if indet_reasons.len() < 10 {
+                indet_reasons.push("receipt ${r.receipt_id} contains redacted fields")
+            }
+        }
+        let canon = receipt_to_canonical_for_replay(r)
+        let dec = evaluate_action(proposed_compiled, canon, EvalOptions {
+            facts: r.facts.clone(),
+            cwd: "",
+            repo_root: "",
+            now_iso: opts.now_iso.clone(),
+            env_stage: .Some(resolve_stage_from_label(r.effective_stage)),
+            pinned_scopes: opts.pinned_scopes.clone(),
+            attestations: attestations_empty(),
+            leases: [],
+            ratchet_state: .Normal,
+            enforce_load_lint: false,
+            task_id: "",
+        })
+        let from_eff = r.effect.clone()
+        let to_eff = decision_effect_name(dec.effect)
+        inc_transition(mut t_keys, mut t_counts, "$from_eff->$to_eff")
+
+        for ri in 0..dec.relaxed_ask_ids.len() {
+            let rel_id = dec.relaxed_ask_ids[ri]
+            let allow_id = "unknown"
+            for mi in 0..dec.matched_rules.len() {
+                if dec.matched_rules[mi].effect == "allow" {
+                    allow_id = dec.matched_rules[mi].rule_id.clone()
+                    break
+                }
+            }
+            inc_relaxed_delta(mut relaxed_deltas, allow_id, rel_id)
+        }
+
+        if from_eff == to_eff {
+            unchanged += 1
+            continue
+        }
+        flipped_ids.push(r.receipt_id.clone())
+        if from_eff == "ask" && to_eff == "allow" { ask_to_allow += 1 }
+        if from_eff == "forbid" && to_eff == "allow" { forbid_to_allow += 1 }
+        if from_eff == "forbid" && effect_str_rank(to_eff) < effect_str_rank("forbid") {
+            forbid_to_weaker += 1
+        }
+        if from_eff == "require_failed" && effect_str_rank(to_eff) < effect_str_rank("require_failed") {
+            require_failed_to_weaker += 1
+        }
+        if from_eff == "allow" && to_eff == "ask" { allow_to_ask += 1 }
+        if from_eff == "allow" && to_eff == "forbid" { allow_to_forbid += 1 }
+        if to_eff == "allow" && !r.reversible { irrev_flips += 1 }
+
+        if samples.len() < opts.max_samples {
+            let flags: Vec<str> = []
+            if from_eff == "forbid" && to_eff != "forbid" { flags.push("forbid->$to_eff") }
+            if from_eff == "require_failed" && effect_str_rank(to_eff) < effect_str_rank("require_failed") {
+                flags.push("require_failed->$to_eff")
+            }
+            if from_eff == "ask" && to_eff == "allow" && !r.reversible {
+                flags.push("ask->allow-irreversible")
+            }
+            if dec.relaxed_ask_ids.len() > 0 {
+                flags.push("relaxed:${std.text.join(dec.relaxed_ask_ids, ",")}")
+            }
+            if wildcard_allow {
+                flags.push("wildcard-allow-rule")
+            }
+            samples.push(ReplaySample {
+                receipt_id: r.receipt_id.clone(),
+                action_name: r.action_name.clone(),
+                from_effect: from_eff,
+                to_effect: to_eff,
+                target_summary: target_summary_of(r.target),
+                risk_flags: flags,
+            })
+        }
+    }
+
+    // Zero historical receipts MUST report indeterminate, never zero risk (§10).
+    if receipts.len() == 0 {
+        indeterminate += 1
+        indet_reasons.push("zero matching historical receipts: unknown impact, not zero risk")
+        warnings.push("Zero matching historical receipts: impact is indeterminate, not zero risk.")
+    } else {
+        // Also report indeterminate for any changed non-trial rule with zero matching receipts.
+        let base_sigs = collect_rule_signatures(base_compiled)
+        let unmatched_changed: u64 = 0
+        for si in 0..proposed_compiled.scope_names.len() {
+            let sname = proposed_compiled.scope_names[si]
+            let .Some(decls) = compiled_get_decls(proposed_compiled, sname) else { continue }
+            for di in 0..decls.len() {
+                for ji in 0..decls[di].stmts.len() {
+                    if decls[di].stmts[ji] is .Rule(r) {
+                        if r.is_trial { continue }
+                        let sig = rule_signature(sname, r)
+                        if str_vec_contains(base_sigs.view_of(), sig) { continue }
+                        let matched_any = false
+                        for ri in 0..receipts.len() {
+                            if receipts[ri].scope == sname || sname == "global" {
+                                if matches_action_pattern(r.action, receipts[ri].action_name, receipts[ri].target) {
+                                    matched_any = true
+                                    break
+                                }
+                            }
+                        }
+                        if !matched_any {
+                            indeterminate += 1
+                            unmatched_changed += 1
+                            if indet_reasons.len() < 10 {
+                                indet_reasons.push("changed rule ${r.action.pattern} in scope $sname matched zero historical receipts")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if unmatched_changed > 0 {
+            warnings.push("$unmatched_changed changed rule(s) matched zero historical receipts: impact is indeterminate.")
+        }
+    }
+
+    if forbid_to_weaker > 0 {
+        warnings.push("$forbid_to_weaker forbid evaluation(s) would weaken or allow — blocked pending review.")
+    }
+    if require_failed_to_weaker > 0 {
+        warnings.push("$require_failed_to_weaker require_failed receipt(s) would weaken — blocked pending review.")
+    }
+    if wildcard_allow {
+        warnings.push("Proposed policy contains a wildcard `allow *` rule.")
+    }
+    if irrev_flips > 0 {
+        warnings.push("$irrev_flips irreversible action(s) would flip to allow.")
+    }
+
+    // Compute SHA-256 diffHash.
+    let h_buf = std.bytes.Bytes.new()
+    h_buf.push_str("baseCommit=${base_compiled.policy_commit}\n")
+    h_buf.push_str("proposedCommit=${proposed_compiled.policy_commit}\n")
+    h_buf.push_str("totalReceipts=${receipts.len()}\n")
+    h_buf.push_str("indeterminate=$indeterminate\n")
+    let keys_copy = t_keys.clone()
+    let sorted_keys = sort_dedup_strs(mut keys_copy)
+    for ki in 0..sorted_keys.len() {
+        let sk = sorted_keys[ki]
+        for j in 0..t_keys.len() {
+            if t_keys[j] == sk {
+                h_buf.push_str("$sk=${t_counts[j]}\n")
+                break
+            }
+        }
+    }
+    flipped_ids.sort()
+    for fi in 0..flipped_ids.len() {
+        h_buf.push_str("${flipped_ids[fi]}\n")
+    }
+    let diff_hash = bytes_to_hex(std.crypto.sha256(h_buf.view_of()), 64)
+
+    BlastRadiusReport {
+        base_commit: base_compiled.policy_commit.clone(),
+        proposed_commit: proposed_compiled.policy_commit.clone(),
+        total_receipts: receipts.len(),
+        unchanged,
+        transition_keys: t_keys,
+        transition_counts: t_counts,
+        ask_to_allow,
+        forbid_to_allow,
+        forbid_to_weaker,
+        require_failed_to_weaker,
+        allow_to_ask,
+        allow_to_forbid,
+        indeterminate,
+        indeterminate_reasons: indet_reasons,
+        relaxed_deltas,
+        blocked_by_forbid_increase: forbid_to_weaker > 0 || require_failed_to_weaker > 0,
+        warnings,
+        samples,
+        diff_hash,
+    }
+}
+
+pub fn blast_radius_report_to_val(r: BlastRadiusReport) -> Val {
+    let b = ObjBuilder.new()
+    b.set_str("baseCommit", r.base_commit)
+    b.set_str("proposedCommit", r.proposed_commit)
+    b.set_u64("totalReceipts", r.total_receipts)
+    b.set_u64("unchanged", r.unchanged)
+    let tb = ObjBuilder.new()
+    for i in 0..r.transition_keys.len() {
+        tb.set_u64(r.transition_keys[i], r.transition_counts[i])
+    }
+    b.set("transitions", tb.build())
+    b.set_u64("askToAllow", r.ask_to_allow)
+    b.set_u64("forbidToAllow", r.forbid_to_allow)
+    b.set_u64("forbidToWeaker", r.forbid_to_weaker)
+    b.set_u64("requireFailedToWeaker", r.require_failed_to_weaker)
+    b.set_u64("allowToAsk", r.allow_to_ask)
+    b.set_u64("allowToForbid", r.allow_to_forbid)
+    b.set_u64("indeterminate", r.indeterminate)
+    b.set("indeterminateReasons", val_list_from_strs(r.indeterminate_reasons.view_of()))
+    let rd_list: Vec<Val> = []
+    for i in 0..r.relaxed_deltas.len() {
+        let rb = ObjBuilder.new()
+        rb.set_str("ruleId", r.relaxed_deltas[i].rule_id)
+        rb.set_str("relaxes", r.relaxed_deltas[i].relaxes)
+        rb.set_u64("count", r.relaxed_deltas[i].count)
+        rd_list.push(rb.build())
+    }
+    b.set("relaxedDeltas", .List { items: rd_list })
+    b.set_bool("blockedByForbidIncrease", r.blocked_by_forbid_increase)
+    b.set("warnings", val_list_from_strs(r.warnings.view_of()))
+    let s_list: Vec<Val> = []
+    for i in 0..r.samples.len() {
+        let sm = r.samples[i]
+        let sb = ObjBuilder.new()
+        sb.set_str("receiptId", sm.receipt_id)
+        sb.set_str("actionName", sm.action_name)
+        sb.set_str("fromEffect", sm.from_effect)
+        sb.set_str("toEffect", sm.to_effect)
+        sb.set_str("targetSummary", sm.target_summary)
+        sb.set("riskFlags", val_list_from_strs(sm.risk_flags.view_of()))
+        s_list.push(sb.build())
+    }
+    b.set("samples", .List { items: s_list })
+    b.set_str("diffHash", r.diff_hash)
+    b.build()
+}
+

@@ -1,0 +1,51 @@
+{
+  "cwd": "/tmp/pact-audit",
+  "repoRoot": "/tmp/pact-audit",
+  "cases": [
+    {
+      "name": "allows read-only fs.read",
+      "action": "fs.read",
+      "scope": "pack:role:strict-audit",
+      "raw": { "path": "README.md" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows read-only git.log",
+      "action": "git.log",
+      "scope": "pack:role:strict-audit",
+      "raw": { "repo": "/tmp/pact-audit" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids fs.delete",
+      "action": "fs.delete",
+      "scope": "pack:role:strict-audit",
+      "raw": { "path": "README.md" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before fs.write",
+      "action": "fs.write",
+      "scope": "pack:role:strict-audit",
+      "raw": { "path": "README.md" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before shell.exec",
+      "action": "shell.exec",
+      "scope": "pack:role:strict-audit",
+      "raw": { "cmd": "ls -la" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "reports deep-pair autonomy",
+      "kind": "context",
+      "scope": "pack:role:strict-audit",
+      "surface": "review",
+      "expect": {
+        "autonomy": "deep-pair",
+        "facts": { "role.profile": "strict-audit" }
+      }
+    }
+  ]
+}

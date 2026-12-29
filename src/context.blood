@@ -1,0 +1,218 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Context push (facts + prefs within byte budgets, with pin quarantine)
+// ---------------------------------------------------------------------------
+
+pub struct ContextAtom {
+    pub kind: str
+    pub key: str
+    pub scope: str
+    pub value: Val
+}
+
+pub struct ContextPacket {
+    pub policy_commit: str
+    pub effective_autonomy: AutonomyLevel
+    pub facts: Vec<ContextAtom>
+    pub prefs: Vec<ContextAtom>
+    pub active_gate_summary: str
+    pub fact_bytes: u64
+    pub pref_bytes: u64
+    pub context_bytes: u64
+    pub omitted_atoms: u64
+}
+
+pub struct ContextRequest {
+    pub surface: str
+    pub action_hint: str
+    pub facts: Val
+    pub fact_byte_budget: u64
+    pub pref_byte_budget: u64
+}
+
+priv fn atom_byte_size(key: str, value: Val) -> u64 {
+    let j = val_to_json(value)
+    key.len() + 1 + j.len() + 1
+}
+
+priv fn upsert_context_atom(mut keys: Vec<str>, mut atoms: Vec<ContextAtom>, move atom: ContextAtom) {
+    let key = atom.key.clone()
+    for k in 0..keys.len() {
+        if keys[k] == key {
+            let _ = std.mem.replace(mut atoms[k], move atom)
+            return
+        }
+    }
+    keys.push(key)
+    atoms.push(move atom)
+}
+
+pub fn build_context_packet(
+    compiled: CompiledPolicy,
+    scope_ref: ScopeRef,
+    req: ContextRequest,
+    now_iso: str,
+) -> ContextPacket {
+    build_context_packet_with_pins(compiled, scope_ref, req, now_iso, .None)
+}
+
+pub fn build_context_packet_with_pins(
+    compiled: CompiledPolicy,
+    scope_ref: ScopeRef,
+    req: ContextRequest,
+    now_iso: str,
+    pinned_scopes: Option<Vec<str>>,
+) -> ContextPacket {
+    let chain = resolve_scope_chain(compiled, scope_ref)
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+
+    // Most-cautious-wins fallback across scope chain.
+    let autonomy: AutonomyLevel = .CheckIn
+    for i in 0..stmts.autonomies.len() {
+        let a = stmts.autonomies[i].stmt
+        if a.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        autonomy = autonomy_join(autonomy, a.level)
+    }
+
+    let fb = ObjBuilder.new()
+    match req.facts {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() { fb.set(keys[i], vals[i].clone()) }
+        }
+        _ => ()
+    }
+    fb.set_str("surface", req.surface)
+    let csr = compile_scope_sets_and_records(stmts, now_iso, pinned_scopes, true)
+    let ctx = EvalCtx {
+        canonical: CanonicalAction {
+            name: req.action_hint.clone(),
+            ns: action_namespace_of(req.action_hint),
+            scope: ScopeRef { scope: scope_ref.scope.clone(), extra_scopes: scope_ref.extra_scopes.clone() },
+            actor: actor_default(),
+            target: val_obj_empty(),
+            target_stages: [],
+            stage: .Prod,
+            reversible: false,
+            side_effects: .Unknown,
+            normalized: false,
+            has_opaque_exec: false,
+        },
+        facts: fb.build(),
+        sets: csr.sets_obj,
+        records: csr.records_obj,
+        cwd: "",
+        repo_root: "",
+        now_iso: now_iso.clone(),
+        eff_stage: .Prod,
+        eff_tier: .Unknown,
+    }
+
+    // Facts flow down only; unpinned scopes are quarantined!
+    let fact_map_keys: Vec<str> = []
+    let fact_map_atoms: Vec<ContextAtom> = []
+    for i in 0..stmts.facts.len() {
+        let sf = stmts.facts[i]
+        let f = sf.stmt
+        if !is_scope_pinned(sf.scope, pinned_scopes) { continue }
+        if is_reserved_fact_key(f.key) { continue }
+        if str_vec_contains(fact_map_keys.view_of(), f.key) { continue }
+        if f.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        if f.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if f.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        let atom = ContextAtom { kind: "fact", key: f.key.clone(), scope: sf.scope.clone(), value: f.value.clone() }
+        fact_map_keys.push(f.key.clone())
+        fact_map_atoms.push(move atom)
+    }
+
+    // Prefs stay narrowest-wins within pinned scopes only (unpinned quarantined).
+    let pref_map_keys: Vec<str> = []
+    let pref_map_atoms: Vec<ContextAtom> = []
+    for i in 0..stmts.prefs.len() {
+        let sp = stmts.prefs[i]
+        let pf = sp.stmt
+        if !is_scope_pinned(sp.scope, pinned_scopes) { continue }
+        if pf.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        if pf.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if pf.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        let atom = ContextAtom { kind: "pref", key: pf.key.clone(), scope: sp.scope.clone(), value: .Str(pf.value.clone()) }
+        upsert_context_atom(mut pref_map_keys, mut pref_map_atoms, move atom)
+    }
+
+    let facts_out: Vec<ContextAtom> = []
+    let prefs_out: Vec<ContextAtom> = []
+    let fact_bytes: u64 = 0
+    let pref_bytes: u64 = 0
+    let omitted: u64 = 0
+
+    for atom in move fact_map_atoms {
+        let sz = atom_byte_size(atom.key, atom.value)
+        if fact_bytes + sz > req.fact_byte_budget {
+            omitted += 1
+        } else {
+            fact_bytes += sz
+            facts_out.push(atom)
+        }
+    }
+    for atom in move pref_map_atoms {
+        let sz = atom_byte_size(atom.key, atom.value)
+        if pref_bytes + sz > req.pref_byte_budget {
+            omitted += 1
+        } else {
+            pref_bytes += sz
+            prefs_out.push(atom)
+        }
+    }
+
+    let gate_lines: Vec<str> = []
+    for i in 0..stmts.rules.len() {
+        let r = stmts.rules[i].stmt
+        if r.is_trial || (r.effect is .Allow) { continue }
+        if r.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        let eff_up = to_upper_ascii(effect_name(r.effect))
+        let bc = r.clauses.because ?? ""
+        if bc != "" {
+            gate_lines.push("$eff_up ${r.action.pattern} $bc")
+        } else {
+            gate_lines.push("$eff_up ${r.action.pattern}")
+        }
+    }
+    for i in 0..stmts.reqs.len() {
+        let rq = stmts.reqs[i].stmt
+        if rq.is_trial { continue }
+        if rq.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        let rl = req_label(rq.requirement)
+        let pat = if rq.action is .Some(ap) { " ${ap.pattern}" } else { "" }
+        gate_lines.push("REQUIRE $rl$pat")
+    }
+
+    ContextPacket {
+        policy_commit: compiled.policy_commit.clone(),
+        effective_autonomy: autonomy,
+        facts: facts_out,
+        prefs: prefs_out,
+        active_gate_summary: std.text.join(gate_lines, "\n"),
+        fact_bytes,
+        pref_bytes,
+        context_bytes: fact_bytes + pref_bytes,
+        omitted_atoms: omitted,
+    }
+}

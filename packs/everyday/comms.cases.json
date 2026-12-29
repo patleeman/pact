@@ -1,0 +1,66 @@
+{
+  "policyFiles": ["../base/core.policy", "./comms.policy"],
+  "cwd": "/tmp/pact-everyday",
+  "repoRoot": "/tmp/pact-everyday",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-everyday",
+    "repo.secrets_dir": "/tmp/pact-everyday/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows reading messages",
+      "action": "comms.read",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "email", "thread_id": "t_1" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows drafting replies locally",
+      "action": "comms.draft",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "email", "recipients": ["alice@example.org"] },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before sending messages",
+      "action": "comms.send",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "email", "recipients": ["alice@example.org"], "has_attachments": false },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before publishing posts",
+      "action": "comms.post",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "forum", "has_attachments": false },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before deleting messages",
+      "action": "comms.delete",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "email", "thread_id": "t_1" },
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "forbids sending attachments to public destinations",
+      "action": "comms.send",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "chat", "is_public": true, "has_attachments": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids posting attachments publicly by default",
+      "action": "comms.post",
+      "scope": "pack:everyday:comms",
+      "raw": { "channel": "forum", "has_attachments": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "inherits core self-protection forbid",
+      "action": "pact.promote",
+      "scope": "pack:everyday:comms",
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

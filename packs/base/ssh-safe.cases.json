@@ -1,0 +1,74 @@
+{
+  "cases": [
+    {
+      "name": "forbids ssh -o ProxyCommand",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh -o ProxyCommand='nc %h %p' user@host uptime" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids ssh -o ProxyJump",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh -o ProxyJump=bastion user@internal whoami" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids ssh -J jump host",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh -J bastion user@internal ls" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids ssh -L local port forward",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh -L 8080:localhost:5432 user@db" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids ssh -R remote port forward",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh -R 9000:localhost:3000 user@host" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks rather than forbids plain ssh command",
+      "action": "ssh.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "ssh user@build-host uptime" },
+      "expect": { "effect": "ask", "allowExecution": false, "posture": "ask" }
+    },
+    {
+      "name": "forbids timeout-wrapped ssh with ProxyCommand via shell.exec",
+      "action": "shell.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "timeout 15 ssh -o ProxyCommand='nc %h %p' user@host uptime" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids env/nohup-wrapped ssh port forward via shell.exec",
+      "action": "shell.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "env FOO=1 nohup ssh -L 8080:localhost:80 user@host" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids ssh ProxyCommand smuggled behind pipe",
+      "action": "shell.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "echo hi | ssh -o ProxyCommand='nc %h %p' user@host" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks on nice-wrapped plain ssh via shell.exec",
+      "action": "shell.exec",
+      "scope": "pack:base:ssh-safe",
+      "raw": { "cmd": "nice -n 5 ssh user@build-host uptime" },
+      "expect": { "effect": "ask", "allowExecution": false, "posture": "ask" }
+    }
+  ]
+}

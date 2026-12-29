@@ -1,0 +1,42 @@
+# Advisory / trial-first orchestrator handoff hygiene pack (zero forbids).
+# Collects non-binding trial telemetry before promoting any rule to hard enforcement.
+# Origin: distilled from common orchestrator delegation hygiene patterns.
+scope "pack:role:orchestrator-handoff" {
+  autonomy check-in
+    from pack:role
+
+  allow agent.fork
+    because "Clean subagent delegations proceed while trial rules collect telemetry."
+    from pack:role
+
+  trial ask agent.fork
+    when target.trigger == "human" and target.has_user_ref == false
+    until 2027-02-01
+    because "Human-triggered delegation is missing a verbatim user-message reference; pass triggerEntryIds or ledger/user_message refs instead of paraphrasing."
+    from pack:role
+
+  trial ask agent.fork
+    when target.prompt_words > 250
+    until 2027-02-01
+    because "Delegation prompt exceeds 250 words; pass outcomes, constraints, refs, and verification checks instead of long guessed specs."
+    from pack:role
+
+  trial ask agent.fork
+    when target.has_code_block == true
+    until 2027-02-01
+    because "Delegation prompt contains a fenced code block; cite files or pages and let the child agent read the code directly."
+    from pack:role
+
+  trial ask agent.fork
+    when target.has_regex == true
+    until 2027-02-01
+    because "Delegation prompt contains an inline regex; describe the matching behavior and let the child agent design and test the pattern."
+    from pack:role
+
+  fact role.profile = "orchestrator-handoff"
+    from pack:role
+
+  pref handoff.style = "Delegate outcomes, constraints, refs, and verification checks. Cite files and verbatim user messages instead of long guessed specs, code blocks, or regexes."
+    when surface == "chat" or action == "agent.fork"
+    from pack:role
+}

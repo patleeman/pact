@@ -1,0 +1,22 @@
+# Pact
+
+> A local trust contract and portable rulebook for AI agents — hard stops for irreversible actions, tree-SHA bound test checks, named groups (`set`/`record`), and standards/taste rules (`pref`/`fact`) — powered by **Blood Pact**, a standalone native Blood (`v0.0.25+`) Pact v1 engine (`blood-pact` CLI): 27 bundled packs, 12/12 cross-engine conformance, bounded `pkg/verify` proof (+5 mutants), ~10 µs/eval, ~2 MB binary.
+> Site: https://patleeman.github.io/pact/ | Repo: https://github.com/patleeman/pact
+
+## Agent routing (load only what you need)
+
+- Onboard a human (introduce as **Pact**), mine sessions, or draft first policies: [SKILL.md](SKILL.md)
+- Exact DSL grammar, 14 namespaces, lint codes, CLI flags, exit codes, JSON shapes, hook mapping, gotchas: [docs/agent-reference.md](docs/agent-reference.md)
+- Contribute code, build, or run repo verification gates: [AGENTS.md](https://github.com/patleeman/pact/blob/main/AGENTS.md)
+- Cross-engine conformance fixture schema (`[01]..[11]`, 12 total): [conformance/v1/README.md](https://github.com/patleeman/pact/blob/main/conformance/v1/README.md)
+- Starter pack index (27 tested packs + 1 overlay template): [packs/catalog.yaml](https://github.com/patleeman/pact/blob/main/packs/catalog.yaml)
+
+## Human guides (plain English, low technical density)
+
+- Overview & 2-minute agent handoff: [README.md](https://github.com/patleeman/pact/blob/main/README.md)
+- Why Pact vs `CLAUDE.md`, sandboxes & approval dialogs: [docs/why-blood-pact.md](docs/why-blood-pact.md)
+- Human quickstart & postures: [docs/quickstart.md](docs/quickstart.md)
+- Five-minute delegation ladder for first-time delegators (four stages, proof gates, recovering from misses): [docs/how-to-delegate.md](docs/how-to-delegate.md)
+- Concepts behind rules, sets, records, scopes & packs: [docs/language-and-packs.md](docs/language-and-packs.md)
+- Receipts, rep-driven unbolting, leases, ratchet, stale/drift checks, spot-check sampling, replay: [docs/trust-and-unbolting.md](docs/trust-and-unbolting.md)
+- `pkg/verify` proof scope, 5 mutants, `MemFs`, proof boundaries: [docs/formal-verification.md](docs/formal-verification.md)

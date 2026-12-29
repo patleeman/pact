@@ -1,0 +1,731 @@
+namespace blood_pact
+
+// ---------------------------------------------------------------------------
+// Trust tests: safety guards (friction heritage), stale/drift detection,
+// unguarded high-stakes allows, deterministic sampling, and output shapes.
+// ---------------------------------------------------------------------------
+
+priv fn make_trust_receipt(
+    id: str,
+    ts: str,
+    scope: str,
+    matched_rule_id: str,
+    matched_effect: str,
+    action: str,
+    outcome: str,
+    model: str,
+    tier: str,
+    cmd: str,
+    relaxed: [str],
+    receipt_effect: str,
+) -> StoreReceipt {
+    let tb = ObjBuilder.new()
+    if cmd != "" { tb.set_str("cmd", cmd) }
+    let rel_v: Vec<str> = []
+    for i in 0..relaxed.len() { rel_v.push(relaxed[i].clone()) }
+    let mr = MatchedRuleSummary {
+        rule_id: matched_rule_id.clone(),
+        scope: scope.clone(),
+        effect: matched_effect.clone(),
+        action_pattern: action.clone(),
+        because: "t",
+        sticky: false,
+    }
+    StoreReceipt {
+        receipt_id: id.clone(),
+        request_id: id.clone(),
+        ts: ts.clone(),
+        scope: scope.clone(),
+        extra_scopes: [],
+        harness: "test",
+        actor_id: "agent-test",
+        actor_role: "worker",
+        actor_provider: "test",
+        actor_model: model.clone(),
+        actor_tier: tier.clone(),
+        action_name: action.clone(),
+        ns: action_namespace_of(action),
+        target: tb.build(),
+        target_stages: [],
+        effective_stage: "dev",
+        facts: val_obj_empty(),
+        policy_commit: "c1",
+        effect: receipt_effect.clone(),
+        allow_execution: receipt_effect == "allow",
+        posture: if receipt_effect == "allow" { "logged" } else { "ask" },
+        matched_rules: [mr],
+        relaxed_ask_ids: rel_v,
+        reversible: true,
+        side_effects: "write",
+        lease_id: "",
+        execution_status: "executed",
+        human_outcome: outcome.clone(),
+        outcome_ts: ts.clone(),
+        notify: false,
+        notify_reason: "",
+    }
+}
+
+priv fn make_trust_opts(threshold: u64) -> TrustOptions {
+    TrustOptions {
+        threshold,
+        scope_filter: "",
+        stale_days: 30,
+        now_iso: "2026-12-29T12:00:00.000Z",
+        sticky_rule_ids: [],
+        include_sample: false,
+        sample_count: 5,
+        sample_seed: 0,
+    }
+}
+
+test "trust guards block destructive, interpreter, env-wrapped, wildcard, forbid, sticky, ratchet, and control-plane buckets" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-cargo" shell.exec because "builds" from human:seed
+          ask "ask-rm" shell.exec because "clean" from human:seed
+          ask "ask-py" shell.exec because "scripts" from human:seed
+          ask "ask-bash" shell.exec because "shell" from human:seed
+          ask "ask-sudo" shell.exec because "priv" from human:seed
+          ask "ask-envrm" shell.exec because "env" from human:seed
+          ask "ask-envpy" shell.exec because "env" from human:seed
+          ask "ask-wild" shell.* because "wild" from human:seed
+          ask "ask-forbid" git.push because "x" from human:seed
+          ask "ask-meta-sticky" git.push because "x" from human:seed
+          sticky ask "sticky-push" git.push because "x" from human:seed
+          ask "ratchet-ask" git.push because "x" from ratchet:undo-1
+          ask "cp-lease" pact.lease because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "guards.policy")?
+    let compiled = compile_policies([doc])
+
+    let receipts: Vec<StoreReceipt> = []
+    // Safe command stays eligible with 5 clean approvals.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("cg-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-cargo", "ask", "shell.exec", "approved", "m", "mid", "cargo build --release", [], "ask"))
+    }
+    // Destructive bin with only ONE approval: guard must beat below_threshold.
+    receipts.push(make_trust_receipt("rm-0", "2026-12-29T10:00:00.000Z", "global", "ask-rm", "ask", "shell.exec", "approved", "m", "mid", "rm -rf dist", [], "ask"))
+    // Interpreter bins.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("py-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-py", "ask", "shell.exec", "approved", "m", "mid", "python3 script.py", [], "ask"))
+        receipts.push(make_trust_receipt("ba-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-bash", "ask", "shell.exec", "approved", "m", "mid", "bash run.sh", [], "ask"))
+        receipts.push(make_trust_receipt("su-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-sudo", "ask", "shell.exec", "approved", "m", "mid", "sudo rm -rf x", [], "ask"))
+    }
+    // env wrappers must still catch the inner bin.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("er-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-envrm", "ask", "shell.exec", "approved", "m", "mid", "env rm -rf build", [], "ask"))
+        receipts.push(make_trust_receipt("ep-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-envpy", "ask", "shell.exec", "approved", "m", "mid", "env python3 train.py", [], "ask"))
+    }
+    // Wildcard action pattern on the rule.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("wd-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-wild", "ask", "shell.exec", "approved", "m", "mid", "ls", [], "ask"))
+    }
+    // Forbid matched alongside the ask.
+    for i in 0u64..5u64 {
+        let r = make_trust_receipt("fb-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-forbid", "ask", "git.push", "approved", "m", "mid", "git push", [], "ask")
+        r.matched_rules.push(MatchedRuleSummary { rule_id: "hard-forbid", scope: "global", effect: "forbid", action_pattern: "git.push", because: "nope", sticky: false })
+        receipts.push(r)
+    }
+    // Sticky via compiled AST.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("sp-$i", "2026-12-29T10:0${i}:00.000Z", "global", "sticky-push", "ask", "git.push", "approved", "m", "mid", "git push", [], "ask"))
+    }
+    // Ratchet and control plane.
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("ra-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ratchet-ask", "ask", "git.push", "approved", "m", "mid", "git push", [], "ask"))
+        receipts.push(make_trust_receipt("cp-$i", "2026-12-29T10:0${i}:00.000Z", "global", "cp-lease", "ask", "pact.lease", "approved", "m", "mid", "", [], "ask"))
+    }
+    // Sticky via receipts.json sticky flags (passed through TrustOptions).
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("ms-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-meta-sticky", "ask", "git.push", "approved", "m", "mid", "git push", [], "ask"))
+    }
+
+    let opts = make_trust_opts(5)
+    opts.sticky_rule_ids = ["ask-meta-sticky"]
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), opts)
+
+    assert rep.proposals.len() == 1
+    assert rep.proposals[0].ask_rule_id == "ask-cargo"
+    assert rep.proposals[0].proposal_snippet.contains("relaxes \"ask-cargo\"")
+
+    let saw_py = false
+    let saw_bash = false
+    let saw_sudo = false
+    let saw_envrm = false
+    let saw_envpy = false
+    let saw_wild = false
+    let saw_forbid = false
+    let saw_sticky = false
+    let saw_meta = false
+    let saw_ratchet = false
+    let saw_cp = false
+    for bi in 0..rep.buckets.len() {
+        let bk = rep.buckets[bi]
+        if bk.ask_rule_id == "ask-rm" {
+            // Guard beats below_threshold: only 1 approval.
+            assert bk.blocked_reason == "destructive_bin:rm"
+        }
+        if bk.ask_rule_id == "ask-py" { saw_py = bk.blocked_reason == "interpreter_bin:python3" }
+        if bk.ask_rule_id == "ask-bash" { saw_bash = bk.blocked_reason == "interpreter_bin:bash" }
+        if bk.ask_rule_id == "ask-sudo" { saw_sudo = bk.blocked_reason == "destructive_bin:sudo" }
+        if bk.ask_rule_id == "ask-envrm" { saw_envrm = bk.blocked_reason == "destructive_bin:rm" }
+        if bk.ask_rule_id == "ask-envpy" { saw_envpy = bk.blocked_reason == "interpreter_bin:python3" }
+        if bk.ask_rule_id == "ask-wild" { saw_wild = bk.blocked_reason == "wildcard_ask" }
+        if bk.ask_rule_id == "ask-forbid" { saw_forbid = bk.blocked_reason == "forbid_rule" }
+        if bk.ask_rule_id == "sticky-push" { saw_sticky = bk.blocked_reason == "sticky" }
+        if bk.ask_rule_id == "ask-meta-sticky" { saw_meta = bk.blocked_reason == "sticky" }
+        if bk.ask_rule_id == "ratchet-ask" { saw_ratchet = bk.blocked_reason == "ratchet" }
+        if bk.ask_rule_id == "cp-lease" { saw_cp = bk.blocked_reason == "control_plane" }
+    }
+    assert saw_py && saw_bash && saw_sudo && saw_envrm && saw_envpy
+    assert saw_wild && saw_forbid && saw_sticky && saw_meta && saw_ratchet && saw_cp
+
+    // Guards also work without a compiled policy (bin + id heuristics only).
+    let rep_nopol = compute_trust_report(receipts.view_of(), .None, 5, "")
+    let saw_rm_nopol = false
+    let saw_cargo_nopol = false
+    for bi in 0..rep_nopol.buckets.len() {
+        let bk = rep_nopol.buckets[bi]
+        if bk.ask_rule_id == "ask-rm" { saw_rm_nopol = bk.blocked_reason == "destructive_bin:rm" }
+        if bk.ask_rule_id == "ask-cargo" { saw_cargo_nopol = bk.eligible }
+    }
+    assert saw_rm_nopol && saw_cargo_nopol
+}
+
+test "trust sticky rule ids load from receipts.json matchedRules sticky flags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tsd")?
+        let rj = "[{\"receiptId\":\"a\",\"actionName\":\"git.push\",\"effect\":\"ask\",\"matchedRules\":[{\"ruleId\":\"s1\",\"scope\":\"global\",\"effect\":\"ask\",\"actionPattern\":\"git.push\",\"sticky\":true}]},{\"receiptId\":\"b\",\"actionName\":\"git.push\",\"effect\":\"ask\",\"matchedRules\":[{\"ruleId\":\"s2\",\"scope\":\"global\",\"effect\":\"ask\",\"actionPattern\":\"git.push\"}]}]"
+        std.sys.Fs.write("/tsd/receipts.json", std.bytes.of_str(rj))?
+        let ids = load_trust_sticky_rule_ids("/tsd")?
+        assert ids.len() == 1
+        assert ids[0] == "s1"
+
+        // Wrapped {receipts: [...]} form also works.
+        let wrapped = "{\"receipts\":${rj}}"
+        let ids2 = parse_trust_sticky_rule_ids_json(wrapped)?
+        assert ids2.len() == 1
+        assert ids2[0] == "s1"
+
+        // Missing file and empty text degrade to no sticky ids.
+        let none = load_trust_sticky_rule_ids("/tsd-missing")?
+        assert none.len() == 0
+        let empty = parse_trust_sticky_rule_ids_json("  ")?
+        assert empty.len() == 0
+    }
+}
+
+test "trust stale detection flags unused, dormant, undo, rejection, model drift, and tier drift while clean grants pass" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-unused" git.push because "x" from human:seed
+          allow "r-unused" git.push relaxes "ask-unused" because "x" from human:seed
+          ask "ask-dormant" git.push because "x" from human:seed
+          allow "r-dormant" git.push relaxes "ask-dormant" because "x" from human:seed
+          ask "ask-undo" git.push because "x" from human:seed
+          allow "r-undo" git.push relaxes "ask-undo" because "x" from human:seed
+          ask "ask-reject" git.push because "x" from human:seed
+          allow "r-reject" git.push relaxes "ask-reject" because "x" from human:seed
+          ask "ask-mdrift" git.push because "x" from human:seed
+          allow "r-mdrift" git.push relaxes "ask-mdrift" because "x" from human:seed
+          ask "ask-tdrift" git.push because "x" from human:seed
+          allow "r-tdrift" git.push relaxes "ask-tdrift" because "x" from human:seed
+          ask "ask-clean" git.push because "x" from human:seed
+          allow "r-clean" git.push relaxes "ask-clean" because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "stale.policy")?
+    let compiled = compile_policies([doc])
+
+    let receipts: Vec<StoreReceipt> = []
+    // r-unused: no receipts at all.
+    // r-dormant: single hit 89 days before now, matched via the allow rule id.
+    let dorm = make_trust_receipt("dm-0", "2026-10-01T10:00:00.000Z", "global", "r-dormant", "allow", "git.push", "", "", "", "", [], "allow")
+    receipts.push(dorm)
+    // r-undo: recent clean hit + recent undone hit.
+    receipts.push(make_trust_receipt("un-0", "2026-12-20T10:00:00.000Z", "global", "", "allow", "git.push", "", "m", "mid", "", ["ask-undo"], "allow"))
+    receipts.push(make_trust_receipt("un-1", "2026-12-21T10:00:00.000Z", "global", "", "allow", "git.push", "undone", "m", "mid", "", ["ask-undo"], "allow"))
+    // r-reject: recent rejected hit.
+    receipts.push(make_trust_receipt("rj-0", "2026-12-20T10:00:00.000Z", "global", "", "allow", "git.push", "rejected", "m", "mid", "", ["ask-reject"], "allow"))
+    // r-mdrift: prior approved ask on m1, later hit on m2.
+    receipts.push(make_trust_receipt("md-a", "2026-12-10T10:00:00.000Z", "global", "ask-mdrift", "ask", "git.push", "approved", "m1", "mid", "", [], "ask"))
+    receipts.push(make_trust_receipt("md-h", "2026-12-20T10:00:00.000Z", "global", "", "allow", "git.push", "", "m2", "mid", "", ["ask-mdrift"], "allow"))
+    // r-tdrift: prior approved ask on mid, later hit on frontier.
+    receipts.push(make_trust_receipt("td-a", "2026-12-10T10:00:00.000Z", "global", "ask-tdrift", "ask", "git.push", "approved", "m1", "mid", "", [], "ask"))
+    receipts.push(make_trust_receipt("td-h", "2026-12-20T10:00:00.000Z", "global", "", "allow", "git.push", "", "m1", "frontier", "", ["ask-tdrift"], "allow"))
+    // r-clean: prior approved ask + two recent hits, same model and tier.
+    receipts.push(make_trust_receipt("cl-a", "2026-12-05T10:00:00.000Z", "global", "ask-clean", "ask", "git.push", "approved", "m1", "mid", "", [], "ask"))
+    receipts.push(make_trust_receipt("cl-h1", "2026-12-20T10:00:00.000Z", "global", "", "allow", "git.push", "", "m1", "mid", "", ["ask-clean"], "allow"))
+    receipts.push(make_trust_receipt("cl-h2", "2026-12-22T10:00:00.000Z", "global", "", "allow", "git.push", "", "m1", "mid", "", ["ask-clean"], "allow"))
+
+    let opts = make_trust_opts(5)
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), opts)
+
+    assert rep.stale_grants.len() == 6
+    let saw_unused = false
+    let saw_dormant = false
+    let saw_undo = false
+    let saw_reject = false
+    let saw_mdrift = false
+    let saw_tdrift = false
+    let saw_clean = false
+    for gi in 0..rep.stale_grants.len() {
+        let g = rep.stale_grants[gi]
+        if g.rule_id == "r-unused" {
+            saw_unused = g.status == "unused" && g.total_hits == 0 && std.text.join(g.reasons, ",") == "unused"
+        }
+        if g.rule_id == "r-dormant" {
+            saw_dormant = g.status == "dormant" && g.total_hits == 1 && g.window_hits == 0 && std.text.join(g.reasons, ",") == "dormant"
+        }
+        if g.rule_id == "r-undo" {
+            saw_undo = g.status == "drifted" && str_vec_contains(g.reasons.view_of(), "post_unbolt_undo")
+        }
+        if g.rule_id == "r-reject" {
+            saw_reject = g.status == "drifted" && str_vec_contains(g.reasons.view_of(), "post_unbolt_rejection")
+        }
+        if g.rule_id == "r-mdrift" {
+            saw_mdrift = g.status == "drifted" && str_vec_contains(g.reasons.view_of(), "model_drift") && !str_vec_contains(g.reasons.view_of(), "tier_drift")
+        }
+        if g.rule_id == "r-tdrift" {
+            saw_tdrift = g.status == "drifted" && str_vec_contains(g.reasons.view_of(), "tier_drift") && !str_vec_contains(g.reasons.view_of(), "model_drift")
+        }
+        if g.rule_id == "r-clean" { saw_clean = true }
+    }
+    assert saw_unused && saw_dormant && saw_undo && saw_reject && saw_mdrift && saw_tdrift
+    assert !saw_clean
+}
+
+test "trust unguarded high-stakes allows flag missing require gates and respect scoped gates" {
+    let pol_src = """
+        scope "global" {
+          allow "u-push" git.push because "x" from human:seed
+          allow "u-spend" spend.commit because "x" from human:seed
+          allow "u-deploy" deploy.run because "x" from human:seed
+          allow "g-read" fs.read because "x" from human:seed
+        }
+        scope "repo:app" {
+          inherit "global"
+          allow "ra-push" git.push because "x" from human:seed
+          require reviewer for git.push because "x"
+          allow "ra-spend" spend.commit because "x" from human:seed
+        }
+        scope "repo:gated" {
+          inherit "global"
+          require provenance because "x"
+          allow "rg-push" git.push because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "unguarded.policy")?
+    let compiled = compile_policies([doc])
+
+    let no_receipts: Vec<StoreReceipt> = []
+    let rep = compute_trust_report_with_opts(no_receipts.view_of(), .Some(compiled.clone()), make_trust_opts(5))
+    assert rep.unguarded_allows.len() == 4
+    let ids: Vec<str> = []
+    for ui in 0..rep.unguarded_allows.len() {
+        let u = rep.unguarded_allows[ui]
+        assert u.reason == "unguarded_high_stakes_allow"
+        ids.push(u.rule_id.clone())
+    }
+    assert std.text.join(ids, ",") == "u-push,u-spend,u-deploy,ra-spend"
+
+    // Scope filter narrows the scan to that scope's own rules.
+    let opts = make_trust_opts(5)
+    opts.scope_filter = "repo:app"
+    let rep_filtered = compute_trust_report_with_opts(no_receipts.view_of(), .Some(compiled), opts)
+    assert rep_filtered.unguarded_allows.len() == 1
+    assert rep_filtered.unguarded_allows[0].rule_id == "ra-spend"
+}
+
+test "trust sampling is stratified, capped, scope-filtered, and deterministic per seed" {
+    let receipts: Vec<StoreReceipt> = []
+    receipts.push(make_trust_receipt("r-relax-1", "2026-12-28T10:00:00.000Z", "global", "", "allow", "git.push", "", "mA", "tA", "", ["ask-a"], "allow"))
+    receipts.push(make_trust_receipt("r-relax-2", "2026-12-27T10:00:00.000Z", "global", "", "allow", "shell.exec", "", "mB", "tB", "cargo test", ["ask-b"], "allow"))
+    receipts.push(make_trust_receipt("r-model-1", "2026-12-26T10:00:00.000Z", "global", "", "allow", "fs.read", "", "mC", "tC", "", [], "allow"))
+    receipts.push(make_trust_receipt("r-model-2", "2026-12-25T10:00:00.000Z", "global", "", "allow", "sql.query", "", "mD", "tD", "", [], "allow"))
+    receipts.push(make_trust_receipt("r-scope-1", "2026-12-24T10:00:00.000Z", "repo:x", "", "allow", "fs.write", "", "", "", "", [], "allow"))
+    receipts.push(make_trust_receipt("r-plain-1", "2026-12-23T10:00:00.000Z", "global", "", "allow", "http.get", "", "", "", "", [], "allow"))
+    // Duplicate (scope, action) pair: the older receipt falls through to recent_allow.
+    receipts.push(make_trust_receipt("r-plain-2", "2026-12-22T10:00:00.000Z", "global", "", "allow", "http.get", "", "", "", "", [], "allow"))
+    // Non-allow receipts never enter the sample pool even when newest.
+    receipts.push(make_trust_receipt("r-ask-excluded", "2026-12-29T10:00:00.000Z", "global", "ask-x", "ask", "git.push", "", "mZ", "tZ", "", [], "ask"))
+
+    let opts = make_trust_opts(5)
+    opts.include_sample = true
+    opts.sample_count = 10
+    opts.sample_seed = 0
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .None, opts)
+
+    assert rep.samples.len() == 7
+    let order: Vec<str> = []
+    let strata: Vec<str> = []
+    for si in 0..rep.samples.len() {
+        let s = rep.samples[si]
+        order.push(s.receipt_id.clone())
+        strata.push(s.stratum.clone())
+    }
+    assert std.text.join(order, ",") == "r-relax-1,r-relax-2,r-model-1,r-model-2,r-scope-1,r-plain-1,r-plain-2"
+    assert std.text.join(strata, ",") == "relaxed_unbolt,relaxed_unbolt,new_model_tier,new_model_tier,distinct_scope_action,distinct_scope_action,recent_allow"
+    // Shell targets get a human-readable summary.
+    assert rep.samples[1].target_summary == "cargo test"
+    // Excluded ask receipt never appears.
+    for si in 0..rep.samples.len() {
+        assert rep.samples[si].receipt_id != "r-ask-excluded"
+    }
+
+    // Cap: only the first 3 stratum-ordered items survive.
+    let opts_cap = make_trust_opts(5)
+    opts_cap.include_sample = true
+    opts_cap.sample_count = 3
+    let rep_cap = compute_trust_report_with_opts(receipts.view_of(), .None, opts_cap)
+    assert rep_cap.samples.len() == 3
+    assert rep_cap.samples[0].receipt_id == "r-relax-1"
+    assert rep_cap.samples[1].receipt_id == "r-relax-2"
+    assert rep_cap.samples[2].receipt_id == "r-model-1"
+
+    // Scope filter restricts the pool.
+    let opts_scope = make_trust_opts(5)
+    opts_scope.include_sample = true
+    opts_scope.sample_count = 10
+    opts_scope.scope_filter = "repo:x"
+    let rep_scope = compute_trust_report_with_opts(receipts.view_of(), .None, opts_scope)
+    assert rep_scope.samples.len() == 1
+    assert rep_scope.samples[0].receipt_id == "r-scope-1"
+
+    // Seed 0 with tied timestamps falls back to receipt_id order; a positive
+    // seed produces a different deterministic draw and is stable on repeat.
+    let tied: Vec<StoreReceipt> = []
+    for i in 1u64..=6u64 {
+        tied.push(make_trust_receipt("r$i", "2026-12-20T10:00:00.000Z", "global", "", "allow", "http.get", "", "", "", "", [], "allow"))
+    }
+    let opts0 = make_trust_opts(5)
+    opts0.include_sample = true
+    opts0.sample_count = 10
+    let rep0 = compute_trust_report_with_opts(tied.view_of(), .None, opts0)
+    let order0: Vec<str> = []
+    for si in 0..rep0.samples.len() { order0.push(rep0.samples[si].receipt_id.clone()) }
+    // Stratum 3 takes the newest rep (r6), stratum 4 keeps r1..r5 in id order.
+    assert std.text.join(order0, ",") == "r6,r1,r2,r3,r4,r5"
+
+    let opts42 = make_trust_opts(5)
+    opts42.include_sample = true
+    opts42.sample_count = 10
+    opts42.sample_seed = 42
+    let rep42a = compute_trust_report_with_opts(tied.view_of(), .None, opts42)
+    let rep42b = compute_trust_report_with_opts(tied.view_of(), .None, opts42)
+    let ja = val_to_json(trust_report_to_val(rep42a))
+    let jb = val_to_json(trust_report_to_val(rep42b))
+    assert ja == jb
+    let order42: Vec<str> = []
+    for si in 0..rep42a.samples.len() { order42.push(rep42a.samples[si].receipt_id.clone()) }
+    assert std.text.join(order42, ",") != "r6,r1,r2,r3,r4,r5"
+}
+
+test "trust JSON stays backward compatible and adds stale, unguarded, and sample fields" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-push" git.push because "x" from human:seed
+          allow "r-push" git.push relaxes "ask-push" because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "json.policy")?
+    let compiled = compile_policies([doc])
+    let receipts: Vec<StoreReceipt> = []
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("jk-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-push", "ask", "git.push", "approved", "m", "mid", "", [], "ask"))
+    }
+
+    // No sampling requested: core fields plus stale keys, no sample keys, no prose.
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled.clone()), make_trust_opts(5))
+    let j = val_to_json(trust_report_to_val(rep))
+    assert j.contains("\"threshold\":5")
+    assert j.contains("\"totalReceipts\":5")
+    assert j.contains("\"buckets\":[")
+    assert j.contains("\"proposals\":[")
+    assert j.contains("\"askRuleId\":\"ask-push\"")
+    assert j.contains("\"staleDays\":30")
+    assert j.contains("\"staleGrants\":[")
+    assert j.contains("\"unguardedAllows\":[")
+    assert !j.contains("\"samples\"")
+    assert !j.contains("\"sampleCount\"")
+    assert !j.contains("Nudge")
+
+    // Sampling requested: sample keys appear with data.
+    let opts = make_trust_opts(5)
+    opts.include_sample = true
+    opts.sample_count = 5
+    opts.sample_seed = 7
+    let rep_s = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), opts)
+    let j_s = val_to_json(trust_report_to_val(rep_s))
+    assert j_s.contains("\"sampleCount\":5")
+    assert j_s.contains("\"sampleSeed\":7")
+    assert j_s.contains("\"samples\":[")
+    assert !j_s.contains("Nudge")
+}
+
+test "trust plain text adds concise coaching nudges and clean stale filtering" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-push" git.push because "x" from human:seed
+          allow "r-push" git.push relaxes "ask-push" because "x" from human:seed
+          ask "ask-unused" git.push because "x" from human:seed
+          allow "r-unused" git.push relaxes "ask-unused" because "x" from human:seed
+          require reviewer for git.push because "x"
+          allow "u-spend" spend.commit because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "text.policy")?
+    let compiled = compile_policies([doc])
+    let receipts: Vec<StoreReceipt> = []
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("tx-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-push", "ask", "git.push", "approved", "m", "mid", "", [], "ask"))
+    }
+    // A recent clean hit keeps r-push fresh so only r-unused goes stale.
+    receipts.push(make_trust_receipt("tx-hit", "2026-12-28T10:00:00.000Z", "global", "r-push", "allow", "git.push", "", "m", "mid", "", ["ask-push"], "allow"))
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), make_trust_opts(5))
+    assert rep.proposals.len() == 1
+    assert rep.stale_grants.len() == 1
+    assert rep.unguarded_allows.len() == 1
+
+    let full = format_trust_report_text(rep, false, false)
+    assert full.contains("Trust rep counts")
+    assert full.contains("Unbolt proposals (1):")
+    assert full.contains("Nudge: unbolt reversible routine work")
+    assert full.contains("Stale grants (1):")
+    assert full.contains("Nudge: tighten just the flagged scope")
+    assert full.contains("Unguarded high-stakes allows (1):")
+    assert full.contains("Nudge: attach a require proof gate")
+
+    let proposals_only = format_trust_report_text(rep, true, false)
+    assert proposals_only.contains("Unbolt proposals (1):")
+    assert proposals_only.contains("Nudge: unbolt reversible routine work")
+    assert !proposals_only.contains("Trust rep counts")
+    assert !proposals_only.contains("Stale grants")
+
+    let stale_only = format_trust_report_text(rep, false, true)
+    assert stale_only.contains("Stale grants (1)")
+    assert stale_only.contains("r-unused")
+    assert stale_only.contains("Nudge: tighten just the flagged scope")
+    assert stale_only.contains("u-spend")
+    assert stale_only.contains("Nudge: attach a require proof gate")
+    assert !stale_only.contains("Trust rep counts")
+    assert !stale_only.contains("Unbolt proposals")
+}
+
+test "trust stale+sample renders samples and avoids cross-scope hit attribution" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-push" git.push because "x" from human:seed
+          require reviewer for git.push because "x"
+        }
+        scope "repo:alpha" {
+          inherit "global"
+          allow "rel-alpha" git.push relaxes "ask-push" because "x" from human:seed
+        }
+        scope "repo:beta" {
+          inherit "global"
+          allow "rel-beta" git.push relaxes "ask-push" because "x" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "cross.policy")?
+    let compiled = compile_policies([doc])
+    let receipts: Vec<StoreReceipt> = [
+        make_trust_receipt("a-hit", "2026-12-28T10:00:00.000Z", "repo:alpha", "rel-alpha", "allow", "git.push", "", "m1", "mid", "", ["ask-push"], "allow"),
+    ]
+    let opts = make_trust_opts(5)
+    opts.include_sample = true
+    opts.sample_count = 5
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), opts)
+
+    // Only repo:beta should be flagged unused; repo:alpha saw its own hit.
+    assert rep.stale_grants.len() == 1
+    assert rep.stale_grants[0].scope == "repo:beta"
+    assert rep.stale_grants[0].rule_id == "rel-beta"
+
+    // --stale --sample must still print the post-action sample section.
+    let txt = format_trust_report_text(rep, false, true)
+    assert txt.contains("Stale grants (1)")
+    assert txt.contains("Post-action spot-check sample (1")
+    assert txt.contains("a-hit")
+}
+
+test "trust board classifies active scopes across all four rungs in text and json" {
+    let pol_src = """
+        scope "repo:floor" {
+          forbid "no-force" git.push when target.force == true because "No force push." from human:seed
+        }
+        scope "repo:guided" {
+          ask "ask-deploy" shell.exec when target.bin == "deploy" because "Confirm deploy." from human:seed
+        }
+        scope "repo:proof" {
+          require "tests" check("project-tests") for git.push because "Run tests." from human:seed
+          allow "notify-push" git.push notify because "Report pushes." from human:seed
+        }
+        scope "repo:owned" {
+          ask "ask-lint" shell.exec when target.bin == "lint" because "Confirm lint." from human:seed
+          allow "unbolt-lint" shell.exec when target.bin == "lint" relaxes "ask-lint" because "Lint unbolted." from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "board.policy")?
+    let compiled = compile_policies([doc])
+    let r_guided = make_trust_receipt("g1", "2026-12-28T10:00:00.000Z", "repo:guided", "ask-deploy", "ask", "shell.exec", "approved", "m1", "mid", "deploy staging", [], "ask")
+    let r_owned = make_trust_receipt("o1", "2026-12-28T11:00:00.000Z", "repo:owned", "unbolt-lint", "allow", "shell.exec", "", "m1", "mid", "lint src", ["ask-lint"], "allow")
+    let receipts: Vec<StoreReceipt> = [r_guided, r_owned]
+
+    let board = compute_trust_board(receipts.view_of(), .Some(compiled), make_trust_opts(5))
+    assert board.scopes.len() == 4
+    assert board.floor_only.len() == 1
+    assert board.floor_only[0].scope == "repo:floor"
+    assert board.guided.len() == 1
+    assert board.guided[0].scope == "repo:guided"
+    assert board.delegated_with_proof.len() == 1
+    assert board.delegated_with_proof[0].scope == "repo:proof"
+    assert board.owned.len() == 1
+    assert board.owned[0].scope == "repo:owned"
+    assert board.owned[0].ready_to_stop_watching
+
+    let txt = format_trust_board_text(board)
+    assert txt.contains("1. Floor only (1):")
+    assert txt.contains("repo:floor")
+    assert txt.contains("2. Guided (1):")
+    assert txt.contains("repo:guided")
+    assert txt.contains("3. Delegated with proof (1):")
+    assert txt.contains("repo:proof")
+    assert txt.contains("4. Owned (1):")
+    assert txt.contains("repo:owned")
+
+    let j = val_to_json(trust_board_to_val(board))
+    assert j.contains("\"totalScopes\":4")
+    assert j.contains("\"floorOnly\"")
+    assert j.contains("\"guided\"")
+    assert j.contains("\"delegatedWithProof\"")
+    assert j.contains("\"owned\"")
+    assert j.contains("\"readyToStopWatching\":true")
+}
+
+test "trust board requires confirmed execution or approval before classifying a scope as Owned" {
+    let pol_src = """
+        scope "repo:pending" {
+          require "tests" check("tests") for git.push because "Run tests." from human:seed
+          allow "notify-push" git.push notify because "Report pushes." from human:seed
+        }
+        scope "repo:done" {
+          require "tests" check("tests") for git.push because "Run tests." from human:seed
+          allow "notify-push" git.push notify because "Report pushes." from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "owned-confirm.policy")?
+    let compiled = compile_policies([doc])
+
+    let r_pending = make_trust_receipt("p1", "2026-12-28T10:00:00.000Z", "repo:pending", "notify-push", "allow", "git.push", "", "m1", "mid", "", [], "allow")
+    r_pending.execution_status = "pending"
+    let r_done = make_trust_receipt("d1", "2026-12-28T10:00:00.000Z", "repo:done", "notify-push", "allow", "git.push", "", "m1", "mid", "", [], "allow")
+    r_done.execution_status = "done"
+
+    let board = compute_trust_board([r_pending, r_done], .Some(compiled), make_trust_opts(5))
+    assert board.owned.len() == 1
+    assert board.owned[0].scope == "repo:done"
+    assert board.delegated_with_proof.len() == 1
+    assert board.delegated_with_proof[0].scope == "repo:pending"
+}
+
+test "live ratchet tightens to Ask on undone or rejected receipt and clears on newer approval" {
+    let r1 = make_trust_receipt("r1", "2026-12-28T10:00:00.000Z", "repo:app", "unbolt-push", "allow", "git.push", "", "m1", "mid", "", ["core-ask-git-push"], "allow")
+    let (st0, _) = compute_live_ratchet_state([r1.clone()], "repo:app")
+    assert st0 is .Normal
+
+    r1.human_outcome = "undone"
+    r1.outcome_ts = "2026-12-28T10:05:00.000Z"
+    let (st1, reason1) = compute_live_ratchet_state([r1.clone()], "repo:app")
+    assert st1 is .Ask
+    assert reason1.contains("undone")
+    // Unrelated scope stays normal.
+    let (st_other, _) = compute_live_ratchet_state([r1.clone()], "repo:other")
+    assert st_other is .Normal
+
+    // Newer approval clears ratchet back to Normal.
+    let r2 = make_trust_receipt("r2", "2026-12-28T10:06:00.000Z", "repo:app", "core-ask-git-push", "ask", "git.push", "approved", "m1", "mid", "", [], "ask")
+    r2.outcome_ts = "2026-12-28T10:07:00.000Z"
+    let (st2, _) = compute_live_ratchet_state([r1.clone(), r2.clone()], "repo:app")
+    assert st2 is .Normal
+
+    // Rejected newer than approval tightens again.
+    let r3 = make_trust_receipt("r3", "2026-12-28T10:08:00.000Z", "repo:app", "unbolt-push", "allow", "git.push", "rejected", "m1", "mid", "", ["core-ask-git-push"], "allow")
+    r3.outcome_ts = "2026-12-28T10:09:00.000Z"
+    let (st3, reason3) = compute_live_ratchet_state([r1, r2, r3], "repo:app")
+    assert st3 is .Ask
+    assert reason3.contains("rejected")
+
+    // Store loader: missing -> Normal, corrupt -> Ask (fail closed).
+    provide { std.sys.MemFs } {
+        let (ms0, _) = load_live_ratchet_state("/ratchet-missing", "global")
+        assert ms0 is .Normal
+        std.sys.Fs.make_dir_all("/ratchet-bad")?
+        std.sys.Fs.write("/ratchet-bad/receipts.json", std.bytes.of_str("{broken"))?
+        let (ms1, _) = load_live_ratchet_state("/ratchet-bad", "global")
+        assert ms1 is .Ask
+    }
+}
+
+test "trust proposals narrow relaxes snippets to consistent observed targets" {
+    let pol_src = """
+        scope "global" {
+          ask "ask-cargo" shell.exec because "builds" from human:seed
+          ask "ask-cargo-mixed" shell.exec because "cargo" from human:seed
+          ask "ask-push" git.push because "push" from human:seed
+          ask "ask-http" http.request because "http" from human:seed
+          ask "ask-mail" comms.send because "mail" from human:seed
+        }
+    """
+    let doc = parse_policy(pol_src, "narrow.policy")?
+    let compiled = compile_policies([doc])
+    let receipts: Vec<StoreReceipt> = []
+
+    for i in 0u64..5u64 {
+        receipts.push(make_trust_receipt("cb-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-cargo", "ask", "shell.exec", "approved", "m", "mid", "cargo build --release", [], "ask"))
+        let sub = if i == 0 { "test" } else { "build" }
+        receipts.push(make_trust_receipt("cm-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-cargo-mixed", "ask", "shell.exec", "approved", "m", "mid", "cargo $sub", [], "ask"))
+
+        let rp = make_trust_receipt("gp-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-push", "ask", "git.push", "approved", "m", "mid", "", [], "ask")
+        let tb_p = ObjBuilder.new()
+        tb_p.set_str("branch", "feat/demo")
+        rp.target = tb_p.build()
+        receipts.push(rp)
+
+        let rh = make_trust_receipt("ht-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-http", "ask", "http.request", "approved", "m", "mid", "", [], "ask")
+        let tb_h = ObjBuilder.new()
+        tb_h.set_str("host", "api.example.com")
+        rh.target = tb_h.build()
+        receipts.push(rh)
+
+        let rm = make_trust_receipt("em-$i", "2026-12-29T10:0${i}:00.000Z", "global", "ask-mail", "ask", "comms.send", "approved", "m", "mid", "", [], "ask")
+        let tb_m = ObjBuilder.new()
+        tb_m.set("recipients", val_list_from_strs(["alice@example.com"]))
+        rm.target = tb_m.build()
+        receipts.push(rm)
+    }
+
+    let rep = compute_trust_report_with_opts(receipts.view_of(), .Some(compiled), make_trust_opts(5))
+    assert rep.proposals.len() == 5
+    for i in 0..rep.proposals.len() {
+        let p = rep.proposals[i]
+        let snip = p.proposal_snippet
+        // Every generated snippet must parse cleanly!
+        let _ = parse_policy(snip, "prop-$i.policy")?
+        if p.ask_rule_id == "ask-cargo" {
+            assert snip.contains("target.bin == \"cargo\"")
+            assert snip.contains("target.subcommand == \"build\"")
+        } else if p.ask_rule_id == "ask-cargo-mixed" {
+            assert snip.contains("target.bin == \"cargo\"")
+            assert !snip.contains("target.subcommand")
+        } else if p.ask_rule_id == "ask-push" {
+            assert snip.contains("target.branch == \"feat/demo\"")
+        } else if p.ask_rule_id == "ask-http" {
+            assert snip.contains("target.host == \"api.example.com\"")
+        } else if p.ask_rule_id == "ask-mail" {
+            assert snip.contains("target.recipients all_in [\"alice@example.com\"]")
+        }
+    }
+}

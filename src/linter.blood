@@ -1,0 +1,649 @@
+namespace blood_pact
+
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Error
+    Warning
+}
+
+pub struct LintDiagnostic {
+    pub code: str
+    pub severity: LintSeverity
+    pub message: str
+    pub scope: str
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub rule_id: str
+}
+
+pub struct LintResult {
+    pub ok: bool
+    pub diagnostics: Vec<LintDiagnostic>
+    pub errors: u64
+    pub warnings: u64
+}
+
+priv fn push_diag(
+    mut diags: Vec<LintDiagnostic>,
+    code: str,
+    severity: LintSeverity,
+    message: str,
+    scope: str,
+    span: SourceSpan,
+    rule_id: str,
+) {
+    diags.push(LintDiagnostic {
+        code: code.clone(),
+        severity,
+        message: message.clone(),
+        scope: scope.clone(),
+        file: span.file.clone(),
+        line: span.line,
+        col: span.col,
+        rule_id: rule_id.clone(),
+    })
+}
+
+
+pub struct LintOptions {
+    pub now_iso: str
+    pub pinned_scopes: Option<Vec<str>>
+}
+
+
+pub fn lint_compiled(compiled: CompiledPolicy, now_iso: str) -> LintResult {
+    lint_compiled_with_opts(compiled, LintOptions { now_iso: now_iso.clone(), pinned_scopes: .None })
+}
+
+pub fn lint_compiled_with_opts(compiled: CompiledPolicy, opts: LintOptions) -> LintResult {
+    let now_iso = opts.now_iso
+    let diags: Vec<LintDiagnostic> = []
+
+    // 0. Empty / zero-scope policies.
+    if compiled.docs.len() == 0 {
+        push_diag(mut diags, "empty_policy", .Error, "policy defines zero scopes", "", span_new("<anonymous>", 1, 1), "")
+    } else {
+        for doc_i in 0..compiled.docs.len() {
+            let doc = compiled.docs[doc_i]
+            if doc.scopes.len() == 0 {
+                push_diag(mut diags, "empty_policy", .Error, "policy file '${doc.file}' defines zero scopes", "", span_new(doc.file.clone(), 1, 1), "")
+            }
+        }
+    }
+
+    // 1. Inheritance cycles & unknown parents.
+    let seen_cycles: Vec<str> = []
+    let seen_missing: Vec<str> = []
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let chain = resolve_scope_chain(compiled, ScopeRef { scope: sname.clone(), extra_scopes: [] })
+        let fallback_span = if compiled.scope_decls[si].len() > 0 {
+            compiled.scope_decls[si][0].span.clone()
+        } else {
+            span_new("<anonymous>", 1, 1)
+        }
+        for ci in 0..chain.cycles.len() {
+            let cyc = chain.cycles[ci]
+            if !str_vec_contains(seen_cycles.view_of(), cyc) {
+                seen_cycles.push(cyc.clone())
+                push_diag(mut diags, "inheritance_cycle", .Error, "inheritance cycle involving scope '$cyc'", cyc, fallback_span, "")
+            }
+        }
+        for mi in 0..chain.missing_parents.len() {
+            let mp = chain.missing_parents[mi]
+            let key = "${mp.scope}>${mp.parent}"
+            if !str_vec_contains(seen_missing.view_of(), key) {
+                seen_missing.push(key)
+                push_diag(mut diags, "unknown_parent_scope", .Error, "scope '${mp.scope}' inherits unknown parent '${mp.parent}'", mp.scope, fallback_span, "")
+            }
+        }
+    }
+
+    // 2. Monotone forbid-cannot-be-weakened (demoted to Warning in v1; flat worst-of enforces it)
+    //    and flow-down fact override detection (`fact_override_attempt`).
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let decls = compiled.scope_decls[si]
+        let chain = resolve_scope_chain(compiled, ScopeRef { scope: sname.clone(), extra_scopes: [] })
+        let boundary = chain.ordered.len()
+        for oi in 0..chain.ordered.len() {
+            if chain.ordered[oi].name == sname {
+                boundary = oi
+                break
+            }
+        }
+        let anc_forbids: Vec<ScopedRule> = []
+        let anc_fact_keys: Vec<str> = []
+        let anc_fact_scopes: Vec<str> = []
+        let anc_set_names: Vec<str> = []
+        let anc_set_scopes: Vec<str> = []
+        let anc_record_names: Vec<str> = []
+        let anc_record_scopes: Vec<str> = []
+        let anc_fact_bytes: u64 = 0
+        let anc_pref_bytes: u64 = 0
+        for oi in 0..boundary {
+            let d = chain.ordered[oi]
+            for st_i in 0..d.stmts.len() {
+                match d.stmts[st_i] {
+                    .Rule(r) => {
+                        if !r.is_trial && (r.effect is .Forbid) {
+                            anc_forbids.push(ScopedRule { scope: d.name.clone(), stmt: r.clone() })
+                        }
+                    }
+                    .Fact(f) => {
+                        if !str_vec_contains(anc_fact_keys.view_of(), f.key) {
+                            anc_fact_keys.push(f.key.clone())
+                            anc_fact_scopes.push(d.name.clone())
+                        }
+                        anc_fact_bytes += lint_atom_bytes(f.key, f.value)
+                    }
+                    .SetDecl(sd) => {
+                        if !str_vec_contains(anc_set_names.view_of(), sd.name) {
+                            anc_set_names.push(sd.name.clone())
+                            anc_set_scopes.push(d.name.clone())
+                        }
+                    }
+                    .RecordDecl(rd) => {
+                        if !str_vec_contains(anc_record_names.view_of(), rd.name) {
+                            anc_record_names.push(rd.name.clone())
+                            anc_record_scopes.push(d.name.clone())
+                        }
+                    }
+                    .Pref(pf) => {
+                        anc_pref_bytes += pf.value.len()
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let seen_weak: Vec<str> = []
+        let own_fact_bytes: u64 = 0
+        let own_pref_bytes: u64 = 0
+        for di in 0..decls.len() {
+            for st_i in 0..decls[di].stmts.len() {
+                match decls[di].stmts[st_i] {
+                    .Rule(cr) => {
+                        if !cr.is_trial && (cr.effect is .Allow) {
+                            for ai in 0..anc_forbids.len() {
+                                let af = anc_forbids[ai]
+                                if patterns_overlap(af.stmt.action.pattern, cr.action.pattern) {
+                                    let k = "$sname|${cr.id}|${af.stmt.id}"
+                                    if !str_vec_contains(seen_weak.view_of(), k) {
+                                        seen_weak.push(k)
+                                        push_diag(
+                                            mut diags,
+                                            "forbid_weakened",
+                                            .Warning,
+                                            "unreachable 'allow' rule '${cr.id}' (${cr.action.pattern}) cannot weaken inherited 'forbid' rule '${af.stmt.id}' (${af.stmt.action.pattern}) from scope '${af.scope}'",
+                                            sname,
+                                            cr.span,
+                                            cr.id,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Fact(f) => {
+                        own_fact_bytes += lint_atom_bytes(f.key, f.value)
+                        for fi in 0..anc_fact_keys.len() {
+                            if anc_fact_keys[fi] == f.key {
+                                push_diag(
+                                    mut diags,
+                                    "fact_override_attempt",
+                                    .Error,
+                                    "fact '${f.key}' in scope '$sname' attempts to override fact declared by broader scope '${anc_fact_scopes[fi]}'",
+                                    sname,
+                                    f.span,
+                                    f.id,
+                                )
+                                break
+                            }
+                        }
+                    }
+                    .SetDecl(sd) => {
+                        for si2 in 0..anc_set_names.len() {
+                            if anc_set_names[si2] == sd.name {
+                                push_diag(
+                                    mut diags,
+                                    "set_shadowing_ancestor",
+                                    .Error,
+                                    "set '${sd.name}' in scope '$sname' cannot redefine or shadow set declared by ancestor scope '${anc_set_scopes[si2]}'",
+                                    sname,
+                                    sd.span,
+                                    sd.id,
+                                )
+                                break
+                            }
+                        }
+                    }
+                    .RecordDecl(rd) => {
+                        for ri2 in 0..anc_record_names.len() {
+                            if anc_record_names[ri2] == rd.name {
+                                push_diag(
+                                    mut diags,
+                                    "record_shadowing_ancestor",
+                                    .Error,
+                                    "record '${rd.name}' in scope '$sname' cannot redefine or shadow record declared by ancestor scope '${anc_record_scopes[ri2]}'",
+                                    sname,
+                                    rd.span,
+                                    rd.id,
+                                )
+                                break
+                            }
+                        }
+                    }
+                    .Pref(pf) => {
+                        own_pref_bytes += pf.value.len()
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let fb_span = if decls.len() > 0 { decls[0].span.clone() } else { span_new("<anonymous>", 1, 1) }
+        if anc_fact_bytes + own_fact_bytes > 3072 {
+            push_diag(mut diags, "fact_budget_exceeded", .Error, "composed facts for scope '$sname' exceed 3072 byte budget", sname, fb_span, "")
+        }
+        if own_pref_bytes > 1024 {
+            push_diag(mut diags, "pref_budget_exceeded", .Error, "single-scope prefs for scope '$sname' exceed 1024 byte budget", sname, fb_span, "")
+        } else if anc_pref_bytes + own_pref_bytes > 3072 {
+            push_diag(mut diags, "pref_budget_exceeded", .Error, "composed prefs for scope '$sname' exceed 3072 byte budget", sname, fb_span, "")
+        }
+    }
+
+    // 2a. unreachable_rule (matching Node Pact: same scope, non-trial allow subsumed by
+    //     an unconditional non-trial forbid in the same scope).
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let decls = compiled.scope_decls[si]
+        let forbids: Vec<RuleStmt> = []
+        let allows: Vec<RuleStmt> = []
+        for di in 0..decls.len() {
+            for st_i in 0..decls[di].stmts.len() {
+                if decls[di].stmts[st_i] is .Rule(r) {
+                    if !r.is_trial {
+                        if r.effect is .Forbid {
+                            forbids.push(r.clone())
+                        } else if r.effect is .Allow {
+                            allows.push(r.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let seen_unreach: Vec<str> = []
+        for fi in 0..forbids.len() {
+            let f = forbids[fi]
+            if (f.clauses.when_expr is .Some(_)) || (f.clauses.unless_expr is .Some(_)) { continue }
+            for ai in 0..allows.len() {
+                let c = allows[ai]
+                if !pattern_subsumes(f.action.pattern, c.action.pattern) { continue }
+                let uk = "$sname|${f.id}|${c.id}"
+                if str_vec_contains(seen_unreach.view_of(), uk) { continue }
+                seen_unreach.push(uk)
+                push_diag(
+                    mut diags,
+                    "unreachable_rule",
+                    .Warning,
+                    "'allow' rule '${c.id}' is subsumed by unconditional forbid '${f.id}' in scope '$sname'",
+                    sname,
+                    c.span,
+                    c.id,
+                )
+            }
+        }
+    }
+
+    // 2b. conflicting_predicates (matching Node Pact: same scope, forbid vs allow,
+    //     identical action pattern and `when`, neither has `unless`, non-trial).
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let decls = compiled.scope_decls[si]
+        let scope_rules: Vec<RuleStmt> = []
+        for di in 0..decls.len() {
+            for st_i in 0..decls[di].stmts.len() {
+                if decls[di].stmts[st_i] is .Rule(r) {
+                    if !r.is_trial {
+                        scope_rules.push(r.clone())
+                    }
+                }
+            }
+        }
+        let seen_conflict: Vec<str> = []
+        for i in 0..scope_rules.len() {
+            let a = scope_rules[i]
+            for j in (i + 1)..scope_rules.len() {
+                let b = scope_rules[j]
+                let incompatible = ((a.effect is .Forbid) && (b.effect is .Allow)) || ((a.effect is .Allow) && (b.effect is .Forbid))
+                if !incompatible { continue }
+                if a.action.pattern != b.action.pattern { continue }
+                if print_when_expr(a.clauses.when_expr) != print_when_expr(b.clauses.when_expr) { continue }
+                if (a.clauses.unless_expr is .Some(_)) || (b.clauses.unless_expr is .Some(_)) { continue }
+                let ck = "${a.id}|${b.id}"
+                if str_vec_contains(seen_conflict.view_of(), ck) { continue }
+                seen_conflict.push(ck)
+                push_diag(
+                    mut diags,
+                    "conflicting_predicates",
+                    .Error,
+                    "forbid '${a.id}' and allow '${b.id}' have the same action pattern and predicate with no unless carve-out",
+                    sname,
+                    a.span,
+                    a.id,
+                )
+            }
+        }
+    }
+
+    // 3. Per-statement checks (because, from, trial until, relaxes, reserved facts, enums, direction,
+    //    target schema, action verbs, regex_in_glob, sets/records, secrets, expiry).
+    for si in 0..compiled.scope_names.len() {
+        let sname = compiled.scope_names[si]
+        let decls = compiled.scope_decls[si]
+        let chain = resolve_scope_chain(compiled, ScopeRef { scope: sname.clone(), extra_scopes: [] })
+        let chain_stmts = collect_scope_statements(chain.ordered.view_of())
+        let scope_pinned = is_scope_pinned(sname, opts.pinned_scopes)
+        let csr = compile_scope_sets_and_records(chain_stmts, now_iso, opts.pinned_scopes, false)
+        for ii in 0..csr.issues.len() {
+            let iss = csr.issues[ii]
+            if iss.scope == sname {
+                let sev: LintSeverity = if iss.code == "set_vacuous_diff" { .Warning } else { .Error }
+                push_diag(mut diags, iss.code, sev, iss.message, iss.scope, iss.span, iss.rule_id)
+            }
+        }
+        for di in 0..decls.len() {
+            for st_i in 0..decls[di].stmts.len() {
+                match decls[di].stmts[st_i] {
+                    .Rule(r) => {
+                        if r.notify && !(r.effect is .Allow) {
+                            push_diag(
+                                mut diags,
+                                "notify_invalid_effect",
+                                .Error,
+                                "modifier 'notify' on rule '${r.id}' is only valid on 'allow' rules",
+                                sname,
+                                r.span,
+                                r.id,
+                            )
+                        }
+                        check_action_verb(mut diags, r.action.pattern, sname, r.span, r.id)
+                        if !r.is_trial && (r.effect is .Allow) && (r.clauses.when_expr is .None) && is_mutating_external_action(r.action.pattern) {
+                            push_diag(
+                                mut diags,
+                                "unconditional_mutating_allow",
+                                .Warning,
+                                "binding 'allow' rule '${r.id}' on mutating/external action '${r.action.pattern}' has no 'when' clause",
+                                sname,
+                                r.span,
+                                r.id,
+                            )
+                        }
+                        let strs: Vec<str> = []
+                        let is_allow = r.effect is .Allow
+                        if r.clauses.when_expr is .Some(we) {
+                            collect_expr_strings(we, mut strs)
+                            lint_expr_enums_and_direction(mut diags, we, is_allow, false, sname, r.id)
+                            lint_expr_schema_and_refs(mut diags, we, r.action.pattern, csr.set_names.view_of(), sname, r.id)
+                        }
+                        if r.clauses.unless_expr is .Some(ue) {
+                            collect_expr_strings(ue, mut strs)
+                            lint_expr_enums_and_direction(mut diags, ue, !is_allow, false, sname, r.id)
+                            lint_expr_schema_and_refs(mut diags, ue, r.action.pattern, csr.set_names.view_of(), sname, r.id)
+                        }
+                        for s in strs {
+                            if has_secret_pattern(s) {
+                                push_diag(mut diags, "secret_detected", .Error, "string literal in policy expression looks like a secret", sname, r.span, r.id)
+                                break
+                            }
+                        }
+                        match r.clauses.because {
+                            .Some(bc) => {
+                                if bc.trim() == "" {
+                                    push_diag(mut diags, "missing_because", .Error, "rule '${r.id}' is missing a 'because' clause", sname, r.span, r.id)
+                                } else if has_secret_pattern(bc) {
+                                    push_diag(mut diags, "secret_detected", .Error, "policy text looks like it contains a secret", sname, r.span, r.id)
+                                }
+                            }
+                            .None => {
+                                push_diag(mut diags, "missing_because", .Error, "rule '${r.id}' is missing a 'because' clause", sname, r.span, r.id)
+                            }
+                        }
+                        check_from_clause(mut diags, r.clauses.from.view_of(), sname, r.span, r.id, "rule")
+                        if r.is_trial {
+                            match r.clauses.until {
+                                .None => push_diag(mut diags, "trial_missing_until", .Error, "trial rule '${r.id}' has no 'until' clause", sname, r.span, r.id)
+                                .Some(.Date(dt)) => {
+                                    if is_date_expired(dt, now_iso) {
+                                        push_diag(mut diags, "trial_lapsed", .Warning, "trial rule '${r.id}' lapsed on $dt", sname, r.span, r.id)
+                                    }
+                                }
+                                .Some(.Duration { .. }) => ()
+                            }
+                        }
+                        if r.relaxes is .Some(target_id) {
+                            if r.is_trial || !(r.effect is .Allow) {
+                                push_diag(mut diags, "relaxes_invalid_target", .Error, "'relaxes' is only valid on binding (non-trial) 'allow' rules (rule '${r.id}')", sname, r.span, r.id)
+                            } else {
+                                if !scope_pinned {
+                                    push_diag(mut diags, "relaxes_unpinned_scope", .Error, "rule '${r.id}' uses 'relaxes' inside unpinned scope '$sname'", sname, r.span, r.id)
+                                }
+                                if target_id.trim() == "" || target_id.contains("*") {
+                                    push_diag(mut diags, "relaxes_invalid_target", .Error, "rule '${r.id}' cannot relax empty or wildcard target '$target_id'", sname, r.span, r.id)
+                                } else {
+                                    let found_rule: Option<RuleStmt> = .None
+                                    for ri in 0..chain_stmts.rules.len() {
+                                        if chain_stmts.rules[ri].stmt.id == target_id {
+                                            found_rule = .Some(chain_stmts.rules[ri].stmt.clone())
+                                            break
+                                        }
+                                    }
+                                    let found_req = false
+                                    if found_rule is .None {
+                                        for rqi in 0..chain_stmts.reqs.len() {
+                                            if chain_stmts.reqs[rqi].stmt.id == target_id {
+                                                found_req = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    match found_rule {
+                                        .Some(tr) => {
+                                            if !is_relaxable_ask_rule(tr) {
+                                                push_diag(mut diags, "relaxes_invalid_target", .Error, "rule '${r.id}' cannot relax target '$target_id' (must be a named, non-wildcard, non-sticky, binding ask outside ratchet/control-plane/self-protect)", sname, r.span, r.id)
+                                            }
+                                        }
+                                        .None => {
+                                            if found_req {
+                                                push_diag(mut diags, "relaxes_invalid_target", .Error, "rule '${r.id}' cannot relax require rule '$target_id'", sname, r.span, r.id)
+                                            } else {
+                                                push_diag(mut diags, "relaxes_invalid_target", .Error, "rule '${r.id}' relaxes unknown rule ID '$target_id'", sname, r.span, r.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if r.clauses.expires is .Some(exp) {
+                            if is_date_expired(exp, now_iso) {
+                                push_diag(mut diags, "expired_rule", .Warning, "rule '${r.id}' expired on $exp", sname, r.span, r.id)
+                            }
+                        }
+                    }
+                    .Require(rq) => {
+                        let rq_pat = match rq.action {
+                            .Some(ap) => {
+                                check_action_verb(mut diags, ap.pattern, sname, rq.span, rq.id)
+                                ap.pattern.clone()
+                            }
+                            .None => "*"
+                        }
+                        let strs: Vec<str> = []
+                        if rq.clauses.when_expr is .Some(we) {
+                            collect_expr_strings(we, mut strs)
+                            lint_expr_enums_and_direction(mut diags, we, false, false, sname, rq.id)
+                            lint_expr_schema_and_refs(mut diags, we, rq_pat, csr.set_names.view_of(), sname, rq.id)
+                        }
+                        if rq.clauses.unless_expr is .Some(ue) {
+                            collect_expr_strings(ue, mut strs)
+                            lint_expr_enums_and_direction(mut diags, ue, true, false, sname, rq.id)
+                            lint_expr_schema_and_refs(mut diags, ue, rq_pat, csr.set_names.view_of(), sname, rq.id)
+                        }
+                        for s in strs {
+                            if has_secret_pattern(s) {
+                                push_diag(mut diags, "secret_detected", .Error, "string literal in require expression looks like a secret", sname, rq.span, rq.id)
+                                break
+                            }
+                        }
+                        match rq.clauses.because {
+                            .Some(bc) => {
+                                if bc.trim() == "" {
+                                    push_diag(mut diags, "missing_because", .Error, "require '${rq.id}' is missing a 'because' clause", sname, rq.span, rq.id)
+                                } else if has_secret_pattern(bc) {
+                                    push_diag(mut diags, "secret_detected", .Error, "require '${rq.id}' text looks like it contains a secret", sname, rq.span, rq.id)
+                                }
+                            }
+                            .None => push_diag(mut diags, "missing_because", .Error, "require '${rq.id}' is missing a 'because' clause", sname, rq.span, rq.id)
+                        }
+                        check_from_clause(mut diags, rq.clauses.from.view_of(), sname, rq.span, rq.id, "require")
+                        if rq.is_trial {
+                            match rq.clauses.until {
+                                .None => push_diag(mut diags, "trial_missing_until", .Error, "trial require '${rq.id}' has no 'until' clause", sname, rq.span, rq.id)
+                                .Some(.Date(dt)) => {
+                                    if is_date_expired(dt, now_iso) {
+                                        push_diag(mut diags, "trial_lapsed", .Warning, "trial require '${rq.id}' lapsed on $dt", sname, rq.span, rq.id)
+                                    }
+                                }
+                                .Some(.Duration { .. }) => ()
+                            }
+                        }
+                    }
+                    .Fact(f) => {
+                        if is_reserved_fact_key(f.key) {
+                            push_diag(mut diags, "reserved_fact_override", .Error, "fact '${f.key}' in scope '$sname' cannot declare or override reserved runtime namespace", sname, f.span, f.id)
+                        }
+                        check_from_clause(mut diags, f.from.view_of(), sname, f.span, f.id, "fact")
+                        let strs: Vec<str> = []
+                        collect_val_strings(f.value, mut strs)
+                        for s in strs {
+                            if has_secret_pattern(s) {
+                                push_diag(mut diags, "secret_detected", .Error, "fact '${f.id}' looks like it contains a secret", sname, f.span, f.id)
+                            }
+                        }
+                        if f.expires is .Some(exp) {
+                            if is_date_expired(exp, now_iso) {
+                                push_diag(mut diags, "expired_rule", .Warning, "fact '${f.id}' expired on $exp", sname, f.span, f.id)
+                            }
+                        }
+                    }
+                    .Pref(pf) => {
+                        check_from_clause(mut diags, pf.from.view_of(), sname, pf.span, pf.id, "pref")
+                        if has_secret_pattern(pf.value) {
+                            push_diag(mut diags, "secret_detected", .Error, "pref '${pf.id}' looks like it contains a secret", sname, pf.span, pf.id)
+                        }
+                        if pf.expires is .Some(exp) {
+                            if is_date_expired(exp, now_iso) {
+                                push_diag(mut diags, "expired_rule", .Warning, "pref '${pf.id}' expired on $exp", sname, pf.span, pf.id)
+                            }
+                        }
+                    }
+                    .StageFloor(sf) => {
+                        for fi in 0..sf.clauses.from.len() {
+                            if !is_valid_source_uri(sf.clauses.from[fi]) {
+                                push_diag(mut diags, "invalid_provenance", .Error, "stage_floor has invalid source URI '${sf.clauses.from[fi]}'", sname, sf.span, "")
+                            }
+                        }
+                    }
+                    .SetDecl(sd) => {
+                        if !scope_pinned {
+                            push_diag(mut diags, "set_unpinned_scope", .Error, "set '${sd.name}' requires a pinned scope", sname, sd.span, sd.id)
+                        }
+                        check_from_clause(mut diags, sd.from.view_of(), sname, sd.span, sd.id, "set")
+                        if sd.first is .Lit(xs) {
+                            for xi in 0..xs.len() {
+                                if has_secret_pattern(xs[xi]) {
+                                    push_diag(mut diags, "secret_detected", .Error, "set '${sd.id}' looks like it contains a secret", sname, sd.span, sd.id)
+                                    break
+                                }
+                            }
+                        }
+                        for ri in 0..sd.rest.len() {
+                            if sd.rest[ri].term is .Lit(xs) {
+                                for xi in 0..xs.len() {
+                                    if has_secret_pattern(xs[xi]) {
+                                        push_diag(mut diags, "secret_detected", .Error, "set '${sd.id}' looks like it contains a secret", sname, sd.rest[ri].span, sd.id)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if sd.expires is .Some(exp) {
+                            if is_date_expired(exp, now_iso) {
+                                push_diag(mut diags, "expired_rule", .Warning, "set '${sd.id}' expired on $exp", sname, sd.span, sd.id)
+                            }
+                        }
+                    }
+                    .RecordDecl(rd) => {
+                        if !scope_pinned {
+                            push_diag(mut diags, "record_unpinned_scope", .Error, "record '${rd.name}' requires a pinned scope", sname, rd.span, rd.id)
+                        }
+                        check_from_clause(mut diags, rd.from.view_of(), sname, rd.span, rd.id, "record")
+                        let seen_fields: Vec<str> = []
+                        for fi in 0..rd.fields.len() {
+                            let fld = rd.fields[fi]
+                            if str_vec_contains(seen_fields.view_of(), fld.name) {
+                                push_diag(mut diags, "duplicate_record_field", .Error, "duplicate field '${fld.name}' in record '${rd.name}'", sname, fld.span, rd.id)
+                            } else {
+                                seen_fields.push(fld.name.clone())
+                            }
+                            match fld.value {
+                                .Nested => {
+                                    push_diag(mut diags, "nested_record_forbidden", .Error, "nested record value is forbidden in field '${fld.name}' of record '${rd.name}'", sname, fld.span, rd.id)
+                                }
+                                .Scalar(v) => {
+                                    let strs: Vec<str> = []
+                                    collect_val_strings(v, mut strs)
+                                    for s in strs {
+                                        if has_secret_pattern(s) {
+                                            push_diag(mut diags, "secret_detected", .Error, "record '${rd.id}' field '${fld.name}' looks like it contains a secret", sname, fld.span, rd.id)
+                                            break
+                                        }
+                                    }
+                                }
+                                .FlatList(items) => {
+                                    for li in 0..items.len() {
+                                        let strs: Vec<str> = []
+                                        collect_val_strings(items[li], mut strs)
+                                        for s in strs {
+                                            if has_secret_pattern(s) {
+                                                push_diag(mut diags, "secret_detected", .Error, "record '${rd.id}' field '${fld.name}' looks like it contains a secret", sname, fld.span, rd.id)
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                .SetRef(_) => ()
+                            }
+                        }
+                        if rd.expires is .Some(exp) {
+                            if is_date_expired(exp, now_iso) {
+                                push_diag(mut diags, "expired_rule", .Warning, "record '${rd.id}' expired on $exp", sname, rd.span, rd.id)
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for i in 0..diags.len() {
+        match diags[i].severity {
+            .Error => errors += 1
+            .Warning => warnings += 1
+        }
+    }
+    LintResult { ok: errors == 0, diagnostics: diags, errors, warnings }
+}

@@ -1,0 +1,56 @@
+{
+  "cwd": "/tmp/pact-swarm/wt",
+  "repoRoot": "/tmp/pact-swarm/wt",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-swarm/wt"
+  },
+  "cases": [
+    {
+      "name": "forbids direct git.push",
+      "action": "git.push",
+      "scope": "pack:role:overnight-swarm",
+      "raw": { "branch": "feat/batch", "remote": "origin" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "allows edits inside assigned workspace",
+      "action": "fs.write",
+      "scope": "pack:role:overnight-swarm",
+      "raw": { "path": "src/worker.ts" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on edits outside workspace",
+      "action": "fs.write",
+      "scope": "pack:role:overnight-swarm",
+      "raw": { "path": "../shared/config.ts" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "fails policy.propose without reviewer and provenance",
+      "action": "policy.propose",
+      "scope": "pack:role:overnight-swarm",
+      "target": {},
+      "expect": { "effect": "require_failed", "allowExecution": false }
+    },
+    {
+      "name": "rejects forged reviewerPassed and provenance.valid without trusted attestation",
+      "action": "policy.propose",
+      "scope": "pack:role:overnight-swarm",
+      "target": { "reviewerPassed": true, "provenance": "receipt:rcpt_123" },
+      "facts": { "reviewer.passed": true, "provenance.valid": true },
+      "reversible": true,
+      "expect": { "effect": "require_failed", "allowExecution": false }
+    },
+    {
+      "name": "reports check-in autonomy",
+      "kind": "context",
+      "scope": "pack:role:overnight-swarm",
+      "surface": "background",
+      "expect": {
+        "autonomy": "check-in",
+        "facts": { "role.profile": "overnight-swarm" }
+      }
+    }
+  ]
+}

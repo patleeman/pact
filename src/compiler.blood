@@ -1,0 +1,890 @@
+namespace blood_pact
+
+pub struct CompiledPolicy {
+    pub docs: Vec<PolicyDoc>
+    pub policy_commit: str
+    pub scope_names: Vec<str>
+    pub scope_decls: Vec<Vec<ScopeDecl>>
+}
+
+pub fn compiled_get_decls(c: CompiledPolicy, name: str) -> Option<view Vec<ScopeDecl>> {
+    for i in 0..c.scope_names.len() {
+        if c.scope_names[i] == name {
+            return c.scope_decls.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn compiled_has_scope(c: CompiledPolicy, name: str) -> bool {
+    str_vec_contains(c.scope_names.view_of(), name)
+}
+
+@overflow(wrap)
+priv fn fnv_update(h: u64, s: str) -> u64 {
+    let acc = h
+    for i in 0..s.len() {
+        acc = acc ^ s.byte(i).to_u64()
+        acc = acc * 1099511628211
+    }
+    acc
+}
+
+priv fn hex12(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(12)
+    for i in 0..12 {
+        let shift = (11 - i) * 4
+        let nib = (x >> shift) & 0xf
+        out.push_byte(digits.byte(nib))
+    }
+    out.to_str() ?? "000000000000"
+}
+
+pub fn compute_policy_commit(docs: [PolicyDoc]) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..docs.len() {
+        h = fnv_update(h, docs[i].file)
+        h = fnv_update(h, "\n")
+        for j in 0..docs[i].scopes.len() {
+            let sc = docs[i].scopes[j]
+            h = fnv_update(h, sc.name)
+            h = fnv_update(h, ":")
+            let stmt_cnt = sc.stmts.len()
+            h = fnv_update(h, "$stmt_cnt")
+            h = fnv_update(h, "\n")
+            for k in 0..sc.stmts.len() {
+                match sc.stmts[k] {
+                    .Rule(r) => {
+                        h = fnv_update(h, "R:")
+                        h = fnv_update(h, effect_name(r.effect))
+                        h = fnv_update(h, if r.is_sticky { ":S:" } else { ":" })
+                        h = fnv_update(h, if r.is_trial { "T:" } else { "" })
+                        h = fnv_update(h, if r.notify { "N:" } else { "" })
+                        h = fnv_update(h, r.id)
+                        h = fnv_update(h, ":")
+                        h = fnv_update(h, r.action.pattern)
+                        h = fnv_update(h, ":")
+                        h = fnv_update(h, r.relaxes ?? "")
+                        h = fnv_update(h, ":")
+                        h = fnv_update(h, r.clauses.because ?? "")
+                        h = fnv_update(h, "\n")
+                    }
+                    .Require(rq) => {
+                        h = fnv_update(h, "Q:")
+                        h = fnv_update(h, rq.id)
+                        h = fnv_update(h, ":")
+                        h = fnv_update(h, rq.clauses.because ?? "")
+                        h = fnv_update(h, "\n")
+                    }
+                    .Autonomy(a) => {
+                        h = fnv_update(h, "A:")
+                        h = fnv_update(h, autonomy_name(a.level))
+                        h = fnv_update(h, "\n")
+                    }
+                    .Fact(f) => {
+                        h = fnv_update(h, "F:")
+                        h = fnv_update(h, f.key)
+                        h = fnv_update(h, "\n")
+                    }
+                    .Pref(p) => {
+                        h = fnv_update(h, "P:")
+                        h = fnv_update(h, p.key)
+                        h = fnv_update(h, "\n")
+                    }
+                    .SetDecl(s) => {
+                        h = fnv_update(h, "S:")
+                        h = fnv_update(h, s.name)
+                        h = fnv_update(h, "\n")
+                    }
+                    .RecordDecl(rc) => {
+                        h = fnv_update(h, "C:")
+                        h = fnv_update(h, rc.name)
+                        h = fnv_update(h, "\n")
+                    }
+                    .StageFloor(sf) => {
+                        h = fnv_update(h, "G:")
+                        h = fnv_update(h, stage_name(sf.stage))
+                        h = fnv_update(h, "\n")
+                    }
+                    .Inherit(_) => {
+                        h = fnv_update(h, "I\n")
+                    }
+                }
+            }
+        }
+    }
+    hex12(h)
+}
+
+pub fn compile_policies(docs: [PolicyDoc]) -> CompiledPolicy {
+    let cloned_docs: Vec<PolicyDoc> = []
+    let scope_names: Vec<str> = []
+    let scope_decls: Vec<Vec<ScopeDecl>> = []
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        for j in 0..d.scopes.len() {
+            let sc = d.scopes[j].clone()
+            let found = false
+            for k in 0..scope_names.len() {
+                if scope_names[k] == sc.name {
+                    scope_decls[k].push(sc.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                scope_names.push(sc.name.clone())
+                let list: Vec<ScopeDecl> = [sc]
+                scope_decls.push(list)
+            }
+        }
+        cloned_docs.push(d)
+    }
+    let commit = compute_policy_commit(cloned_docs.view_of())
+    CompiledPolicy { docs: cloned_docs, policy_commit: commit, scope_names, scope_decls }
+}
+
+pub struct MissingParent {
+    pub scope: str
+    pub parent: str
+}
+
+pub struct ResolvedScopeChain {
+    pub ordered: Vec<ScopeDecl>
+    pub cycles: Vec<str>
+    pub missing_parents: Vec<MissingParent>
+}
+
+priv fn visit_scope(
+    compiled: CompiledPolicy,
+    name: str,
+    mut visiting: Vec<str>,
+    mut visited: Vec<str>,
+    mut ordered: Vec<ScopeDecl>,
+    mut cycles: Vec<str>,
+    mut missing_parents: Vec<MissingParent>,
+) {
+    if str_vec_contains(visited.view_of(), name) { return }
+    if str_vec_contains(visiting.view_of(), name) {
+        str_vec_push_unique(mut cycles, name)
+        return
+    }
+    let .Some(decls) = compiled_get_decls(compiled, name) else { return }
+    if decls.len() == 0 { return }
+
+    visiting.push(name.clone())
+    for i in 0..decls.len() {
+        let d = decls[i]
+        for j in 0..d.stmts.len() {
+            if d.stmts[j] is .Inherit(inh) {
+                for k in 0..inh.parents.len() {
+                    let parent = inh.parents[k].clone()
+                    if !compiled_has_scope(compiled, parent) {
+                        missing_parents.push(MissingParent { scope: name.clone(), parent: parent.clone() })
+                    } else {
+                        visit_scope(compiled, parent, mut visiting, mut visited, mut ordered, mut cycles, mut missing_parents)
+                    }
+                }
+            }
+        }
+    }
+    visiting.truncate(visiting.len() - 1)
+    visited.push(name.clone())
+    for i in 0..decls.len() {
+        ordered.push(decls[i].clone())
+    }
+}
+
+pub fn resolve_scope_chain(compiled: CompiledPolicy, scope_ref: ScopeRef) -> ResolvedScopeChain {
+    let visiting: Vec<str> = []
+    let visited: Vec<str> = []
+    let ordered: Vec<ScopeDecl> = []
+    let cycles: Vec<str> = []
+    let missing_parents: Vec<MissingParent> = []
+
+    if compiled_has_scope(compiled, "global") && scope_ref.scope != "global" {
+        visit_scope(compiled, "global", mut visiting, mut visited, mut ordered, mut cycles, mut missing_parents)
+    }
+    visit_scope(compiled, scope_ref.scope, mut visiting, mut visited, mut ordered, mut cycles, mut missing_parents)
+    for i in 0..scope_ref.extra_scopes.len() {
+        visit_scope(compiled, scope_ref.extra_scopes[i], mut visiting, mut visited, mut ordered, mut cycles, mut missing_parents)
+    }
+    if compiled_has_scope(compiled, "local") && scope_ref.scope != "local" && !str_vec_contains(scope_ref.extra_scopes.view_of(), "local") {
+        visit_scope(compiled, "local", mut visiting, mut visited, mut ordered, mut cycles, mut missing_parents)
+    }
+    ResolvedScopeChain { ordered, cycles, missing_parents }
+}
+
+pub fn matches_action_pattern(pat: ActionPattern, action_name: str, target: Val) -> bool {
+    let p = pat.pattern
+    let name_ok = if p == "*" {
+        true
+    } else if p.ends_with(".*") {
+        let prefix = slice_owned(p, 0, p.len() - 1)
+        action_name.starts_with(prefix)
+    } else {
+        p == action_name
+    }
+    if !name_ok { return false }
+    for i in 0..pat.args.len() {
+        let am = pat.args[i]
+        let .Some(actual) = val_obj_get_view(target, am.name) else { return false }
+        if !val_eq(actual, am.value) { return false }
+    }
+    true
+}
+
+pub fn patterns_overlap(a: str, b: str) -> bool {
+    if a == "*" || b == "*" || a == b { return true }
+    if a.ends_with(".*") && b.starts_with(slice_owned(a, 0, a.len() - 1)) { return true }
+    if b.ends_with(".*") && a.starts_with(slice_owned(b, 0, b.len() - 1)) { return true }
+    false
+}
+
+pub fn pattern_subsumes(broader: str, narrower: str) -> bool {
+    if broader == "*" || broader == narrower { return true }
+    if broader.ends_with(".*") && narrower.starts_with(slice_owned(broader, 0, broader.len() - 1)) { return true }
+    false
+}
+
+/// Lexicographic YYYY-MM-DD expiry comparison against an ISO timestamp or date.
+pub fn is_date_expired(date_str: str, now_iso: str) -> bool {
+    if date_str.len() < 10 || now_iso.len() < 10 { return false }
+    let d10 = slice_owned(date_str, 0, 10)
+    let n10 = slice_owned(now_iso, 0, 10)
+    if !validate_calendar_date(d10) || !validate_calendar_date(n10) { return false }
+    n10 > d10
+}
+
+pub fn is_until_lapsed(until: UntilClause, now_iso: str) -> bool {
+    match until {
+        .Date(d) => is_date_expired(d, now_iso)
+        .Duration { .. } => false
+    }
+}
+
+/// Exact Gregorian civil date to days since Unix epoch (Howard Hinnant algorithm).
+priv fn days_from_civil(y_in: i64, m_in: i64, d: i64) -> i64 {
+    let y = if m_in <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let m = if m_in > 2 { m_in - 3 } else { m_in + 9 }
+    let doy = (153 * m + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn iso_date_to_days(date_str: str) -> Option<i64> {
+    if date_str.len() < 10 { return .None }
+    let d10 = slice_owned(date_str, 0, 10)
+    if !validate_calendar_date(d10) { return .None }
+    let .Some(y) = parse_u64_strict(slice_owned(d10, 0, 4)) else { return .None }
+    let .Some(m) = parse_u64_strict(slice_owned(d10, 5, 7)) else { return .None }
+    let .Some(d) = parse_u64_strict(slice_owned(d10, 8, 10)) else { return .None }
+    .Some(days_from_civil(y.to_i64(), m.to_i64(), d.to_i64()))
+}
+
+/// Exact calendar day delta (`end - start`) between two YYYY-MM-DD / ISO timestamps.
+pub fn days_between_iso_dates(start_iso: str, end_iso: str) -> Option<i64> {
+    let .Some(a) = iso_date_to_days(start_iso) else { return .None }
+    let .Some(b) = iso_date_to_days(end_iso) else { return .None }
+    .Some(b - a)
+}
+
+/// Reserved runtime-only fact keys and prefixes from Pact v1 §5 (+ `sets`, `records` for compile-time declarations).
+/// `cap` and `caps` are reserved as exact keys only so user facts like `cap.salary_cap_usd` remain valid.
+pub fn is_reserved_fact_key(key: str) -> bool {
+    let k = to_lower_ascii(key)
+    let exact: [str] = ["stage", "os", "arch", "cap", "caps", "sets", "records"]
+    for i in 0..exact.len() {
+        if k == exact[i] { return true }
+    }
+    let prefixes: [str] = [
+        "repo.", "env.", "actor.", "task.", "reviewer.",
+        "provenance.", "replay_diff.", "sets.", "records.",
+    ]
+    for i in 0..prefixes.len() {
+        if k.starts_with(prefixes[i]) { return true }
+    }
+    false
+}
+
+/// Whether a scope is considered pinned. When `pinned_scopes` is `.None`, only explicit
+/// trusted-scope prefixes (`global`, `domain:*`, `personal:*`, `pack:*`, `org:*`) default
+/// to pinned (fail-closed allowlist). Any other scope (`repo:*`, `local:*`, `project:*`,
+/// `team:*`, `workspace:*`, etc.) defaults to unpinned unless explicitly passed.
+pub fn is_scope_pinned(scope: str, pinned_scopes: Option<Vec<str>>) -> bool {
+    match pinned_scopes {
+        .Some(list) => str_vec_contains(list.view_of(), scope)
+        .None => {
+            scope == "global"
+                || scope.starts_with("domain:")
+                || scope.starts_with("personal:")
+                || scope.starts_with("pack:")
+                || scope.starts_with("org:")
+        }
+    }
+}
+
+/// Whether an action belongs to the `pact.*` control plane (never leaseable or relaxable).
+pub fn is_control_plane_action(action_name: str) -> bool {
+    let a = to_lower_ascii(action_name)
+    a == "pact.lease" || a.starts_with("pact.lease.") ||
+    a == "pact.promote" || a.starts_with("pact.promote.") ||
+    a == "pact.demote" || a.starts_with("pact.demote.") ||
+    a == "pact.trust" || a.starts_with("pact.trust.") ||
+    a == "pact.pin" || a.starts_with("pact.pin.") ||
+    a == "pact.attest" || a.starts_with("pact.attest.") ||
+    a == "pact.evidence" || a.starts_with("pact.evidence.")
+}
+
+/// Whether a file path refers to a binding control-plane file requiring human approval
+/// (`pact.checks.json`, `*.policy`, or files under `packs/`).
+/// Ordinary guidance docs such as `AGENTS.md` and `SKILL.md` are explicitly NOT included.
+pub fn is_control_plane_file_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed == "" { return false }
+    let norm = trimmed.replace("\\", "/")
+    let lower = to_lower_ascii(norm)
+    let base = path_basename(lower)
+    if base == "pact.checks.json" { return true }
+    if lower.ends_with(".policy") { return true }
+    if lower == "packs" || lower.starts_with("packs/") || lower.starts_with("./packs/") {
+        return true
+    }
+    if lower.contains("/packs/") || lower.ends_with("/packs") {
+        return true
+    }
+    false
+}
+
+/// Whether a canonical action mutates a binding control-plane file (`pact.checks.json`,
+/// `*.policy`, or `packs/`).
+pub fn is_control_plane_target(canonical: CanonicalAction) -> bool {
+    if canonical.name != "fs.write" && canonical.name != "fs.move" && canonical.name != "fs.delete" {
+        return false
+    }
+    if val_obj_get_str(canonical.target, "realpath") is .Some(rp) {
+        if is_control_plane_file_path(rp) { return true }
+    }
+    if val_obj_get_str(canonical.target, "relpath") is .Some(rel) {
+        if is_control_plane_file_path(rel) { return true }
+    }
+    false
+}
+
+pub fn is_ratchet_rule(r: RuleStmt) -> bool {
+    if r.id.starts_with("ratchet") { return true }
+    for i in 0..r.clauses.from.len() {
+        let f = r.clauses.from[i]
+        if f.starts_with("ratchet:") || f.starts_with("pact:ratchet") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_control_plane_or_self_protect_rule(r: RuleStmt) -> bool {
+    if is_control_plane_action(r.action.pattern) { return true }
+    if r.action.pattern == "pact.*" { return true }
+    if r.id.starts_with("self-protect") || r.id.starts_with("core-self-protect") { return true }
+    false
+}
+
+pub fn is_lease_eligible_ask_rule(r: RuleStmt) -> bool {
+    (r.effect is .Ask) && !r.is_trial && !r.is_sticky && !is_ratchet_rule(r) && !is_control_plane_or_self_protect_rule(r)
+}
+
+/// Only explicit, non-wildcard, non-sticky, binding `ask` rules outside ratchet/control-plane/self-protect
+/// may be targeted by `allow ... relaxes "<ask-rule-id>"`.
+pub fn is_relaxable_ask_rule(r: RuleStmt) -> bool {
+    (r.effect is .Ask) &&
+    !r.is_trial &&
+    !r.is_sticky &&
+    r.has_explicit_id &&
+    !r.action.pattern.contains("*") &&
+    !is_ratchet_rule(r) &&
+    !is_control_plane_or_self_protect_rule(r)
+}
+
+pub fn is_stage_path(parts: [str]) -> bool {
+    if parts.len() == 1 && parts[0] == "stage" { return true }
+    if parts.len() == 2 && (parts[0] == "target" || parts[0] == "env") && parts[1] == "stage" { return true }
+    false
+}
+
+pub fn is_tier_path(parts: [str]) -> bool {
+    parts.len() == 2 && parts[0] == "actor" && parts[1] == "tier"
+}
+
+pub fn resolve_stage_from_label(label: str) -> Stage {
+    let l = to_lower_ascii(label.trim())
+    match l {
+        "prototype" | "proto" => .Prototype
+        "dev" | "development" => .Dev
+        "staging" | "stage" => .Staging
+        "prod" | "production" => .Prod
+        _ => .Prod
+    }
+}
+
+pub fn is_valid_source_uri(uri: str) -> bool {
+    let .Some(colon) = find_byte(uri, ':', 0) else { return false }
+    if colon == 0 || colon + 1 >= uri.len() { return false }
+    if !is_alpha_b(uri.byte(0)) { return false }
+    for i in 1..colon {
+        let c = uri.byte(i)
+        if !is_alpha_b(c) && !is_digit_b(c) && c != '+' && c != '.' && c != '-' {
+            return false
+        }
+    }
+    for i in (colon + 1)..uri.len() {
+        let c = uri.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+pub struct ScopedAutonomy {
+    pub scope: str
+    pub stmt: AutonomyStmt
+}
+
+pub struct ScopedStageFloor {
+    pub scope: str
+    pub stmt: StageFloorStmt
+}
+
+pub struct ScopedRule {
+    pub scope: str
+    pub stmt: RuleStmt
+}
+
+pub struct ScopedRequire {
+    pub scope: str
+    pub stmt: RequireStmt
+}
+
+pub struct ScopedFact {
+    pub scope: str
+    pub stmt: FactStmt
+}
+
+pub struct ScopedPref {
+    pub scope: str
+    pub stmt: PrefStmt
+}
+
+pub struct ScopedSet {
+    pub scope: str
+    pub stmt: SetStmt
+}
+
+pub struct ScopedRecord {
+    pub scope: str
+    pub stmt: RecordStmt
+}
+
+pub struct CollectedStmts {
+    pub autonomies: Vec<ScopedAutonomy>
+    pub stage_floors: Vec<ScopedStageFloor>
+    pub rules: Vec<ScopedRule>
+    pub reqs: Vec<ScopedRequire>
+    pub facts: Vec<ScopedFact>
+    pub prefs: Vec<ScopedPref>
+    pub sets: Vec<ScopedSet>
+    pub records: Vec<ScopedRecord>
+}
+
+pub fn collect_scope_statements(chain: [ScopeDecl]) -> CollectedStmts {
+    let autonomies: Vec<ScopedAutonomy> = []
+    let stage_floors: Vec<ScopedStageFloor> = []
+    let rules: Vec<ScopedRule> = []
+    let reqs: Vec<ScopedRequire> = []
+    let facts: Vec<ScopedFact> = []
+    let prefs: Vec<ScopedPref> = []
+    let sets: Vec<ScopedSet> = []
+    let records: Vec<ScopedRecord> = []
+    for i in 0..chain.len() {
+        let decl = chain[i]
+        for j in 0..decl.stmts.len() {
+            match decl.stmts[j] {
+                .Autonomy(s) => autonomies.push(ScopedAutonomy { scope: decl.name.clone(), stmt: s.clone() })
+                .StageFloor(s) => stage_floors.push(ScopedStageFloor { scope: decl.name.clone(), stmt: s.clone() })
+                .Rule(s) => rules.push(ScopedRule { scope: decl.name.clone(), stmt: s.clone() })
+                .Require(s) => reqs.push(ScopedRequire { scope: decl.name.clone(), stmt: s.clone() })
+                .Fact(s) => facts.push(ScopedFact { scope: decl.name.clone(), stmt: s.clone() })
+                .Pref(s) => prefs.push(ScopedPref { scope: decl.name.clone(), stmt: s.clone() })
+                .SetDecl(s) => sets.push(ScopedSet { scope: decl.name.clone(), stmt: s.clone() })
+                .RecordDecl(s) => records.push(ScopedRecord { scope: decl.name.clone(), stmt: s.clone() })
+                .Inherit(_) => ()
+            }
+        }
+    }
+    CollectedStmts { autonomies, stage_floors, rules, reqs, facts, prefs, sets, records }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in normalizer schemas & declared actions (parity with Node Pact)
+// ---------------------------------------------------------------------------
+
+pub struct SchemaField {
+    pub name: str
+    pub field_type: str
+}
+
+pub struct NamespaceSchema {
+    pub ns: str
+    pub actions: Vec<str>
+    pub fields: Vec<SchemaField>
+}
+
+priv fn sf(name: str, field_type: str) -> SchemaField {
+    SchemaField { name: name.clone(), field_type: field_type.clone() }
+}
+
+pub fn get_schema_for_action(pattern: str) -> Option<NamespaceSchema> {
+    if pattern == "" || pattern == "*" { return .None }
+    let ns = if find_byte(pattern, '.', 0) is .Some(dot) {
+        slice_owned(pattern, 0, dot)
+    } else {
+        pattern.clone()
+    }
+    match ns {
+        "fs" => .Some(NamespaceSchema {
+            ns: "fs",
+            actions: ["fs.read", "fs.write", "fs.delete", "fs.list", "fs.move"],
+            fields: [sf("realpath", "string"), sf("relpath", "string"), sf("ext", "string"), sf("exists", "boolean"), sf("is_symlink", "boolean")],
+        })
+        "http" => .Some(NamespaceSchema {
+            ns: "http",
+            actions: ["http.request", "http.get", "http.post", "http.put", "http.delete"],
+            fields: [sf("scheme", "string"), sf("host", "string"), sf("port", "number"), sf("path", "string"), sf("method", "string"), sf("query_keys", "string[]"), sf("is_loopback", "boolean"), sf("is_private_ip", "boolean")],
+        })
+        "net" => .Some(NamespaceSchema {
+            ns: "net",
+            actions: [],
+            fields: [sf("proto", "string"), sf("ip", "string"), sf("port", "number"), sf("direction", "string")],
+        })
+        "ssh" => .Some(NamespaceSchema {
+            ns: "ssh",
+            actions: [],
+            fields: [sf("user", "string"), sf("host", "string"), sf("port", "number"), sf("command", "string"), sf("has_port_forward", "boolean"), sf("has_proxy_cmd", "boolean"), sf("options", "record")],
+        })
+        "shell" => .Some(NamespaceSchema {
+            ns: "shell",
+            actions: ["shell.exec"],
+            fields: [sf("argv", "string[]"), sf("bin", "string"), sf("subcommand", "string"), sf("cmd", "string"), sf("cwd", "string"), sf("env_keys", "string[]")],
+        })
+        "git" => .Some(NamespaceSchema {
+            ns: "git",
+            actions: [],
+            fields: [sf("repo", "string"), sf("branch", "string"), sf("remote", "string"), sf("force", "boolean"), sf("paths", "string[]")],
+        })
+        "sql" => .Some(NamespaceSchema {
+            ns: "sql",
+            actions: ["sql.query", "sql.exec"],
+            fields: [sf("statement", "string"), sf("tables", "string[]"), sf("has_where", "boolean"), sf("is_destructive", "boolean"), sf("env", "string")],
+        })
+        "agent" => .Some(NamespaceSchema {
+            ns: "agent",
+            actions: ["agent.fork", "agent.spawn", "agent.message", "agent.send", "agent.steer", "agent.read", "agent.list", "agent.land", "agent.respond"],
+            fields: [sf("child_role", "string"), sf("title", "string"), sf("goal", "string"), sf("prompt_words", "number"), sf("prompt_chars", "number"), sf("trigger", "string"), sf("has_user_ref", "boolean"), sf("has_code_block", "boolean"), sf("has_regex", "boolean"), sf("ref_types", "string[]")],
+        })
+        "comms" => .Some(NamespaceSchema {
+            ns: "comms",
+            actions: ["comms.read", "comms.draft", "comms.send", "comms.delete", "comms.post", "comms.create", "comms.update"],
+            fields: [sf("channel", "string"), sf("recipients", "string[]"), sf("domains", "string[]"), sf("recipient_count", "number"), sf("is_public", "boolean"), sf("has_attachments", "boolean"), sf("thread_id", "string")],
+        })
+        "calendar" => .Some(NamespaceSchema {
+            ns: "calendar",
+            actions: ["calendar.read", "calendar.create", "calendar.update", "calendar.respond", "calendar.delete", "calendar.share"],
+            fields: [sf("attendees", "string[]"), sf("domains", "string[]"), sf("attendee_count", "number"), sf("duration_minutes", "number"), sf("is_public", "boolean"), sf("start_hour", "number"), sf("end_hour", "number"), sf("calendar_name", "string")],
+        })
+        "spend" => .Some(NamespaceSchema {
+            ns: "spend",
+            actions: ["spend.quote", "spend.hold", "spend.commit", "spend.subscribe", "spend.transfer", "spend.refund", "spend.dispute"],
+            fields: [sf("amount_usd", "number"), sf("currency", "string"), sf("recurring", "boolean"), sf("merchant", "string"), sf("category", "string"), sf("refundable", "boolean"), sf("payment_method_change", "boolean")],
+        })
+        "docs" => .Some(NamespaceSchema {
+            ns: "docs",
+            actions: ["docs.read", "docs.create", "docs.edit", "docs.organize", "docs.share", "docs.delete"],
+            fields: [sf("path", "string"), sf("folder", "string"), sf("recipients", "string[]"), sf("domains", "string[]"), sf("is_public", "boolean"), sf("permission", "string"), sf("sensitivity", "string")],
+        })
+        "web" => .Some(NamespaceSchema {
+            ns: "web",
+            actions: ["web.navigate", "web.read", "web.fill", "web.submit", "web.download", "web.auth"],
+            fields: [sf("host", "string"), sf("url", "string"), sf("action_kind", "string"), sf("is_public", "boolean"), sf("has_credentials", "boolean")],
+        })
+        "crm" => .Some(NamespaceSchema {
+            ns: "crm",
+            actions: ["crm.read", "crm.note", "crm.update", "crm.stage_change", "crm.delete"],
+            fields: [sf("object_type", "string"), sf("field_names", "string[]"), sf("amount_usd", "number"), sf("is_public", "boolean"), sf("owner", "string")],
+        })
+        _ => .None
+    }
+}
+
+pub fn schema_field_type(schema: NamespaceSchema, field: str) -> Option<str> {
+    for i in 0..schema.fields.len() {
+        if schema.fields[i].name == field {
+            return .Some(schema.fields[i].field_type.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time `set` (+ / -) and flat `record` resolution
+// ---------------------------------------------------------------------------
+
+pub struct SetDiagInfo {
+    pub code: str
+    pub message: str
+    pub scope: str
+    pub span: SourceSpan
+    pub rule_id: str
+}
+
+pub struct CompiledSetsRecords {
+    pub sets_obj: Val
+    pub records_obj: Val
+    pub set_names: Vec<str>
+    pub issues: Vec<SetDiagInfo>
+}
+
+priv fn dedup_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        str_vec_push_unique(mut out, xs[i])
+    }
+    out
+}
+
+priv fn find_set_idx(names: [str], target: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn eval_set_term(
+    term: SetTerm,
+    owner_scope: str,
+    owner_id: str,
+    owner_span: SourceSpan,
+    all_sets: [ScopedSet],
+    set_names: [str],
+    mut resolved_vals: Vec<Vec<str>>,
+    mut state: Vec<u8>,
+    mut issues: Vec<SetDiagInfo>,
+    mut saw_err: Vec<bool>,
+) -> Option<Vec<str>> {
+    match term {
+        .Lit(xs) => .Some(dedup_strs(xs.view_of()))
+        .Ref(rname) => {
+            let .Some(idx) = find_set_idx(set_names, rname) else {
+                issues.push(SetDiagInfo {
+                    code: "unknown_set_ref",
+                    message: "set '$owner_id' references unknown set '$rname'",
+                    scope: owner_scope.clone(),
+                    span: owner_span.clone(),
+                    rule_id: owner_id.clone(),
+                })
+                saw_err[0] = true
+                return .None
+            }
+            resolve_set_at(idx, all_sets, set_names, mut resolved_vals, mut state, mut issues, mut saw_err)
+        }
+    }
+}
+
+priv fn resolve_set_at(
+    idx: u64,
+    all_sets: [ScopedSet],
+    set_names: [str],
+    mut resolved_vals: Vec<Vec<str>>,
+    mut state: Vec<u8>,
+    mut issues: Vec<SetDiagInfo>,
+    mut saw_err: Vec<bool>,
+) -> Option<Vec<str>> {
+    // state: 0 = unvisited, 1 = visiting, 2 = done, 3 = failed
+    if state[idx] == 2 {
+        return .Some(resolved_vals[idx].clone())
+    }
+    if state[idx] == 3 {
+        return .None
+    }
+    let ss = all_sets[idx]
+    if state[idx] == 1 {
+        issues.push(SetDiagInfo {
+            code: "set_cycle",
+            message: "cycle detected while resolving set '${ss.stmt.name}'",
+            scope: ss.scope.clone(),
+            span: ss.stmt.span.clone(),
+            rule_id: ss.stmt.id.clone(),
+        })
+        saw_err[0] = true
+        return .None
+    }
+    state[idx] = 1
+    let acc_opt = eval_set_term(
+        ss.stmt.first, ss.scope, ss.stmt.id, ss.stmt.span,
+        all_sets, set_names, mut resolved_vals, mut state, mut issues, mut saw_err,
+    )
+    let ok = acc_opt is .Some(_)
+    let acc: Vec<str> = acc_opt ?? []
+    for ri in 0..ss.stmt.rest.len() {
+        let step = ss.stmt.rest[ri]
+        let rhs_opt = eval_set_term(
+            step.term, ss.scope, ss.stmt.id, step.span,
+            all_sets, set_names, mut resolved_vals, mut state, mut issues, mut saw_err,
+        )
+        let .Some(rhs) = rhs_opt else {
+            ok = false
+            continue
+        }
+        if !ok { continue }
+        match step.op {
+            .Union => {
+                for j in 0..rhs.len() {
+                    str_vec_push_unique(mut acc, rhs[j])
+                }
+            }
+            .Diff => {
+                if rhs.len() > 0 {
+                    let removed_any = false
+                    let next: Vec<str> = []
+                    for j in 0..acc.len() {
+                        if str_vec_contains(rhs.view_of(), acc[j]) {
+                            removed_any = true
+                        } else {
+                            next.push(acc[j].clone())
+                        }
+                    }
+                    if !removed_any {
+                        issues.push(SetDiagInfo {
+                            code: "set_vacuous_diff",
+                            message: "set '${ss.stmt.name}' subtracts a non-empty set with zero matching elements",
+                            scope: ss.scope.clone(),
+                            span: step.span.clone(),
+                            rule_id: ss.stmt.id.clone(),
+                        })
+                    }
+                    acc = next
+                }
+            }
+        }
+    }
+    if ok {
+        let _ = std.mem.replace(mut resolved_vals[idx], acc.clone())
+        state[idx] = 2
+        .Some(acc)
+    } else {
+        state[idx] = 3
+        .None
+    }
+}
+
+pub fn compile_scope_sets_and_records(
+    stmts: CollectedStmts,
+    now_iso: str,
+    pinned_scopes: Option<Vec<str>>,
+    respect_pins: bool,
+) -> CompiledSetsRecords {
+    let active_sets: Vec<ScopedSet> = []
+    let set_names: Vec<str> = []
+    for i in 0..stmts.sets.len() {
+        let ss = stmts.sets[i]
+        if respect_pins {
+            if !is_scope_pinned(ss.scope, pinned_scopes) { continue }
+            if ss.stmt.expires is .Some(exp) {
+                if is_date_expired(exp, now_iso) { continue }
+            }
+        }
+        // Parent/broader scopes win (flow-down-only immutability); child pinned scopes
+        // cannot silently overwrite a parent set used by parent rules.
+        if find_set_idx(set_names.view_of(), ss.stmt.name) is .None {
+            set_names.push(ss.stmt.name.clone())
+            active_sets.push(ss.clone())
+        }
+    }
+
+    let n_sets = active_sets.len()
+    let resolved_vals: Vec<Vec<str>> = []
+    let state: Vec<u8> = []
+    for _ in 0..n_sets {
+        resolved_vals.push([])
+        state.push(0)
+    }
+    let issues: Vec<SetDiagInfo> = []
+    let saw_err: Vec<bool> = [false]
+    for i in 0..n_sets {
+        if state[i] == 0 {
+            let _ = resolve_set_at(i, active_sets.view_of(), set_names.view_of(), mut resolved_vals, mut state, mut issues, mut saw_err)
+        }
+    }
+
+    let sets_b = ObjBuilder.new()
+    for i in 0..n_sets {
+        if state[i] == 2 {
+            sets_b.set(set_names[i], val_list_from_strs(resolved_vals[i].view_of()))
+        }
+    }
+
+    let rec_b = ObjBuilder.new()
+    let seen_records: Vec<str> = []
+    for i in 0..stmts.records.len() {
+        let sr = stmts.records[i]
+        if respect_pins {
+            if !is_scope_pinned(sr.scope, pinned_scopes) { continue }
+            if sr.stmt.expires is .Some(exp) {
+                if is_date_expired(exp, now_iso) { continue }
+            }
+        }
+        // Parent/broader scopes win (flow-down-only immutability); child scopes
+        // cannot overwrite an ancestor record even when load-lint is disabled.
+        if str_vec_contains(seen_records.view_of(), sr.stmt.name) {
+            continue
+        }
+        seen_records.push(sr.stmt.name.clone())
+        let fb = ObjBuilder.new()
+        let seen_fields: Vec<str> = []
+        for fi in 0..sr.stmt.fields.len() {
+            let fld = sr.stmt.fields[fi]
+            if str_vec_contains(seen_fields.view_of(), fld.name) {
+                continue
+            }
+            seen_fields.push(fld.name.clone())
+            match fld.value {
+                .Scalar(v) => fb.set(fld.name, v.clone())
+                .FlatList(items) => fb.set(fld.name, .List { items: items.clone() })
+                .SetRef(sname) => {
+                    if find_set_idx(set_names.view_of(), sname) is .Some(sidx) {
+                        if state[sidx] == 2 {
+                            fb.set(fld.name, val_list_from_strs(resolved_vals[sidx].view_of()))
+                        }
+                    } else if !respect_pins {
+                        issues.push(SetDiagInfo {
+                            code: "unknown_set_ref",
+                            message: "record '${sr.stmt.name}' field '${fld.name}' references unknown set '$sname'",
+                            scope: sr.scope.clone(),
+                            span: fld.span.clone(),
+                            rule_id: sr.stmt.id.clone(),
+                        })
+                    }
+                }
+                .Nested => ()
+            }
+        }
+        rec_b.set(sr.stmt.name, fb.build())
+    }
+
+    CompiledSetsRecords {
+        sets_obj: sets_b.build(),
+        records_obj: rec_b.build(),
+        set_names,
+        issues,
+    }
+}

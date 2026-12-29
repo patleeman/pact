@@ -1,0 +1,324 @@
+namespace blood_pact
+
+priv fn cmd_lease(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact lease <grant|list|revoke> [options]")
+        return 1
+    }
+    let sub = args.positionals[0]
+    let .Some(state_dir) = resolve_state_dir(flag_get(args, "state-dir")) else {
+        std.sys.Stdio.eprintln("error: could not resolve state directory (set --state-dir, PACT_STATE_DIR, or HOME)")
+        return 1
+    }
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+
+    if sub == "grant" {
+        let .Some(task_id) = flag_get(args, "task") else {
+            std.sys.Stdio.eprintln("Usage: blood-pact lease grant --task <id> --action <pat> --max-uses <N>")
+            return 1
+        }
+        let .Some(action_pat) = flag_get(args, "action") else {
+            std.sys.Stdio.eprintln("Usage: blood-pact lease grant --task <id> --action <pat> --max-uses <N>")
+            return 1
+        }
+        let .Some(max_uses_raw) = flag_get(args, "max-uses") else {
+            std.sys.Stdio.eprintln("Usage: blood-pact lease grant --task <id> --action <pat> --max-uses <N>")
+            return 1
+        }
+        let .Some(max_uses) = parse_u64_strict(max_uses_raw) else {
+            std.sys.Stdio.eprintln("error: --max-uses must be a positive integer")
+            return 1
+        }
+        if max_uses == 0 {
+            std.sys.Stdio.eprintln("error: --max-uses must be >= 1")
+            return 1
+        }
+        let min_tier: Tier = if flag_get(args, "min-tier") is .Some(ts) {
+            let .Some(t) = tier_from_str(ts) else {
+                std.sys.Stdio.eprintln("error: invalid --min-tier '$ts' (expected unknown|local-small|mid|frontier)")
+                return 1
+            }
+            t
+        } else {
+            .Unknown
+        }
+        let lease = store_grant_lease(
+            state_dir,
+            GrantLeaseInput {
+                task_id,
+                scope: flag_get(args, "scope") ?? "",
+                principal: flag_get(args, "principal") ?? "",
+                min_tier,
+                action_pat,
+                max_uses,
+                expires_at: flag_get(args, "expires") ?? "",
+                granted_by: flag_get(args, "by") ?? "human",
+                reason: flag_get(args, "reason") ?? "",
+            },
+            now_iso,
+        )?
+        print_out("${val_to_json(lease_to_val(lease))}\n")?
+        return 0
+    }
+
+    if sub == "list" {
+        let task_filter = flag_get(args, "task") ?? ""
+        let include_all = flag_get(args, "all") == .Some("true")
+        let leases = store_list_leases(state_dir, task_filter, include_all, now_iso)?
+        print_out("${leases_to_json(leases.view_of())}\n")?
+        return 0
+    }
+
+    if sub == "revoke" {
+        if args.positionals.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: blood-pact lease revoke <leaseId> [--state-dir <dir>]")
+            return 1
+        }
+        let lease_id = args.positionals[1]
+        let ok = store_revoke_lease(state_dir, lease_id, now_iso)?
+        let out = ObjBuilder.new()
+        out.set_str("leaseId", lease_id)
+        out.set_bool("revoked", ok)
+        print_out("${val_to_json(out.build())}\n")?
+        return if ok { 0 } else { 1 }
+    }
+
+    std.sys.Stdio.eprintln("Usage: blood-pact lease <grant|list|revoke>")
+    1
+}
+
+priv fn cmd_replay(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let .Some(base_raw) = flag_get(args, "base") else {
+        std.sys.Stdio.eprintln("Usage: blood-pact replay --base <path> --proposed <path> [--receipts <path>] [--state-dir <dir>]")
+        return 1
+    }
+    let .Some(prop_raw) = flag_get(args, "proposed") else {
+        std.sys.Stdio.eprintln("Usage: blood-pact replay --base <path> --proposed <path> [--receipts <path>] [--state-dir <dir>]")
+        return 1
+    }
+    let base_paths = parse_csv_flag(.Some(base_raw)) ?? []
+    let prop_paths = parse_csv_flag(.Some(prop_raw)) ?? []
+    if base_paths.len() == 0 || prop_paths.len() == 0 {
+        std.sys.Stdio.eprintln("error: --base and --proposed must specify at least one file or directory")
+        return 1
+    }
+    let base_docs = load_docs_from_paths(base_paths.view_of())?
+    let prop_docs = load_docs_from_paths(prop_paths.view_of())?
+    let base_compiled = compile_policies(base_docs.view_of())
+    let prop_compiled = compile_policies(prop_docs.view_of())
+
+    let receipts: Vec<StoreReceipt> = if flag_get(args, "receipts") is .Some(rpath) {
+        let text = std.sys.Fs.read_text(rpath)?
+        parse_receipts_json(text)?
+    } else if resolve_state_dir(flag_get(args, "state-dir")) is .Some(sdir) {
+        store_list_receipts(sdir)?
+    } else {
+        []
+    }
+
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let report = replay_policy(
+        base_compiled,
+        prop_compiled,
+        receipts.view_of(),
+        ReplayOptions {
+            now_iso,
+            pinned_scopes,
+            max_samples: 5,
+        },
+    )
+    print_out("${val_to_json(blast_radius_report_to_val(report))}\n")?
+    if report.blocked_by_forbid_increase { 2 } else { 0 }
+}
+
+priv fn cmd_trust(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let .Some(state_dir) = resolve_state_dir(flag_get(args, "state-dir")) else {
+        std.sys.Stdio.eprintln("error: could not resolve state directory (set --state-dir, PACT_STATE_DIR, or HOME)")
+        return 1
+    }
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+
+    if args.positionals.len() > 0 && args.positionals[0] == "outcome" {
+        if args.positionals.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: blood-pact trust outcome <receipt-id> <approved|rejected|undone> [--state-dir <dir>] [--now <iso>]")
+            return 1
+        }
+        let receipt_id = args.positionals[1]
+        let outcome = args.positionals[2]
+        match store_record_receipt_outcome(state_dir, receipt_id, outcome, now_iso) {
+            .Ok(updated) => {
+                print_out("${val_to_json(receipt_to_val(updated))}\n")?
+                return 0
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: $err")
+                return 1
+            }
+        }
+    }
+
+    let .Some(threshold) = parse_u64_flag(args, "min-reps", 5u64, 1u64, "positive") else { return 1 }
+    let .Some(stale_days) = parse_u64_flag(args, "stale-days", 30u64, 1u64, "positive") else { return 1 }
+    let .Some(sample_seed) = parse_u64_flag(args, "seed", 0u64, 0u64, "non-negative") else { return 1 }
+    let scope_filter = flag_get(args, "scope") ?? ""
+    let proposals_only = flag_get(args, "proposals") == .Some("true")
+    let board_only = flag_get(args, "board") == .Some("true")
+    let stale_only = flag_get(args, "stale") == .Some("true")
+    let as_json = flag_get(args, "json") == .Some("true")
+    let sample_requested = flag_get(args, "sample") is .Some(_)
+    let sample_count = 5u64
+    if sample_requested {
+        if flag_get(args, "sample") is .Some(sv) && sv != "true" {
+            let .Some(n) = parse_u64_strict(sv) else {
+                std.sys.Stdio.eprintln("error: --sample must be a positive integer")
+                return 1
+            }
+            if n < 1 {
+                std.sys.Stdio.eprintln("error: --sample must be >= 1")
+                return 1
+            }
+            sample_count = n
+        }
+    }
+
+    let compiled_opt = load_optional_policy_for_cli(args)?
+    let sticky_ids = load_trust_sticky_rule_ids(state_dir)?
+
+    let receipts = store_list_receipts(state_dir)?
+    let trust_opts = TrustOptions {
+        threshold,
+        scope_filter,
+        stale_days,
+        now_iso,
+        sticky_rule_ids: sticky_ids,
+        include_sample: sample_requested,
+        sample_count,
+        sample_seed,
+    }
+    if board_only {
+        let board = compute_trust_board(receipts.view_of(), compiled_opt, trust_opts)
+        if as_json {
+            print_out("${val_to_json(trust_board_to_val(board))}\n")?
+        } else {
+            print_out("${format_trust_board_text(board)}\n")?
+        }
+        return 0
+    }
+    let report = compute_trust_report_with_opts(receipts.view_of(), compiled_opt, trust_opts)
+    if as_json {
+        print_out("${val_to_json(trust_report_to_val(report))}\n")?
+    } else {
+        print_out("${format_trust_report_text(report, proposals_only, stale_only)}\n")?
+    }
+    0
+}
+
+priv fn cmd_init(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let home_flag = flag_get(args, "home")
+    let has_home_flag = home_flag is .Some(_)
+    let home_dir = home_flag ?? (std.sys.Env.var("HOME") ?? "")
+    if home_dir == "" {
+        std.sys.Stdio.eprintln("error: could not resolve home directory (set --home or HOME)")
+        return 1
+    }
+    let config_dir = if flag_get(args, "config-dir") is .Some(cd) {
+        cd
+    } else if has_home_flag {
+        std.path.join_in(.Posix, home_dir, ".config/pact")
+    } else {
+        resolve_config_dir(.None) ?? std.path.join_in(.Posix, home_dir, ".config/pact")
+    }
+    let state_dir = if flag_get(args, "state-dir") is .Some(sd) {
+        sd
+    } else if has_home_flag {
+        std.path.join_in(.Posix, home_dir, ".local/state/pact/blood-store")
+    } else {
+        resolve_state_dir(.None) ?? std.path.join_in(.Posix, home_dir, ".local/state/pact/blood-store")
+    }
+    let repo_dir_raw = flag_get(args, "repo-dir") ?? ""
+    let dry_run = flag_get(args, "dry-run") == .Some("true")
+    let status_only = flag_get(args, "status") == .Some("true")
+    let uninstall = flag_get(args, "uninstall") == .Some("true")
+    let repo_dir = if repo_dir_raw.trim() != "" {
+        resolve_git_repo_root(repo_dir_raw) ?? repo_dir_raw
+    } else if status_only {
+        resolve_git_repo_root(".") ?? ""
+    } else {
+        ""
+    }
+    let posture_raw = flag_get(args, "posture") ?? "check-in"
+    let .Some(posture) = parse_init_posture(posture_raw) else {
+        std.sys.Stdio.eprintln("error: invalid --posture '$posture_raw' (expected guided|check-in|delegated)")
+        return 1
+    }
+    let (harnesses, has_explicit) = flag_get_all_csv(args, "harness")
+    let as_json = flag_get(args, "json") == .Some("true")
+    let blood_pact_bin = flag_get(args, "blood-pact-bin") ?? "blood-pact"
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+
+    let rep = run_init(InitOptions {
+        home_dir,
+        config_dir,
+        state_dir,
+        repo_dir,
+        posture,
+        harnesses,
+        has_explicit_harnesses: has_explicit,
+        dry_run,
+        status_only,
+        uninstall,
+        blood_pact_bin,
+        now_iso,
+    })
+
+    // Ensure generated git hooks are executable on POSIX when writing live.
+    if !dry_run && !status_only {
+        for i in 0..rep.chmod_targets.len() {
+            let cmd = std.sys.command("chmod")
+            cmd.args.push("+x")
+            cmd.args.push(rep.chmod_targets[i].clone())
+            try { let _ = std.sys.Process.run(cmd)? } catch { _ => () }
+        }
+    }
+
+    if as_json {
+        print_out("${val_to_json(init_report_to_val(rep))}\n")?
+    } else {
+        print_out("${format_init_report_text(rep)}\n")?
+    }
+    if rep.errors.len() > 0 { 1 } else { 0 }
+}
+
+priv fn cmd_watch(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(state_dir) = resolve_state_dir(flag_get(args, "state-dir")) else {
+        std.sys.Stdio.eprintln("error: could not resolve state directory (set --state-dir, PACT_STATE_DIR, or HOME)")
+        return 1
+    }
+    let (only, _) = flag_get_all_csv(args, "only")
+    let .Some(limit) = parse_u64_flag(args, "limit", 20u64, 0u64, "non-negative") else { return 1 }
+    let .Some(poll_ms) = parse_u64_flag(args, "poll-ms", 500u64, 1u64, "positive") else { return 1 }
+    let (max_events, has_max_events): (u64, bool) = if flag_get(args, "max-events") is .Some(ms) {
+        let .Some(n) = parse_u64_strict(ms) else {
+            std.sys.Stdio.eprintln("error: --max-events must be a positive integer")
+            return 1
+        }
+        (n, true)
+    } else {
+        (0u64, false)
+    }
+    run_watch_cli(WatchOptions {
+        state_dir,
+        only,
+        show_all: flag_get(args, "all") == .Some("true"),
+        limit,
+        once: flag_get(args, "once") == .Some("true"),
+        json: flag_get(args, "json") == .Some("true"),
+        poll_ms,
+        max_events,
+        has_max_events,
+        harness_filter: flag_get(args, "harness") ?? "",
+        scope_filter: flag_get(args, "scope") ?? "",
+        action_prefix: flag_get(args, "action-prefix") ?? "",
+    })?
+}

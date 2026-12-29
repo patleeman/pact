@@ -1,0 +1,306 @@
+namespace blood_pact
+
+priv struct CliArgs {
+    cmd: str
+    positionals: Vec<str>
+    flag_keys: Vec<str>
+    flag_vals: Vec<str>
+}
+
+priv fn parse_cli_args(raw: [str]) -> CliArgs {
+    if raw.len() == 0 {
+        return CliArgs { cmd: "", positionals: [], flag_keys: [], flag_vals: [] }
+    }
+    let cmd = raw[0].clone()
+    let pos: Vec<str> = []
+    let fk: Vec<str> = []
+    let fv: Vec<str> = []
+    let i: u64 = 1
+    while i < raw.len() {
+        let tok = raw[i]
+        if tok.starts_with("--") {
+            if find_byte(tok, '=', 2) is .Some(eq) {
+                fk.push(slice_owned(tok, 2, eq))
+                fv.push(slice_owned(tok, eq + 1, tok.len()))
+            } else {
+                let key = slice_owned(tok, 2, tok.len())
+                if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1
+                    fk.push(key)
+                    fv.push(raw[i].clone())
+                } else {
+                    fk.push(key)
+                    fv.push("true")
+                }
+            }
+        } else {
+            pos.push(tok.clone())
+        }
+        i += 1
+    }
+    CliArgs { cmd, positionals: pos, flag_keys: fk, flag_vals: fv }
+}
+
+priv fn flag_get(args: CliArgs, key: str) -> Option<str> {
+    for i in 0..args.flag_keys.len() {
+        if args.flag_keys[i] == key {
+            return .Some(args.flag_vals[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn flag_get_all_csv(args: CliArgs, key: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let seen = false
+    for i in 0..args.flag_keys.len() {
+        if args.flag_keys[i] == key {
+            seen = true
+            let parts = args.flag_vals[i].split(",")
+            for p in parts {
+                let t = p.trim()
+                if t != "" {
+                    str_vec_push_unique(mut out, t)
+                }
+            }
+        }
+    }
+    (out, seen)
+}
+
+priv fn parse_csv_flag(raw_opt: Option<str>) -> Option<Vec<str>> {
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.trim() == "" { return .Some([]) }
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if t != "" { out.push(t) }
+    }
+    .Some(out)
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn collect_files_rec(path: str, suffix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind is .File {
+        if path.ends_with(suffix) {
+            out.push(path.clone())
+        }
+        return
+    }
+    if !(st.kind is .Dir) { return }
+    let entries = std.sys.Fs.list(path)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" || e.name == ".blood-db" { continue }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let child = std.path.join_in(.Posix, path, name)
+        collect_files_rec(child, suffix, mut out)?
+    }
+}
+
+priv fn load_docs_from_paths(paths: [str]) -> Vec<PolicyDoc> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PolicyParseError } {
+    let files: Vec<str> = []
+    for i in 0..paths.len() {
+        collect_files_rec(paths[i], ".policy", mut files)?
+    }
+    files.sort()
+    let docs: Vec<PolicyDoc> = []
+    for f in files {
+        let src = std.sys.Fs.read_text(f)?
+        docs.push(parse_policy(src, f)?)
+    }
+    docs
+}
+
+priv fn parse_json_obj_flag(raw_opt: Option<str>) -> Val fails { std.json.Bad } {
+    let .Some(s) = raw_opt else { return val_obj_empty() }
+    let jv = std.json.Value.parse(s)?
+    let v = json_to_val(jv)
+    if v is .Obj { .. } { v } else { val_obj_empty() }
+}
+
+priv fn format_invalid_policy_eval_json(detail: str) -> str {
+    let b = ObjBuilder.new()
+    b.set_str("policyCommit", "000000000000")
+    b.set_str("effect", "forbid")
+    b.set_bool("allowExecution", false)
+    b.set_bool("leaseEligible", false)
+    b.set_bool("leaseReserved", false)
+    b.set_str("posture", "enforce")
+    b.set_str("effectiveStage", "prod")
+    b.set_str("effectiveTier", "unknown")
+    b.set_u64("segmentCount", 0)
+    b.set_str("errorCode", "policy_invalid")
+    b.set_str("lintErrorCode", "policy_invalid")
+    b.set("matchedRules", .List { items: [] })
+    b.set("relaxedAskIds", .List { items: [] })
+    b.set("missingRequirements", .List { items: [] })
+    let fb = ObjBuilder.new()
+    fb.set_str("name", "parse_error")
+    fb.set_str("detail", detail)
+    b.set("failedChecks", .List { items: [fb.build()] })
+    b.set("trials", .List { items: [] })
+    val_to_json(b.build())
+}
+
+priv fn parse_actor_obj(v: Val) -> Option<ActorInfo> {
+    if !(v is .Obj { .. }) { return .None }
+    let tier_s = val_obj_get_str(v, "tier") ?? "unknown"
+    .Some(ActorInfo {
+        id: val_obj_get_str(v, "id") ?? "",
+        role: val_obj_get_str(v, "role") ?? "",
+        harness: val_obj_get_str(v, "harness") ?? "",
+        provider: val_obj_get_str(v, "provider") ?? "",
+        model: val_obj_get_str(v, "model") ?? "",
+        tier: tier_from_str(tier_s) ?? .Unknown,
+    })
+}
+
+priv fn parse_attestations_obj(v: Val) -> Attestations {
+    if !(v is .Obj { .. }) { return attestations_empty() }
+    Attestations {
+        checks_passed: val_obj_get_str_list(v, "checksPassed"),
+        reviewer_passed: val_obj_get_bool(v, "reviewerPassed") ?? (val_obj_get_bool(v, "reviewer") ?? false),
+        provenance_valid: val_obj_get_bool(v, "provenanceValid") ?? (val_obj_get_bool(v, "provenance") ?? false),
+        replay_diff_passed: val_obj_get_bool(v, "replayDiffPassed") ?? (val_obj_get_bool(v, "replay_diff") ?? false),
+    }
+}
+
+priv fn parse_leases_list(v: Val) -> Vec<PolicyLease> {
+    let out: Vec<PolicyLease> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let lv = items[i]
+            if !(lv is .Obj { .. }) { continue }
+            let mt_s = val_obj_get_str(lv, "minTier") ?? (val_obj_get_str(lv, "min_tier") ?? "unknown")
+            let max_u = (val_obj_get_num(lv, "maxUses") ?? (val_obj_get_num(lv, "max_uses") ?? 1.0)).to_u64()
+            let used_u = (val_obj_get_num(lv, "usedCount") ?? (val_obj_get_num(lv, "used_count") ?? 0.0)).to_u64()
+            out.push(PolicyLease {
+                id: val_obj_get_str(lv, "id") ?? "lease-$i",
+                task_id: val_obj_get_str(lv, "taskId") ?? (val_obj_get_str(lv, "task_id") ?? ""),
+                action_pattern: val_obj_get_str(lv, "actionPattern") ?? (val_obj_get_str(lv, "action") ?? "*"),
+                min_tier: tier_from_str(mt_s) ?? .Unknown,
+                max_uses: max_u,
+                used_count: used_u,
+                expires_iso: val_obj_get_str(lv, "expiresAt") ?? (val_obj_get_str(lv, "expires") ?? "2099-12-31"),
+                revoked: val_obj_get_bool(lv, "revoked") ?? false,
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_ratchet_state(s_opt: Option<str>) -> RatchetState {
+    let .Some(s) = s_opt else { return .Normal }
+    match to_lower_ascii(s) {
+        "watch" => .Watch
+        "ask" => .Ask
+        _ => .Normal
+    }
+}
+
+priv fn parse_stage_list_val(v: Val) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) {
+                out.push(resolve_stage_from_label(s))
+            }
+        }
+    }
+    out
+}
+
+priv fn parent_dir_posix(p: str) -> str {
+    std.path.parent_in(.Posix, p) catch { _ => "." }
+}
+
+
+priv fn resolve_config_dir(override_opt: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if override_opt is .Some(dir) {
+        let t = dir.trim()
+        if t != "" { return .Some(t) }
+    }
+    if std.sys.Env.var("PACT_CONFIG_DIR") is .Some(dir) {
+        let t = dir.trim()
+        if t != "" { return .Some(t) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if t != "" {
+            return .Some(std.path.join_in(.Posix, t, ".config/pact"))
+        }
+    }
+    .None
+}
+
+
+priv fn load_optional_policy_for_cli(args: CliArgs) -> Option<CompiledPolicy> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, PolicyParseError } {
+    if flag_get(args, "policy") is .Some(pol_raw) {
+        let pol_paths = parse_csv_flag(.Some(pol_raw)) ?? []
+        if pol_paths.len() > 0 {
+            let docs = load_docs_from_paths(pol_paths.view_of())?
+            return .Some(compile_policies(docs.view_of()))
+        }
+        return .None
+    }
+    if resolve_config_dir(flag_get(args, "config-dir")) is .Some(cfg_dir) {
+        let cfg_files: Vec<str> = []
+        let ok = try {
+            collect_files_rec(cfg_dir, ".policy", mut cfg_files)?
+            true
+        } catch {
+            _ => false
+        }
+        if ok && cfg_files.len() > 0 {
+            let docs: Vec<PolicyDoc> = []
+            for fi in 0..cfg_files.len() {
+                let src = std.sys.Fs.read_text(cfg_files[fi])?
+                docs.push(parse_policy(src, cfg_files[fi])?)
+            }
+            return .Some(compile_policies(docs.view_of()))
+        }
+    }
+    .None
+}
+
+
+
+priv fn cli_paths_flag_or_pos(args: CliArgs) -> Vec<str> {
+    if flag_get(args, "files") is .Some(files_raw) {
+        if files_raw != "" {
+            return parse_csv_flag(.Some(files_raw)) ?? []
+        }
+    }
+    args.positionals.clone()
+}
+
+priv fn is_help_request(args: CliArgs) -> bool {
+    if flag_get(args, "help") is .Some(_) {
+        return true
+    }
+    args.positionals.len() == 1 && args.positionals[0] == "-h"
+}
+
+priv fn parse_u64_flag(args: CliArgs, key: str, default_val: u64, min_val: u64, label: str) -> Option<u64> needs { std.sys.Stdio } {
+    if flag_get(args, key) is .Some(raw) {
+        let .Some(n) = parse_u64_strict(raw) else {
+            std.sys.Stdio.eprintln("error: --$key must be a $label integer")
+            return .None
+        }
+        if n < min_val {
+            std.sys.Stdio.eprintln("error: --$key must be >= $min_val")
+            return .None
+        }
+        return .Some(n)
+    }
+    .Some(default_val)
+}

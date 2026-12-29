@@ -1,0 +1,46 @@
+{
+  "cases": [
+    {
+      "name": "asks before systemctl stop",
+      "action": "shell.exec",
+      "scope": "pack:domain:local-gpu",
+      "raw": { "cmd": "systemctl --user stop inference.service" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before systemctl restart",
+      "action": "shell.exec",
+      "scope": "pack:domain:local-gpu",
+      "raw": { "cmd": "systemctl --user restart inference.service" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before large huggingface download",
+      "action": "shell.exec",
+      "scope": "pack:domain:local-gpu",
+      "raw": { "cmd": "huggingface-cli download org/model-32b" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows read-only nvidia-smi",
+      "action": "shell.exec",
+      "scope": "pack:domain:local-gpu",
+      "raw": { "cmd": "nvidia-smi --query-gpu=memory.used --format=csv" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows read-only rocm-smi",
+      "action": "shell.exec",
+      "scope": "pack:domain:local-gpu",
+      "raw": { "cmd": "rocm-smi --showmeminfo vram" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes gpu drain preference on cli",
+      "kind": "context",
+      "scope": "pack:domain:local-gpu",
+      "surface": "cli",
+      "expect": { "prefs": ["gpu.drain_before_stop"] }
+    }
+  ]
+}

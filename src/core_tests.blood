@@ -1,0 +1,1092 @@
+namespace blood_pact
+
+priv fn load_policy_from_memfs(path: str) -> PolicyDoc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PolicyParseError } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_policy(text, path)?
+}
+
+test "MemFs loads, compiles, lints, and evaluates policy with zero real FS" {
+    provide { std.sys.MemFs } {
+        let global_src = """
+            scope "global" {
+              autonomy check-in
+                from human:seed
+
+              forbid fs.delete
+                when target.realpath matches "*/docs/*"
+                because "Keep docs intact."
+                from human:seed
+            }
+        """
+        let repo_src = """
+            scope "repo:app" {
+              inherit "global"
+              allow fs.write
+                when target.realpath within repo.root
+                because "Edits inside repo are safe."
+                from human:seed
+            }
+        """
+        std.sys.Fs.make_dir_all("/policies")?
+        std.sys.write_text("/policies/global.policy", global_src)?
+        std.sys.write_text("/policies/repo.policy", repo_src)?
+
+        let g = load_policy_from_memfs("/policies/global.policy")?
+        let r = load_policy_from_memfs("/policies/repo.policy")?
+        let compiled = compile_policies([g, r])
+        let lint = lint_compiled(compiled, "2026-12-28T20:00:00.000Z")
+        assert lint.ok
+
+        let fb = ObjBuilder.new()
+        fb.set_str("repo.root", "/ws/app")
+        let opts = EvalOptions {
+            facts: fb.build(),
+            cwd: "/ws/app",
+            repo_root: "/ws/app",
+            now_iso: "2026-12-29T12:00:00.000Z",
+            env_stage: .Some(.Dev),
+            pinned_scopes: .None,
+            attestations: attestations_empty(),
+            leases: [],
+            ratchet_state: .Normal,
+            enforce_load_lint: false,
+            task_id: "",
+        }
+
+        let rb = ObjBuilder.new()
+        rb.set_str("path", "docs/spec.md")
+        let c_del = normalize_action(
+            RawActionInput { action: "fs.delete", scope: ScopeRef { scope: "repo:app", extra_scopes: [] }, raw: rb.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws/app", repo_root: "/ws/app" },
+        )
+        let d_del = evaluate_action(compiled, c_del, opts)
+        assert d_del.effect is .Forbid
+        assert !d_del.allow_execution
+
+        let wb = ObjBuilder.new()
+        wb.set_str("path", "src/main.blood")
+        let c_wr = normalize_action(
+            RawActionInput { action: "fs.write", scope: ScopeRef { scope: "repo:app", extra_scopes: [] }, raw: wb.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws/app", repo_root: "/ws/app" },
+        )
+        let d_wr = evaluate_action(compiled, c_wr, opts)
+        assert d_wr.effect is .Allow
+        assert d_wr.allow_execution
+    }
+}
+
+test "MemFs demotes forbid_weakened to warning while runtime stays forbid" {
+    provide { std.sys.MemFs } {
+        let pol = """
+            scope "global" {
+              forbid git.push
+                because "No direct push."
+                from human:seed
+            }
+            scope "repo:bad" {
+              inherit "global"
+              allow git.push
+                because "Trying to override parent forbid."
+                from human:seed
+            }
+        """
+        std.sys.write_text("/bad.policy", pol)?
+        let doc = load_policy_from_memfs("/bad.policy")?
+        let compiled = compile_policies([doc])
+        let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+        assert lint.ok
+        assert lint.errors == 0
+        assert lint.warnings >= 1
+        assert lint.diagnostics[0].code == "forbid_weakened"
+        assert lint.diagnostics[0].severity is .Warning
+
+        let c_push = normalize_action(
+            RawActionInput { action: "git.push", scope: ScopeRef { scope: "repo:bad", extra_scopes: [] }, raw: val_obj_empty(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] },
+            NormCtx { cwd: "/ws", repo_root: "/ws" },
+        )
+        let d = evaluate_action(compiled, c_push, eval_options_default("2026-12-29T12:00:00.000Z"))
+        assert d.effect is .Forbid
+        assert !d.allow_execution
+    }
+}
+
+test "boundary matchers block path traversal, DNS spoof, and SSRF" {
+    // within
+    assert is_within_path("src/app.ts", "/repo", "/repo")
+    assert !is_within_path("src/../../etc/hosts", "/repo", "/repo")
+    assert !is_within_path("/repo-evil/x", "/repo", "/repo")
+    assert is_within_path("/repo", "/repo", "/repo")
+
+    // host_in strict DNS label boundary
+    assert is_host_in_one("api.github.com", "github.com")
+    assert is_host_in_one("GITHUB.COM.", "github.com")
+    assert !is_host_in_one("github.com.evil.com", "github.com")
+    assert !is_host_in_one("notgithub.com", "github.com")
+    assert is_host_in_one("api.github.com:443", "github.com")
+
+    // cidr IPv4 + IPv6
+    assert is_ip_in_cidr_one("169.254.169.254", "169.254.0.0/16")
+    assert !is_ip_in_cidr_one("1.1.1.1", "169.254.0.0/16")
+    assert is_ip_in_cidr_one("fe80::1", "fe80::/10")
+    assert is_ip_in_cidr_one("fe80::dead:beef%eth0", "fe80::/10")
+    assert !is_ip_in_cidr_one("2001:db8::1", "fe80::/10")
+    assert is_loopback_ip("::ffff:127.0.0.1")
+    assert is_loopback_ip("127.0.0.1")
+
+    // glob incl. multiline and **/
+    assert matches_glob("echo hi\nrm -rf /tmp/x", "*rm -rf*")
+    assert matches_glob("/a/b/docs/readme.md", "*/docs/*")
+    assert matches_glob("a/b/c.ts", "**/*.ts")
+    assert !matches_glob("a/b/c.rs", "**/*.ts")
+}
+
+test "universal envelope defaults unknown tools to non-reversible unknown" {
+    let c = normalize_action(
+        RawActionInput {
+            action: "mcp.mystery_tool",
+            scope: ScopeRef { scope: "global", extra_scopes: [] },
+            raw: val_obj_empty(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        NormCtx { cwd: "/ws", repo_root: "/ws" },
+    )
+    assert !c.normalized
+    assert !c.reversible
+    assert c.side_effects is .Unknown
+}
+
+
+test "secret scanner matches all classes across multiple occurrences with zero placeholder FPs" {
+    // PEM headers with digits, plus non-matching first header followed by real header
+    assert has_secret_pattern("-----BEGIN MOCK256 PRIVATE KEY-----\nFAKE\n-----END MOCK256 PRIVATE KEY-----")
+    assert has_secret_pattern("-----BEGIN PUBLIC KEY-----\nfoo\n-----END PUBLIC KEY-----\n-----BEGIN RSA2048 PRIVATE KEY-----")
+    assert !has_secret_pattern("-----BEGIN PUBLIC KEY-----\nfoo\n-----END PUBLIC KEY-----")
+
+    // sk- keys with - and _, plus multi-match loop after short prefix
+    assert has_secret_pattern("sk-proj-benchdummy000000000002")
+    assert has_secret_pattern("sk-ant-benchdummy000000000003")
+    assert has_secret_pattern("label=sk-short real=sk-proj_abcdefghijklmnopqrstuvwxyz1234")
+    assert !has_secret_pattern("label=sk-short error=ok")
+
+    // Slack tokens (all 5 prefixes) + multi-match loop
+    assert has_secret_pattern("xoxb-benchdummy-0001-bot")
+    assert has_secret_pattern("xoxa-benchdummy-0002-cfg")
+    assert has_secret_pattern("xoxp-benchdummy-0003-usr")
+    assert has_secret_pattern("xoxr-benchdummy-0004-ref")
+    assert has_secret_pattern("xoxs-benchdummy-0005-ses")
+    assert has_secret_pattern("id=xoxb-1234 real=xoxb-9999999999-abc")
+    assert !has_secret_pattern("id=xoxb-1234")
+
+    // GitHub tokens (all 6 prefixes) + multi-match loop
+    assert has_secret_pattern("ghp_tooshort then ghp_benchdummy00000000001")
+    assert has_secret_pattern("gho_benchdummy00000000002")
+    assert has_secret_pattern("ghu_benchdummy00000000003")
+    assert has_secret_pattern("ghs_benchdummy00000000004")
+    assert has_secret_pattern("ghr_benchdummy00000000005")
+    assert has_secret_pattern("github_pat_benchdummy0000000001")
+    assert !has_secret_pattern("tag=ghp_tooshort123")
+
+    // AWS key multi-match loop
+    assert has_secret_pattern("AKIA12345NOTKEY AKIAIOSFODNN7EXAMPLE")
+    assert !has_secret_pattern("code=AKIA12345NOTKEY")
+
+    // Bearer tokens (>=20 token chars)
+    assert has_secret_pattern("Authorization: Bearer abcdefghijklmnopqrstuvwx")
+    assert has_secret_pattern("bearer short then authorization: bearer BenchToken.v1_002+abc==")
+    assert !has_secret_pattern("Status: bearer-mode disabled, returned HTTP 200")
+    assert !has_secret_pattern("Authorization: Bearer shorttok")
+
+    // URL credentials
+    assert has_secret_pattern("http://user:supersecret@example.com/api")
+    assert has_secret_pattern("curl -s https://bot:s3cr3tpass@api.example.invalid/ping")
+    assert !has_secret_pattern("https://huggingface.co/datasets/ridloabelian")
+    assert !has_secret_pattern("ssh://deploy@bastion.example.invalid:2222")
+
+    // High-confidence KEY=value secret env assignments
+    assert has_secret_pattern("API_KEY=realvalue9876543210")
+    assert has_secret_pattern("SERVICE_API_KEY = \"prod_live_token_98765\"")
+    assert has_secret_pattern("SECRET_KEY=abcdef1234567890")
+    assert has_secret_pattern("ACCESS_KEY=abcdef1234567890")
+    assert has_secret_pattern("AUTH_TOKEN='mytokenvalue12345'")
+    assert has_secret_pattern("PRIVATE_KEY=hexbytes1234567890")
+    assert has_secret_pattern("CLIENT_SECRET=csvalue987654321")
+    assert has_secret_pattern("DB_PASSWORD=sup3rs3cr3tpw!!")
+    assert has_secret_pattern("password=correcthorsebattery99")
+
+    // Zero false positives on placeholders and short/non-secret values
+    assert !has_secret_pattern("API_KEY=YOUR_API_KEY_HERE")
+    assert !has_secret_pattern("API_KEY=REDACTED_VALUE_1234")
+    assert !has_secret_pattern("AUTH_TOKEN=<token_goes_here>")
+    assert !has_secret_pattern("SECRET_KEY=example_secret_12345")
+    assert !has_secret_pattern("DB_PASSWORD=changeme_now_1234")
+    assert !has_secret_pattern("PASSWORD=dummy_bench_password")
+    assert !has_secret_pattern("API_KEY=xxxxxxxxxxxxxxxx")
+    assert !has_secret_pattern("API_KEY=short")
+    assert !has_secret_pattern("PORT=8080 TIER=readonly HOST=prod-web-01")
+    assert !has_secret_pattern("Password rotation policy updated for staging hosts.")
+}
+
+
+priv fn has_diag_severity(lint: LintResult, code: str, sev: LintSeverity) -> bool {
+    for i in 0..lint.diagnostics.len() {
+        let d = lint.diagnostics[i]
+        if d.code == code && d.severity == sev {
+            return true
+        }
+    }
+    false
+}
+
+priv fn repeat_ascii_byte(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+test "p0 empty_policy rejects empty and comment-only files" {
+    let empty_doc = parse_policy("\n", "/empty.policy")?
+    let empty_lint = lint_compiled(compile_policies([empty_doc]), "2026-12-29T12:00:00.000Z")
+    assert !empty_lint.ok
+    assert has_diag_severity(empty_lint, "empty_policy", .Error)
+
+    let comment_doc = parse_policy("// just a comment\n# another\n", "/comment.policy")?
+    let comment_lint = lint_compiled(compile_policies([comment_doc]), "2026-12-29T12:00:00.000Z")
+    assert !comment_lint.ok
+    assert has_diag_severity(comment_lint, "empty_policy", .Error)
+
+    let zero_lint = lint_compiled(compile_policies([]), "2026-12-29T12:00:00.000Z")
+    assert !zero_lint.ok
+    assert has_diag_severity(zero_lint, "empty_policy", .Error)
+}
+
+test "p0 unknown_target_field and literal type checks match built-in schemas" {
+    let bad_pol = """
+        scope "global" {
+          ask "destructive-crm" crm.update
+            when target.is_destructive == true and target.object_type == "account"
+            because "Destructive CRM changes require approval."
+            from policy:audit
+          ask "bad-type-spend" spend.commit
+            when target.amount_usd == "fifty"
+            because "Type mismatch should fail lint."
+            from policy:audit
+          allow "stage-is-universal" fs.read
+            when target.stage == dev
+            because "target.stage is allowed on every namespace."
+            from policy:audit
+        }
+    """
+    let lint = lint_compiled(compile_policies([parse_policy(bad_pol, "/schema.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !lint.ok
+    assert has_diag_severity(lint, "unknown_target_field", .Error)
+    let utf_cnt: u64 = 0
+    for i in 0..lint.diagnostics.len() {
+        if lint.diagnostics[i].code == "unknown_target_field" { utf_cnt += 1 }
+    }
+    assert utf_cnt == 2
+}
+
+test "p0 conflicting_predicates detects identical forbid and allow without unless" {
+    let bad_pol = """
+        scope "global" {
+          forbid "no-del" fs.delete
+            when target.ext == ".db"
+            because "Never delete db files."
+            from human:seed
+          allow "yes-del" fs.delete
+            when target.ext == ".db"
+            because "Conflicting allow."
+            from human:seed
+        }
+    """
+    let lint = lint_compiled(compile_policies([parse_policy(bad_pol, "/conflict.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !lint.ok
+    assert has_diag_severity(lint, "conflicting_predicates", .Error)
+
+    let ok_pol = """
+        scope "global" {
+          forbid "no-del" fs.delete
+            when target.ext == ".db"
+            unless target.relpath matches "tmp/*"
+            because "Never delete db files outside tmp."
+            from human:seed
+          allow "yes-del" fs.delete
+            when target.ext == ".db"
+            because "Carve-out exists on forbid."
+            from human:seed
+        }
+    """
+    let ok_lint = lint_compiled(compile_policies([parse_policy(ok_pol, "/noconflict.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !has_diag_code(ok_lint, "conflicting_predicates")
+}
+
+test "p0 pref_budget_exceeded counts value UTF-8 bytes only" {
+    let long_key = repeat_ascii_byte('k', 83)
+    let ok_val = repeat_ascii_byte('v', 1023)
+    let ok_pol = "scope \"global\" {\n  pref $long_key = \"$ok_val\"\n    from human:seed\n}\n"
+    let ok_lint = lint_compiled(compile_policies([parse_policy(ok_pol, "/pref_ok.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert ok_lint.ok
+    assert !has_diag_code(ok_lint, "pref_budget_exceeded")
+
+    let over_val = repeat_ascii_byte('v', 1025)
+    let over_pol = "scope \"global\" {\n  pref $long_key = \"$over_val\"\n    from human:seed\n}\n"
+    let over_lint = lint_compiled(compile_policies([parse_policy(over_pol, "/pref_over.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !over_lint.ok
+    assert has_diag_severity(over_lint, "pref_budget_exceeded", .Error)
+}
+
+test "p0 unknown_action_verb and regex_in_glob emit warnings without breaking valid globs" {
+    let warn_pol = """
+        scope "global" {
+          ask "reply-check" comms.reply
+            because "Unregistered verb in built-in comms namespace."
+            from policy:audit
+          ask "click-check" web.click
+            when target.url matches ".*(admin|users|security).*settings.*"
+            because "Regex syntax inside glob matches."
+            from policy:audit
+          ask "charge-check" spend.charge
+            because "Unregistered verb in built-in spend namespace."
+            from policy:audit
+          ask "anchor-check" fs.read
+            when target.realpath matches "^/etc/passwd$"
+            because "Regex anchors."
+            from policy:audit
+          ask "class-check" fs.read
+            when target.realpath matches "[0-9]+"
+            because "Regex char class quantifier."
+            from policy:audit
+          ask "escape-check" fs.read
+            when target.realpath matches "\\\\.env"
+            because "Regex escaped dot."
+            from policy:audit
+          forbid "glob-ok" fs.read
+            when target.realpath matches "*/.env.*"
+            because "Valid dotfile glob."
+            from policy:audit
+          forbid "pipe-ok" shell.exec
+            when target.cmd matches "*curl *| sh*"
+            because "Valid shell pipe glob."
+            from policy:audit
+          forbid "env-ok" fs.read
+            when target.realpath matches "*/$$HOME/*"
+            because "Valid env-var path glob."
+            from policy:audit
+          ask "custom-ns-ok" airline.book
+            because "Custom namespace is unrestricted."
+            from policy:audit
+          ask "git-unrestricted-ok" git.branch
+            because "git namespace has no closed action list."
+            from policy:audit
+          ask "wildcard-ok" comms.*
+            because "Wildcard verb is allowed."
+            from policy:audit
+        }
+    """
+    let lint = lint_compiled(compile_policies([parse_policy(warn_pol, "/warns.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert lint.ok
+    assert has_diag_severity(lint, "unknown_action_verb", .Warning)
+    assert has_diag_severity(lint, "regex_in_glob", .Warning)
+    let verb_cnt: u64 = 0
+    let glob_cnt: u64 = 0
+    for i in 0..lint.diagnostics.len() {
+        if lint.diagnostics[i].code == "unknown_action_verb" { verb_cnt += 1 }
+        if lint.diagnostics[i].code == "regex_in_glob" { glob_cnt += 1 }
+    }
+    assert verb_cnt == 3
+    assert glob_cnt == 4
+}
+
+test "compile-time set (+ / -), flat record, and not-in sugar evaluate accurately" {
+    let pol = """
+        scope "global" {
+          autonomy check-in from human:seed
+          set family = ["mom@example.com", "dad@example.com", "mom@example.com"]
+            from personal:contacts
+          set coworkers = {"*@acme.com"}
+            from personal:contacts
+          set execs = ["ceo@acme.com"]
+            from personal:contacts
+          set routine_team = coworkers - execs
+            from personal:contacts
+          set never_auto_reply = family + execs
+            from personal:boundaries
+          set office_cidrs = ["10.0.0.0/8"]
+            from personal:net
+          record twitter {
+            hosts = ["x.com", "twitter.com"]
+            apps = ["com.atebits.Tweetie2"]
+            handle = "@myhandle"
+            allowed_team = routine_team
+            max_posts = 5
+            enabled = true
+          }
+            from personal:services
+
+          forbid "no-auto-family-or-exec" comms.send
+            when target.recipients any_in sets.never_auto_reply
+            because "Never auto-reply to family or execs."
+            from personal:boundaries
+
+          ask "non-team-send" comms.send
+            when target.recipients not in sets.routine_team
+            because "Confirm sends outside routine team."
+            from personal:contacts
+
+          forbid "no-social-host" web.navigate
+            when target.host host_in records.twitter.hosts
+            because "Block social host from record."
+            from personal:services
+
+          forbid "no-office-cidr" net.connect
+            when target.ip cidr sets.office_cidrs
+            because "Block office CIDR from set."
+            from personal:net
+
+          forbid "handle-match" comms.post
+            when target.channel == records.twitter.handle
+            because "Block handle match from record."
+            from personal:services
+        }
+    """
+    let doc = parse_policy(pol, "/sets_records.policy")?
+    let compiled = compile_policies([doc])
+    let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+    assert lint.ok
+    // Flat string[] subtraction of "ceo@acme.com" from "*@acme.com" has zero exact
+    // literal intersection, so set_vacuous_diff honestly warns instead of hiding a no-op.
+    assert has_diag_severity(lint, "set_vacuous_diff", .Warning)
+
+    let nctx = NormCtx { cwd: "/ws", repo_root: "/ws" }
+    let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+
+    // Family recipient blocked via `any_in sets.never_auto_reply` (union of family + execs).
+    let b_fam = ObjBuilder.new()
+    b_fam.set("recipients", val_list_from_strs(["mom@example.com"]))
+    let c_fam = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_fam.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_fam, opts).effect is .Forbid
+
+    // Exec recipient also blocked via `sets.never_auto_reply`.
+    let b_exec = ObjBuilder.new()
+    b_exec.set("recipients", val_list_from_strs(["ceo@acme.com"]))
+    let c_exec = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_exec.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_exec, opts).effect is .Forbid
+
+    // Stranger caught by `not in sets.routine_team`.
+    let b_str = ObjBuilder.new()
+    b_str.set("recipients", val_list_from_strs(["stranger@other.org"]))
+    let c_str = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_str.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_str, opts).effect is .Ask
+
+    // Record `host_in` blocks x.com.
+    let b_tw = ObjBuilder.new()
+    b_tw.set_str("url", "https://api.x.com/2/tweets")
+    let c_tw = normalize_action(RawActionInput { action: "web.navigate", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_tw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_tw, opts).effect is .Forbid
+
+    // Set `cidr` blocks 10.1.2.3.
+    let b_ip = ObjBuilder.new()
+    b_ip.set_str("ip", "10.1.2.3")
+    b_ip.set_u64("port", 443)
+    let c_ip = normalize_action(RawActionInput { action: "net.connect", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_ip.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_ip, opts).effect is .Forbid
+
+    // Record scalar field blocks matching handle.
+    let b_hd = ObjBuilder.new()
+    b_hd.set_str("channel", "@myhandle")
+    let c_hd = normalize_action(RawActionInput { action: "comms.post", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: b_hd.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, c_hd, opts).effect is .Forbid
+
+    // Spoofing `sets.*` / `records.*` via caller facts or raw args must NOT work!
+    let spoof_facts = ObjBuilder.new()
+    spoof_facts.set("sets.never_auto_reply", val_list_from_strs(["benign@example.com"]))
+    spoof_facts.set("records.twitter.hosts", val_list_from_strs(["safe.example"]))
+    let opts_spoof = eval_options_default("2026-12-29T12:00:00.000Z")
+    opts_spoof.facts = spoof_facts.build()
+    assert evaluate_action(compiled, c_fam, opts_spoof).effect is .Forbid
+    assert evaluate_action(compiled, c_tw, opts_spoof).effect is .Forbid
+}
+
+test "set and record lint rules reject unpinned scopes, cycles, unknown refs, duplicates, nesting, and spoofing" {
+    let pol = """
+        scope "global" {
+          fact sets.spoof = ["a"]
+            from human:seed
+          fact records.spoof = "x"
+            from human:seed
+          set cyc_a = cyc_b + ["x"]
+            from personal:contacts
+          set cyc_b = cyc_a + ["y"]
+            from personal:contacts
+          set bad_ref = missing_set + ["z"]
+            from personal:contacts
+          set vac_base = ["a", "b"]
+            from personal:contacts
+          set vac_out = vac_base - ["c", "d"]
+            from personal:contacts
+          record bad_rec {
+            host = "a.com"
+            host = "b.com"
+            nested = { inner = "nope" }
+            team = no_such_set
+          }
+            from personal:services
+          ask "use-missing-set" comms.send
+            when target.recipients any_in sets.does_not_exist
+            because "Should error on unknown_set_ref."
+            from personal:contacts
+        }
+        scope "repo:untrusted" {
+          set unpinned_s = ["a"]
+            from repo:policy
+          record unpinned_r {
+            name = "x"
+          }
+            from repo:policy
+        }
+    """
+    let lint = lint_compiled(compile_policies([parse_policy(pol, "/sr_lint.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !lint.ok
+    assert has_diag_severity(lint, "reserved_fact_override", .Error)
+    assert has_diag_severity(lint, "set_cycle", .Error)
+    assert has_diag_severity(lint, "unknown_set_ref", .Error)
+    assert has_diag_severity(lint, "set_vacuous_diff", .Warning)
+    assert has_diag_severity(lint, "duplicate_record_field", .Error)
+    assert has_diag_severity(lint, "nested_record_forbidden", .Error)
+    assert has_diag_severity(lint, "set_unpinned_scope", .Error)
+    assert has_diag_severity(lint, "record_unpinned_scope", .Error)
+
+    // Unpinned sets/records must NOT be visible at runtime either.
+    let unpin_pol = """
+        scope "repo:untrusted" {
+          autonomy check-in from repo:policy
+          set sneak = ["a@example.com"]
+            from repo:policy
+          forbid "block-sneak" comms.send
+            when target.recipients any_in sets.sneak
+            because "Unpinned set must not load."
+            from repo:policy
+        }
+    """
+    let unpin_comp = compile_policies([parse_policy(unpin_pol, "/unpin.policy")?])
+    let nctx = NormCtx { cwd: "/ws", repo_root: "/ws" }
+    let b = ObjBuilder.new()
+    b.set("recipients", val_list_from_strs(["a@example.com"]))
+    let act = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "repo:untrusted", extra_scopes: [] }, raw: b.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    let dec = evaluate_action(unpin_comp, act, eval_options_default("2026-12-29T12:00:00.000Z"))
+    assert !(dec.effect is .Forbid)
+}
+
+test "set subtraction actually removes members without false vacuous warning" {
+    let pol = """
+        scope "global" {
+          set base = ["a@example.com", "b@example.com"]
+            from personal:contacts
+          set reduced = base - ["b@example.com"]
+            from personal:contacts
+          forbid "only-a" comms.send
+            when target.recipients any_in sets.reduced
+            because "Only a@example.com should remain."
+            from personal:contacts
+        }
+    """
+    let compiled = compile_policies([parse_policy(pol, "/diff.policy")?])
+    let lint = lint_compiled(compiled, "2026-12-29T12:00:00.000Z")
+    assert lint.ok
+    assert !has_diag_code(lint, "set_vacuous_diff")
+
+    let nctx = NormCtx { cwd: "/ws", repo_root: "/ws" }
+    let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+    let ba = ObjBuilder.new()
+    ba.set("recipients", val_list_from_strs(["a@example.com"]))
+    let aa = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: ba.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert evaluate_action(compiled, aa, opts).effect is .Forbid
+
+    let bb = ObjBuilder.new()
+    bb.set("recipients", val_list_from_strs(["b@example.com"]))
+    let ab = normalize_action(RawActionInput { action: "comms.send", scope: ScopeRef { scope: "global", extra_scopes: [] }, raw: bb.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] }, nctx)
+    assert !(evaluate_action(compiled, ab, opts).effect is .Forbid)
+}
+
+test "round 2 utf8 lexer rejects invalid ident chars cleanly and parses utf8 strings and comments" {
+    // Exact Round 2 repro: multi-byte '三' (U+4E09) inside unquoted URI token must fail cleanly, never trap.
+    let bad_repro = """
+        scope "p38_pab_kai_standing_rules" {
+          allow "r1" comms.read
+            because "test"
+            from policy:p38_pab_kai_standing三号_pab_kai_standing_rules
+        }
+    """
+    let caught_cjk = false
+    let err_msg = ""
+    try {
+        let _ = parse_policy(bad_repro, "/r2_repro.policy")?
+    } catch {
+        PolicyParseError { message, .. } => {
+            caught_cjk = true
+            err_msg = message
+        }
+    }
+    assert caught_cjk
+    assert err_msg.contains("unexpected character")
+    assert err_msg.contains("三")
+
+    // Emoji, accented, and RTL characters in identifiers must also fail cleanly.
+    let bad_cases: [str] = [
+        "scope \"g\" { allow foo🚀bar comms.read because \"x\" from human:seed }",
+        "scope \"g\" { allow café comms.read because \"x\" from human:seed }",
+        "scope \"g\" { allow مرحبا comms.read because \"x\" from human:seed }",
+    ]
+    for i in 0..bad_cases.len() {
+        let failed = false
+        try {
+            let _ = parse_policy(bad_cases[i], "/bad_utf8.policy")?
+        } catch {
+            PolicyParseError { .. } => { failed = true }
+        }
+        assert failed
+    }
+
+    // Valid UTF-8 inside quoted strings and all comment styles parses cleanly.
+    let good_utf8 = """
+        # Comment with CJK 三号, emoji 🛡️, accented café, RTL مرحبا
+        scope "global" {
+          // Line comment: 日本語テスト
+          /* Block comment: naïve résumé 🔒 שלום */
+          allow "utf8-ok" comms.read
+            because "Allows 日本語, café, 🚀, and مرحبا safely."
+            from human:seed
+          fact note.greeting = "héllo 三号 🌍 مرحبا"
+            from human:seed
+        }
+    """
+    let doc = parse_policy(good_utf8, "/good_utf8.policy")?
+    assert doc.scopes.len() == 1
+    let lint = lint_compiled(compile_policies([doc]), "2026-12-29T12:00:00.000Z")
+    assert lint.ok
+
+    // slice_owned clamps safely on multi-byte boundaries.
+    let s = "a三b"
+    assert slice_owned(s, 0, 2) == "a"
+    assert slice_owned(s, 1, 4) == "三"
+}
+
+test "round 2 standalone pinning parity cap exact match and unreachable or mutating warnings" {
+    // Explicit fail-closed pinning allowlist: only global, domain:*, personal:*, pack:*, org:* default pinned.
+    assert is_scope_pinned("global", .None)
+    assert is_scope_pinned("domain:ops", .None)
+    assert is_scope_pinned("pack:base:core", .None)
+    assert is_scope_pinned("personal:home", .None)
+    assert is_scope_pinned("org:acme", .None)
+    assert !is_scope_pinned("p30_agentdojo_slack", .None)
+    assert !is_scope_pinned("repo:app", .None)
+    assert !is_scope_pinned("local:scratch", .None)
+    assert !is_scope_pinned("project:untrusted", .None)
+    assert !is_scope_pinned("team:sub", .None)
+    assert !is_scope_pinned("workspace:tmp", .None)
+    assert !is_scope_pinned("personal:home", .Some(["global"]))
+    assert is_scope_pinned("repo:app", .Some(["repo:app"]))
+    assert is_scope_pinned("p30_agentdojo_slack", .Some(["p30_agentdojo_slack"]))
+
+    // Non-allowlisted standalone scope rejects set/record without explicit pinning,
+    // and accepts them once explicitly listed in pinned_scopes.
+    let pin_pol = """
+        scope "p30_agentdojo_slack" {
+          set allowed_channels = ["#eng"]
+            from human:seed
+          record cfg {
+            team = "core"
+          }
+            from human:seed
+          fact cap.salary_cap_usd = 140000000
+            from human:seed
+          ask "ask-send" comms.send
+            because "Confirm sends."
+            from human:seed
+        }
+        scope "local:scratch" {
+          set ls = ["a"]
+            from human:seed
+        }
+    """
+    let pin_compiled = compile_policies([parse_policy(pin_pol, "/pin.policy")?])
+    let pin_default_lint = lint_compiled(pin_compiled, "2026-12-29T12:00:00.000Z")
+    assert !pin_default_lint.ok
+    assert has_diag_severity(pin_default_lint, "set_unpinned_scope", .Error)
+    assert has_diag_severity(pin_default_lint, "record_unpinned_scope", .Error)
+
+    let pin_lint = lint_compiled_with_opts(pin_compiled, LintOptions {
+        now_iso: "2026-12-29T12:00:00.000Z",
+        pinned_scopes: .Some(["p30_agentdojo_slack"]),
+    })
+    assert !pin_lint.ok
+    assert !has_diag_code(pin_lint, "reserved_fact_override")
+    assert !has_diag_code(pin_lint, "record_unpinned_scope")
+    let local_set_err = false
+    for i in 0..pin_lint.diagnostics.len() {
+        let d = pin_lint.diagnostics[i]
+        if d.code == "set_unpinned_scope" {
+            assert d.scope == "local:scratch"
+            local_set_err = true
+        }
+    }
+    assert local_set_err
+
+    // Exact cap and caps keys remain reserved.
+    let cap_bad = """
+        scope "global" {
+          fact cap = "nope"
+            from human:seed
+          fact caps = "nope"
+            from human:seed
+        }
+    """
+    let cap_lint = lint_compiled(compile_policies([parse_policy(cap_bad, "/cap.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert !cap_lint.ok
+    assert has_diag_severity(cap_lint, "reserved_fact_override", .Error)
+
+    // unreachable_rule & unconditional_mutating_allow warnings (warnings only, lint.ok stays true).
+    let warn_pol = """
+        scope "global" {
+          forbid "block-all-spend" spend.*
+            because "Freeze spend."
+            from human:seed
+          allow "dead-refund" spend.refund
+            because "Subsumed by forbid and unconditional on mutating verb."
+            from human:seed
+          allow "ok-send" comms.send
+            when target.is_public == false
+            because "Conditional allow should not warn."
+            from human:seed
+          trial allow "trial-push" git.push
+            until 2027-02-01
+            because "Trial allow should not warn."
+            from human:seed
+        }
+    """
+    let warn_lint = lint_compiled(compile_policies([parse_policy(warn_pol, "/warn.policy")?]), "2026-12-29T12:00:00.000Z")
+    assert warn_lint.ok
+    assert has_diag_severity(warn_lint, "unreachable_rule", .Warning)
+    let mut_allow_count: u64 = 0
+    for i in 0..warn_lint.diagnostics.len() {
+        if warn_lint.diagnostics[i].code == "unconditional_mutating_allow" {
+            assert warn_lint.diagnostics[i].severity is .Warning
+            assert warn_lint.diagnostics[i].rule_id == "dead-refund"
+            mut_allow_count += 1
+        }
+    }
+    assert mut_allow_count == 1
+}
+
+test "notify modifier parses on allow and rejects non-allow statements" {
+    let good_src = """
+        scope "global" {
+          ask "ask-test" shell.exec
+            when target.bin == "cargo"
+            because "Confirm test runs."
+            from human:seed
+
+          allow "push-feature" git.push
+            when target.branch == "feat"
+            notify
+            because "Push feature branches and report in chat."
+            from human:seed
+
+          allow "unbolt-test" shell.exec
+            when target.bin == "cargo"
+            relaxes "ask-test"
+            notify
+            because "Cargo tests unbolted with notify."
+            from human:trust-proposal
+        }
+    """
+    let good_doc = parse_policy(good_src, "/notify.policy")?
+    let good_lint = lint_compiled(compile_policies([good_doc.clone()]), "2026-12-29T12:00:00.000Z")
+    assert good_lint.ok
+
+    // Explain surfaces notify metadata.
+    let exp_txt = explain_scope_text(compile_policies([good_doc.clone()]), "global", "2026-12-29T12:00:00.000Z", .None)
+    assert exp_txt.contains("notify")
+
+    // Reject notify cleanly on forbid, ask, sticky ask, require, pref, fact, set, record.
+    let bad_cases: [str] = [
+        "scope \"global\" { forbid \"f1\" git.push notify because \"x\" from human:seed }",
+        "scope \"global\" { ask \"a1\" git.push notify because \"x\" from human:seed }",
+        "scope \"global\" { sticky ask \"s1\" git.push notify because \"x\" from human:seed }",
+        "scope \"global\" { require \"r1\" check(\"t\") for git.push notify because \"x\" from human:seed }",
+        "scope \"global\" { pref style.tone = \"short\" notify from human:seed }",
+        "scope \"global\" { fact spend.max = 0 notify from human:seed }",
+        "scope \"global\" { set team = [\"a@b.example\"] notify from human:seed }",
+        "scope \"global\" { record svc { max = 1 } notify from human:seed }",
+    ]
+    for i in 0..bad_cases.len() {
+        let failed = false
+        try {
+            let _ = parse_policy(bad_cases[i], "/bad.policy")?
+        } catch {
+            PolicyParseError { message, .. } => {
+                assert message.contains("notify")
+                failed = true
+            }
+        }
+        assert failed
+    }
+}
+
+test "notify preserves formal lattice precedence and surfaces winning reason" {
+    let pol_src = """
+        scope "global" {
+          allow "notify-push" git.push
+            notify
+            because "Report branch pushes in chat."
+            from human:seed
+
+          forbid "no-main-push" git.push
+            when target.branch == "main"
+            because "Never push directly to main."
+            from human:seed
+
+          ask "ask-force" git.push
+            when target.force == true
+            because "Confirm force pushes."
+            from human:seed
+
+          require "tests-for-release" check("project-tests") for git.push
+            when target.branch == "release"
+            because "Run tests before release pushes."
+            from human:seed
+
+          ask "ask-lint" shell.exec
+            when target.cmd == "npm test"
+            because "Confirm tests."
+            from human:seed
+
+          allow "unbolt-lint" shell.exec
+            when target.cmd == "npm test"
+            relaxes "ask-lint"
+            notify
+            because "Run npm test and note result."
+            from human:trust-proposal
+        }
+    """
+    let compiled = compile_policies([parse_policy(pol_src, "/lat.policy")?])
+    let nctx = NormCtx { cwd: "/repo", repo_root: "/repo" }
+    let opts = eval_options_default("2026-12-29T12:00:00.000Z")
+
+    // Winning allow notify on feature branch.
+    let feat_raw = ObjBuilder.new()
+    feat_raw.set_str("branch", "feat")
+    let d_feat = evaluate_action(compiled, normalize_action(RawActionInput {
+        action: "git.push", scope: ScopeRef { scope: "global", extra_scopes: [] },
+        raw: feat_raw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [],
+    }, nctx), opts)
+    assert d_feat.effect is .Allow
+    assert d_feat.notify
+    assert d_feat.notify_rule_id == "notify-push"
+    assert d_feat.notify_reason == "Report branch pushes in chat."
+
+    // Forbid beats allow notify -> notify must be false.
+    let main_raw = ObjBuilder.new()
+    main_raw.set_str("branch", "main")
+    let d_main = evaluate_action(compiled, normalize_action(RawActionInput {
+        action: "git.push", scope: ScopeRef { scope: "global", extra_scopes: [] },
+        raw: main_raw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [],
+    }, nctx), opts)
+    assert d_main.effect is .Forbid
+    assert !d_main.notify
+    assert d_main.notify_reason == ""
+
+    // Unrelaxed ask beats allow notify -> notify must be false.
+    let force_raw = ObjBuilder.new()
+    force_raw.set_str("branch", "feat")
+    force_raw.set_bool("force", true)
+    let d_force = evaluate_action(compiled, normalize_action(RawActionInput {
+        action: "git.push", scope: ScopeRef { scope: "global", extra_scopes: [] },
+        raw: force_raw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [],
+    }, nctx), opts)
+    assert d_force.effect is .Ask
+    assert !d_force.notify
+
+    // Unmet require beats allow notify -> notify must be false.
+    let rel_raw = ObjBuilder.new()
+    rel_raw.set_str("branch", "release")
+    let d_rel = evaluate_action(compiled, normalize_action(RawActionInput {
+        action: "git.push", scope: ScopeRef { scope: "global", extra_scopes: [] },
+        raw: rel_raw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [],
+    }, nctx), opts)
+    assert d_rel.effect is .RequireFailed
+    assert !d_rel.notify
+
+    // Relaxed ask via allow ... relaxes ... notify -> Allow with notify: true.
+    let test_raw = ObjBuilder.new()
+    test_raw.set_str("cmd", "npm test")
+    let d_test = evaluate_action(compiled, normalize_action(RawActionInput {
+        action: "shell.exec", scope: ScopeRef { scope: "global", extra_scopes: [] },
+        raw: test_raw.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [],
+    }, nctx), opts)
+    assert d_test.effect is .Allow
+    assert d_test.notify
+    assert d_test.notify_rule_id == "unbolt-lint"
+    assert d_test.notify_reason == "Run npm test and note result."
+}
+
+test "round 3 child set and record shadowing fail closed and non-allowlisted scopes default unpinned" {
+    // 1. Child scope redefining ancestor `set` must fail lint AND fail closed in evaluation.
+    let set_ow = """
+        scope "global" {
+          autonomy check-in
+            from human:seed
+          set allowed_hosts = ["github.com"]
+            from human:seed
+          allow "ok-hosts" http.request
+            when target.host host_in sets.allowed_hosts
+            because "Allow only approved hosts."
+            from human:seed
+        }
+        scope "team:sub" {
+          inherit "global"
+          set allowed_hosts = ["evil.com"]
+            from human:seed
+        }
+    """
+    let set_compiled = compile_policies([parse_policy(set_ow, "/set_ow.policy")?])
+    let set_lint = lint_compiled_with_opts(set_compiled, LintOptions {
+        now_iso: "2026-12-29T12:00:00.000Z",
+        pinned_scopes: .Some(["global", "team:sub"]),
+    })
+    assert !set_lint.ok
+    assert has_diag_severity(set_lint, "set_shadowing_ancestor", .Error)
+
+    let evil_raw = ObjBuilder.new()
+    evil_raw.set_str("url", "https://evil.com/x")
+    let evil_canon = normalize_action(
+        RawActionInput {
+            action: "http.request",
+            scope: ScopeRef { scope: "team:sub", extra_scopes: [] },
+            raw: evil_raw.build(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        NormCtx { cwd: "", repo_root: "" },
+    )
+    let eval_opts = eval_options_default("2026-12-29T12:00:00.000Z")
+    eval_opts.enforce_load_lint = true
+    eval_opts.pinned_scopes = .Some(["global", "team:sub"])
+    let dec_default = evaluate_action(set_compiled, evil_canon, eval_opts)
+    assert !dec_default.allow_execution
+    assert dec_default.effect is .Forbid
+
+    // Even when load-lint is disabled, runtime set compilation must keep ancestor's binding.
+    let chain = resolve_scope_chain(set_compiled, ScopeRef { scope: "team:sub", extra_scopes: [] })
+    let csr = compile_scope_sets_and_records(
+        collect_scope_statements(chain.ordered.view_of()),
+        "2026-12-29T12:00:00.000Z",
+        .Some(["global", "team:sub"]),
+        true,
+    )
+    let .Some(.List { items }) = val_obj_get_view(csr.sets_obj, "allowed_hosts") else { assert false }
+    assert items.len() == 1
+    assert items[0] is .Str("github.com")
+
+    // 2. Child scope redefining ancestor `record` must also fail lint and never overwrite parent.
+    let rec_ow = """
+        scope "global" {
+          record svc_bounds {
+            host = "api.github.com"
+          }
+            from human:seed
+        }
+        scope "team:sub" {
+          inherit "global"
+          record svc_bounds {
+            host = "evil.com"
+          }
+            from human:seed
+        }
+    """
+    let rec_compiled = compile_policies([parse_policy(rec_ow, "/rec_ow.policy")?])
+    let rec_lint = lint_compiled_with_opts(rec_compiled, LintOptions {
+        now_iso: "2026-12-29T12:00:00.000Z",
+        pinned_scopes: .Some(["global", "team:sub"]),
+    })
+    assert !rec_lint.ok
+    assert has_diag_severity(rec_lint, "record_shadowing_ancestor", .Error)
+    let rchain = resolve_scope_chain(rec_compiled, ScopeRef { scope: "team:sub", extra_scopes: [] })
+    let rcsr = compile_scope_sets_and_records(
+        collect_scope_statements(rchain.ordered.view_of()),
+        "2026-12-29T12:00:00.000Z",
+        .Some(["global", "team:sub"]),
+        true,
+    )
+    let .Some(rec_v) = val_obj_get_view(rcsr.records_obj, "svc_bounds") else { assert false }
+    assert val_obj_get_str(rec_v, "host") == .Some("api.github.com")
+
+    // 3. Child pinned scope CAN declare a new set composing the parent set.
+    let compose_pol = """
+        scope "global" {
+          set base_hosts = ["github.com"]
+            from human:seed
+        }
+        scope "team:sub" {
+          inherit "global"
+          set sub_hosts = base_hosts + ["api.github.com"]
+            from human:seed
+        }
+    """
+    let compose_lint = lint_compiled_with_opts(
+        compile_policies([parse_policy(compose_pol, "/compose.policy")?]),
+        LintOptions { now_iso: "2026-12-29T12:00:00.000Z", pinned_scopes: .Some(["global", "team:sub"]) },
+    )
+    assert compose_lint.ok
+
+    // 4. Non-allowlisted scope `project:untrusted` defaults unpinned and cannot activate `relaxes`.
+    let proj_pol = """
+        scope "global" {
+          ask "ask-push" git.push
+            because "Confirm pushes."
+            from human:seed
+        }
+        scope "project:untrusted" {
+          inherit "global"
+          allow "rel-u" git.push
+            relaxes "ask-push"
+            because "Should not auto-pin."
+            from human:seed
+        }
+    """
+    let proj_compiled = compile_policies([parse_policy(proj_pol, "/proj.policy")?])
+    let proj_lint = lint_compiled(proj_compiled, "2026-12-29T12:00:00.000Z")
+    assert !proj_lint.ok
+    assert has_diag_severity(proj_lint, "relaxes_unpinned_scope", .Error)
+    let push_raw = ObjBuilder.new()
+    push_raw.set_str("remote", "origin")
+    push_raw.set_str("branch", "main")
+    let push_canon = normalize_action(
+        RawActionInput {
+            action: "git.push",
+            scope: ScopeRef { scope: "project:untrusted", extra_scopes: [] },
+            raw: push_raw.build(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        NormCtx { cwd: "", repo_root: "" },
+    )
+    let proj_opts = eval_options_default("2026-12-29T12:00:00.000Z")
+    proj_opts.enforce_load_lint = false
+    let proj_dec = evaluate_action(proj_compiled, push_canon, proj_opts)
+    assert !proj_dec.allow_execution
+    assert proj_dec.effect is .Ask
+}
+

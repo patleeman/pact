@@ -1,0 +1,48 @@
+{
+  "cwd": "/tmp/pact-ios",
+  "repoRoot": "/tmp/pact-ios",
+  "cases": [
+    {
+      "name": "forbids writing provisioning profile",
+      "action": "fs.write",
+      "scope": "pack:domain:ios-mobile",
+      "raw": { "path": "ios/App.mobileprovision" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before TestFlight upload script",
+      "action": "shell.exec",
+      "scope": "pack:domain:ios-mobile",
+      "raw": { "cmd": "scripts/testflight.sh --upload" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before xcodebuild archive",
+      "action": "shell.exec",
+      "scope": "pack:domain:ios-mobile",
+      "raw": { "cmd": "xcodebuild archive -scheme App" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows xcodegen generate",
+      "action": "shell.exec",
+      "scope": "pack:domain:ios-mobile",
+      "raw": { "cmd": "xcodegen generate" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows xcodebuild test",
+      "action": "shell.exec",
+      "scope": "pack:domain:ios-mobile",
+      "raw": { "cmd": "xcodebuild test -scheme App -destination 'platform=iOS Simulator'" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes ios signing preference in chat",
+      "kind": "context",
+      "scope": "pack:domain:ios-mobile",
+      "surface": "chat",
+      "expect": { "prefs": ["ios.signing"] }
+    }
+  ]
+}

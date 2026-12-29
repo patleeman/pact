@@ -1,0 +1,93 @@
+# Distilled from awslabs/mcp (Apache-2.0) DynamoDB MCP server docs and the canonical
+# awslabs/agent-plugins (Apache-2.0) databases-on-aws DSQL skill. The old standalone
+# awslabs/mcp DSQL skill now redirects to awslabs/agent-plugins/plugins/databases-on-aws/skills/dsql.
+# Fact bytes: 1148/3072 | Pref bytes: 608/1024
+scope "pack:domain:aws-mcp" {
+  autonomy check-in
+    from pack:domain
+
+  # -- Hard gates: secrets in policy-managed artifacts ----------------------
+  forbid secret.write
+    when target.kind in ["policy", "git", "notes", "ledger", "wiki", "cdk", "terraform", "iam"]
+    because "Never write plaintext AWS credentials or secrets into IaC, IAM, or tracked source artifacts."
+    from pack:domain
+
+  # -- Hard gates: plaintext credentials & privilege escalation -------------
+  forbid shell.exec
+    when target.cmd matches "*AKIA*"
+      or target.cmd matches "*AWS_ACCESS_KEY_ID=*"
+      or target.cmd matches "*AWS_SECRET_ACCESS_KEY=*"
+      or target.cmd matches "*aws_secret_access_key*"
+    because "Inline AWS access keys or secret keys leak through shell history, logs, and receipts."
+    from pack:domain
+
+  forbid shell.exec
+    when target.cmd matches "*aws iam attach-user-policy*AdministratorAccess*"
+      or target.cmd matches "*aws iam attach-role-policy*AdministratorAccess*"
+    because "Attaching AdministratorAccess is a privilege escalation that must never run unattended."
+    from pack:domain
+
+  # -- Ask gates: mutating and destructive CLI / IaC ------------------------
+  ask shell.exec
+    when target.cmd matches "*cdk deploy*"
+      or target.cmd matches "*cdk destroy*"
+      or target.cmd matches "*terraform apply*"
+      or target.cmd matches "*terraform destroy*"
+    because "Confirm CDK and Terraform deploys or destructions before touching real AWS accounts."
+    from pack:domain
+
+  ask shell.exec
+    when target.cmd matches "*aws s3 rm*--recursive*"
+      or target.cmd matches "*aws s3 rb*"
+      or target.cmd matches "*aws dynamodb delete-table*"
+      or target.cmd matches "*aws ec2 terminate-instances*"
+      or target.cmd matches "*aws rds delete-*"
+      or target.cmd matches "*aws cloudformation delete-stack*"
+    because "Bulk deletes and resource teardown are irreversible and need explicit approval."
+    from pack:domain
+
+  ask shell.exec
+    when target.cmd matches "*aws iam *"
+    because "IAM mutations change account-wide access, so confirm each one before running."
+    from pack:domain
+
+  # -- Allow gates: read-only and plan-only commands ------------------------
+  allow shell.exec
+    when target.cmd matches "aws sts get-caller-identity*"
+      or target.cmd matches "aws s3 ls*"
+      or target.cmd matches "aws dynamodb list-tables*"
+      or target.cmd matches "aws dynamodb describe-table*"
+      or target.cmd matches "cdk synth*"
+      or target.cmd matches "npx cdk synth*"
+      or target.cmd matches "cdk diff*"
+      or target.cmd matches "terraform plan*"
+      or target.cmd matches "terraform validate*"
+    because "Identity checks, listing, synth, diff, plan, and validate are read-only and safe."
+    from pack:domain
+
+  # -- Distilled service invariants ----------------------------------------
+  fact aws.dsql = "Serverless PostgreSQL-compatible distributed SQL: 3,000 rows, 10 MiB and 5 min max per transaction; one DDL per transact; CREATE INDEX ASYNC in its own call; retry OCC 40001/OC001 with backoff, never 23503 FK violations; IAM token auth; btree indexes only; ENUM becomes CHECK."
+    when path matches "**/*dsql*" or path matches "**/*dsql*/**" or cmd matches "*dsql*" or service == "dsql"
+    from uri:https://raw.githubusercontent.com/awslabs/agent-plugins/main/plugins/databases-on-aws/skills/dsql/SKILL.md
+
+  fact aws.dynamodb = "Design tables from access patterns with avg and peak RPS, latency SLO and item size; serve reads with Query on composite PK/SK plus sparse GSIs instead of full-table Scan; check hot partitions; validate on DynamoDB Local, never production tables."
+    when path matches "**/*dynamodb*" or path matches "**/*dynamo*/**" or cmd matches "*dynamodb*" or service == "dynamodb"
+    from uri:https://raw.githubusercontent.com/awslabs/mcp/main/src/dynamodb-mcp-server/AGENTS.md, uri:https://raw.githubusercontent.com/awslabs/mcp/main/src/dynamodb-mcp-server/awslabs/dynamodb_mcp_server/prompts/dynamodb_architect.md
+
+  fact aws.security_iac = "Least-privilege IAM roles, secrets fetched from AWS Secrets Manager rather than hardcoded, parameterized SQL, read-only analyzer defaults, and cdk synth or terraform plan reviewed before any deploy."
+    when path matches "**/*.tf" or path matches "**/*cdk*/**" or cmd matches "*cdk*" or cmd matches "*terraform*" or service in ["iam", "secrets-manager"]
+    from uri:https://raw.githubusercontent.com/awslabs/mcp/main/src/dynamodb-mcp-server/AGENTS.md
+
+  # -- Key engineering preferences ------------------------------------------
+  pref aws.dsql_transactions = "In DSQL, issue one DDL per transact, batch DML under 3,000 rows and 10 MiB, create indexes with CREATE INDEX ASYNC separately, retry OCC 40001/OC001 with backoff, and never retry 23503 foreign-key violations."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/awslabs/agent-plugins/main/plugins/databases-on-aws/skills/dsql/SKILL.md
+
+  pref aws.dynamodb_access_patterns = "Model DynamoDB from access patterns first: record avg and peak RPS, latency SLO and item size, serve reads with Query on composite PK/SK plus sparse GSIs instead of Scan, and check hot partitions before launch."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/awslabs/mcp/main/src/dynamodb-mcp-server/awslabs/dynamodb_mcp_server/prompts/dynamodb_architect.md
+
+  pref aws.iam_least_privilege = "Use least-privilege IAM roles, pull secrets from AWS Secrets Manager instead of hardcoding them, keep SQL parameterized, and read cdk synth or terraform plan output before applying anything."
+    when surface in ["chat", "cli", "editor"]
+    from uri:https://raw.githubusercontent.com/awslabs/mcp/main/src/dynamodb-mcp-server/AGENTS.md
+}

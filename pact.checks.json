@@ -1,0 +1,6 @@
+{
+  "typecheck": ["blood", "--db", ".blood-db", "check"],
+  "tests": ["blood", "--db", ".blood-db", "test"],
+  "packs": ["./blood-pact", "check", "packs/"],
+  "conformance": ["./blood-pact", "conformance", "conformance/v1/fixtures.json"]
+}

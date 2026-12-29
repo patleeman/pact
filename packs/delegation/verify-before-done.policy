@@ -1,0 +1,26 @@
+# Delegation starter pack: verify-before-done.
+# Canonical v1 pack from spec §12.
+scope "pack:delegation:verify-before-done" {
+  inherit "pack:base:core"
+  autonomy check-in
+    from pack:delegation
+
+  require "verify-require-tests" check("project-tests") for git.push
+    because "Run project build and tests before pushing changes."
+    from pack:delegation
+
+  require "verify-require-reviewer" reviewer for agent.land
+    when actor.tier < frontier
+    because "Require independent review before landing output from non-frontier or unknown models."
+    from pack:delegation
+
+  trial ask "verify-trial-fork-hygiene" agent.fork
+    when target.has_regex == true or target.has_code_block == true
+    until 2027-02-01
+    because "Measure outcome-only fork briefs before gating."
+    from pack:delegation
+
+  pref eng.reporting = "Lead with what changed and any failed or skipped checks. Skip SHAs and passing counts unless asked."
+    when surface == "chat"
+    from pack:delegation
+}

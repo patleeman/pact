@@ -1,0 +1,103 @@
+{
+  "cwd": "/tmp/pact-supabase",
+  "repoRoot": "/tmp/pact-supabase",
+  "cases": [
+    {
+      "name": "forbids writing service role secrets to frontend kind",
+      "action": "secret.write",
+      "scope": "pack:domain:supabase",
+      "raw": { "kind": "frontend" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY inline",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY=placeholder node build.js" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids SUPABASE_SERVICE_ROLE_KEY with safe local command",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "SUPABASE_SERVICE_ROLE_KEY=placeholder supabase status" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids destructive sql.exec against prod",
+      "action": "sql.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "statement": "DROP TABLE users;", "env": "prod", "is_destructive": true },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids TRUNCATE through shell",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "psql \"$DATABASE_URL\" -c \"TRUNCATE TABLE sessions;\"" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks before supabase db push",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase db push" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before supabase db reset --linked",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase db reset --linked" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks before edge function deploy",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase functions deploy send-email" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "blocks compound smuggling supabase status && supabase db push",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase status && supabase db push" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows supabase status",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase status" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows supabase db diff",
+      "action": "shell.exec",
+      "scope": "pack:domain:supabase",
+      "raw": { "cmd": "supabase db diff -f add_index" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "pushes RLS, auth, and schema facts when editing supabase migrations",
+      "kind": "context",
+      "scope": "pack:domain:supabase",
+      "surface": "editor",
+      "facts": { "path": "supabase/migrations/0001_init.sql" },
+      "expect": {
+        "autonomy": "check-in",
+        "facts": {
+          "sb.pg_priorities": "8 Postgres priorities (query-, conn-, security-, schema-, lock-, data-, monitor-, advanced-) apply anywhere; use EXPLAIN ANALYZE, transaction-mode pooling, and index RLS/FK columns.",
+          "sb.rls": "RLS on every table in exposed schemas (incl public); auth.role() deprecated, use TO authenticated with ownership USING; UPDATE needs SELECT + WITH CHECK; views need WITH (security_invoker = true); avoid SECURITY DEFINER in public.",
+          "sb.schema_workflow": "Declarative supabase/schemas/ vs imperative supabase migration new; iterate locally with execute_sql not apply_migration; lock-free CREATE INDEX CONCURRENTLY; storage upsert needs INSERT + SELECT + UPDATE."
+        },
+        "prefs": [
+          "sb.rls_views",
+          "sb.client_keys",
+          "sb.pooling_migrations"
+        ]
+      }
+    }
+  ]
+}

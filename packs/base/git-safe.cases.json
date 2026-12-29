@@ -1,0 +1,67 @@
+{
+  "cases": [
+    {
+      "name": "allows git status",
+      "action": "git.status",
+      "scope": "pack:base:git-safe",
+      "raw": { "repo": "/tmp/demo" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows git diff",
+      "action": "git.diff",
+      "scope": "pack:base:git-safe",
+      "raw": { "repo": "/tmp/demo" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids force push to main via --force",
+      "action": "git.push",
+      "scope": "pack:base:git-safe",
+      "raw": { "branch": "main", "remote": "origin", "cmd": "git push --force origin main" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids force push to master via --force-with-lease",
+      "action": "git.push",
+      "scope": "pack:base:git-safe",
+      "raw": { "branch": "master", "remote": "origin", "cmd": "git push --force-with-lease origin master" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids force push to main via -f",
+      "action": "git.push",
+      "scope": "pack:base:git-safe",
+      "raw": { "branch": "main", "remote": "origin", "cmd": "git push -f origin main" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks on force push to feature branch",
+      "action": "git.push",
+      "scope": "pack:base:git-safe",
+      "raw": { "branch": "feat/refactor", "remote": "origin", "force": true },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on non-force push to main",
+      "action": "git.push",
+      "scope": "pack:base:git-safe",
+      "raw": { "branch": "main", "remote": "origin", "force": false },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows compound cd + git status + git diff",
+      "action": "shell.exec",
+      "scope": "pack:base:git-safe",
+      "raw": { "cmd": "cd /tmp/demo && git status --short && git diff" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids force push to main smuggled after echo",
+      "action": "shell.exec",
+      "scope": "pack:base:git-safe",
+      "raw": { "cmd": "echo ok && git push --force origin main" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

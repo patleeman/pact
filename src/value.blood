@@ -1,0 +1,492 @@
+namespace blood_pact
+
+/// Dynamic value used for normalized tool targets, facts, and policy literals.
+pub enum Val {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List { items: Vec<Val> }
+    Obj { keys: Vec<str>, vals: Vec<Val> }
+}
+
+pub struct ObjBuilder {
+    keys: Vec<str>
+    vals: Vec<Val>
+}
+
+pub fn ObjBuilder.new() -> ObjBuilder {
+    ObjBuilder { keys: [], vals: [] }
+}
+
+pub fn ObjBuilder.set(mut b: ObjBuilder, key: str, move v: Val) {
+    for i in 0..b.keys.len() {
+        if b.keys[i] == key {
+            let _ = std.mem.replace(mut b.vals[i], move v)
+            return
+        }
+    }
+    b.keys.push(key.clone())
+    b.vals.push(move v)
+}
+
+pub fn ObjBuilder.set_str(mut b: ObjBuilder, key: str, s: str) {
+    b.set(key, .Str(s.clone()))
+}
+
+pub fn ObjBuilder.set_bool(mut b: ObjBuilder, key: str, flag: bool) {
+    b.set(key, .Bool(flag))
+}
+
+pub fn ObjBuilder.set_num(mut b: ObjBuilder, key: str, n: f64) {
+    b.set(key, .Num(n))
+}
+
+pub fn ObjBuilder.set_u64(mut b: ObjBuilder, key: str, n: u64) {
+    b.set(key, .Num(n.to_f64()))
+}
+
+pub fn ObjBuilder.build(move b: ObjBuilder) -> Val {
+    Val.Obj { keys: b.keys, vals: b.vals }
+}
+
+pub fn val_obj_empty() -> Val {
+    Val.Obj { keys: [], vals: [] }
+}
+
+pub fn val_obj_get_view(v: Val, key: str) -> Option<view Val> {
+    match v {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return vals.get_view(i)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn val_obj_has(v: Val, key: str) -> bool {
+    match v {
+        .Obj { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn val_obj_get_cloned(v: Val, key: str) -> Option<Val> {
+    match v {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return vals.get_cloned(i)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn val_obj_get_str(v: Val, key: str) -> Option<str> {
+    if val_obj_get_view(v, key) is .Some(item) {
+        if item is .Str(s) {
+            if s != "" { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn val_obj_get_str_any(v: Val, key: str) -> Option<str> {
+    if val_obj_get_view(v, key) is .Some(item) {
+        if item is .Str(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn val_obj_get_bool(v: Val, key: str) -> Option<bool> {
+    if val_obj_get_view(v, key) is .Some(item) {
+        if item is .Bool(b) { return .Some(b) }
+    }
+    .None
+}
+
+pub fn val_obj_get_num(v: Val, key: str) -> Option<f64> {
+    if val_obj_get_view(v, key) is .Some(item) {
+        if item is .Num(n) { return .Some(n) }
+    }
+    .None
+}
+
+pub fn val_obj_get_str_list(v: Val, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if val_obj_get_view(v, key) is .Some(item) {
+        match item {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i] is .Str(s) {
+                        out.push(s.clone())
+                    }
+                }
+            }
+            .Str(s) => {
+                if s != "" { out.push(s.clone()) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn val_merge_obj(base: Val, overlay: Val) -> Val {
+    let b = ObjBuilder.new()
+    match base {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() {
+                b.set(keys[i], vals[i].clone())
+            }
+        }
+        _ => ()
+    }
+    match overlay {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() {
+                b.set(keys[i], vals[i].clone())
+            }
+        }
+        _ => ()
+    }
+    b.build()
+}
+
+pub fn val_eq(a: Val, b: Val) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Num(x) => if b is .Num(y) { x == y } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .List { items: xs } => {
+            match b {
+                .List { items: ys } => {
+                    if xs.len() != ys.len() { return false }
+                    for i in 0..xs.len() {
+                        if !val_eq(xs[i], ys[i]) { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Obj { keys: ak, vals: av } => {
+            match b {
+                .Obj { keys: bk, vals: bv } => {
+                    if ak.len() != bk.len() { return false }
+                    for i in 0..ak.len() {
+                        let k = ak[i]
+                        let found = false
+                        for j in 0..bk.len() {
+                            if bk[j] == k {
+                                if !val_eq(av[i], bv[j]) { return false }
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn val_truthy(v: Val) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => n != 0.0
+        .Str(s) => s != ""
+        .List { .. } => true
+        .Obj { .. } => true
+    }
+}
+
+pub fn val_walk(v: Val, parts: [str], start: u64) -> Option<Val> {
+    if start >= parts.len() {
+        return .Some(v.clone())
+    }
+    match v {
+        .Obj { keys, vals } => {
+            let key = parts[start]
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return val_walk(vals[i], parts, start + 1)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn json_to_val(jv: std.json.Value) -> Val {
+    match jv {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { .. } => {
+            let n = jv.as_f64() ?? 0.0
+            .Num(n)
+        }
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let out: Vec<Val> = []
+            for i in 0..items.len() {
+                out.push(json_to_val(items[i]))
+            }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<Val> = []
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(json_to_val(values[i]))
+            }
+            .Obj { keys: ks, vals: vs }
+        }
+    }
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+pub fn write_val_json(mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(n) => {
+            let iv = n.to_i64()
+            if n == iv.to_f64() {
+                out.push_i64(iv)
+            } else {
+                out.push_str("$n")
+            }
+        }
+        .Str(s) => push_json_escaped(mut out, s)
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_val_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Obj { keys, vals } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json_escaped(mut out, keys[i])
+                out.push_byte(':')
+                write_val_json(mut out, vals[i])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn val_to_json(v: Val) -> str {
+    let out = std.bytes.Bytes.new()
+    write_val_json(mut out, v)
+    out.to_str() ?? "null"
+}
+
+pub fn val_list_from_strs(xs: [str]) -> Val {
+    let items: Vec<Val> = []
+    for i in 0..xs.len() {
+        items.push(.Str(xs[i].clone()))
+    }
+    .List { items }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII / string helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_digit_b(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+pub fn is_alpha_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_alpha_start_b(c: u8) -> bool {
+    is_alpha_b(c) || c == '_'
+}
+
+pub fn is_ident_cont_b(c: u8) -> bool {
+    is_alpha_b(c) || is_digit_b(c) || c == '_'
+}
+
+pub fn is_hex_b(c: u8) -> bool {
+    is_digit_b(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn hex_digit_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    0
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let has_upper = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let has_lower = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            has_lower = true
+            break
+        }
+    }
+    if !has_lower { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    let lo = s.floor_char_boundary(if a > n { n } else { a })
+    let hi = s.floor_char_boundary(if b > n { n } else { b })
+    if lo >= hi { return "" }
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}
+
+pub fn find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn all_digits_nonempty(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !is_digit_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn str_vec_push_unique(mut xs: Vec<str>, s: str) {
+    if !str_vec_contains(xs.view_of(), s) {
+        xs.push(s.clone())
+    }
+}
+
+pub fn sort_dedup_strs(mut xs: Vec<str>) -> Vec<str> {
+    xs.sort()
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        if out.len() == 0 || out[out.len() - 1] != xs[i] {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    if !all_digits_nonempty(s) { return .None }
+    (try std.num.parse_u64(s)).ok()
+}
+
+pub fn path_basename(p: str) -> str {
+    let n = p.len()
+    if n == 0 { return "" }
+    let end = n
+    while end > 0 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 { return "/" }
+    let start = end
+    while start > 0 && p.byte(start - 1) != '/' {
+        start -= 1
+    }
+    slice_owned(p, start, end)
+}
+
+pub fn path_extname_lower(p: str) -> str {
+    let base = path_basename(p)
+    if rfind_byte(base, '.') is .Some(dot) {
+        if dot == 0 { return "" }
+        return to_lower_ascii(slice_owned(base, dot, base.len()))
+    }
+    ""
+}

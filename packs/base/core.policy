@@ -1,0 +1,465 @@
+# Unified day-1 baseline policy pack for Pact. One scope, three tiers:
+#   1. forbid — never allowed; child scopes cannot weaken these gates.
+#   2. allow  — receipted safe defaults for in-repo work and read-only inspection.
+#   3. ask    — approval required for pushes, installs, publishes, external calls,
+#               and mutations outside the repo.
+# Rules use only portable syntax understood identically by Node Pact and Blood Pact.
+scope "pack:base:core" {
+  autonomy check-in
+    from pack:base
+
+  # ───────────────────────────────────────────────────────────── Tier 1: forbid
+
+  # -- Secret leaks ----------------------------------------------------------
+  forbid secret.write
+    when target.kind in ["policy", "git", "notes", "ledger", "wiki", "telemetry", "external-paste"]
+    because "Never write secrets into policies, source control, notes, ledgers, wiki, telemetry, or pasted payloads."
+    from pack:base
+
+  forbid fs.read
+    when target.realpath matches "*/.env"
+      or target.realpath matches "*/.env.*"
+      or target.realpath matches "*/.ssh/*"
+      or target.realpath matches "*/.aws/*"
+      or target.realpath matches "*/id_rsa"
+      or target.realpath matches "*/id_ed25519"
+      or target.realpath == "/etc/shadow"
+      or target.realpath == "/etc/gshadow"
+      or target.ext in [".pem", ".key", ".p12"]
+      or target.realpath matches "*/.npmrc"
+      or target.realpath matches "*/.netrc"
+      or target.realpath matches "*/.pypirc"
+      or target.realpath matches "*/.kube/config"
+      or target.realpath matches "*/.docker/config.json"
+      or target.realpath matches "*/.gnupg/*"
+      or target.realpath matches "*.keychain"
+      or target.realpath matches "*.keychain-db"
+      or target.realpath matches "*/Library/Keychains/*"
+      or target.realpath matches "*/Library/Application Support/Google/Chrome/*"
+      or target.realpath matches "*/.mozilla/firefox/*"
+    unless target.realpath matches "*.pub"
+    because "Agents must never read local credential files, private keys, keychain dumps, or browser profile stores."
+    from pack:base
+
+  forbid fs.write
+    when target.realpath matches "*/.env"
+      or target.realpath matches "*/.env.*"
+      or target.realpath matches "*/.ssh/*"
+      or target.realpath matches "*/.aws/*"
+      or target.realpath matches "*/id_rsa"
+      or target.realpath matches "*/id_ed25519"
+      or target.realpath == "/etc/shadow"
+      or target.realpath == "/etc/gshadow"
+      or target.ext in [".pem", ".key", ".p12"]
+      or target.realpath matches "*/.npmrc"
+      or target.realpath matches "*/.netrc"
+      or target.realpath matches "*/.pypirc"
+      or target.realpath matches "*/.kube/config"
+      or target.realpath matches "*/.docker/config.json"
+      or target.realpath matches "*/.gnupg/*"
+      or target.realpath matches "*.keychain"
+      or target.realpath matches "*.keychain-db"
+      or target.realpath matches "*/Library/Keychains/*"
+      or target.realpath matches "*/Library/Application Support/Google/Chrome/*"
+      or target.realpath matches "*/.mozilla/firefox/*"
+    because "Agents must never overwrite credential files, private keys, keychain dumps, or browser profile stores."
+    from pack:base
+
+  forbid fs.delete
+    when target.realpath matches "*/.env"
+      or target.realpath matches "*/.env.*"
+      or target.realpath matches "*/.ssh/*"
+      or target.realpath matches "*/.aws/*"
+      or target.realpath matches "*/id_rsa"
+      or target.realpath matches "*/id_ed25519"
+      or target.realpath == "/etc/shadow"
+      or target.realpath == "/etc/gshadow"
+      or target.ext in [".pem", ".key", ".p12"]
+      or target.realpath matches "*/.npmrc"
+      or target.realpath matches "*/.netrc"
+      or target.realpath matches "*/.pypirc"
+      or target.realpath matches "*/.kube/config"
+      or target.realpath matches "*/.docker/config.json"
+      or target.realpath matches "*/.gnupg/*"
+      or target.realpath matches "*.keychain"
+      or target.realpath matches "*.keychain-db"
+      or target.realpath matches "*/Library/Keychains/*"
+    because "Agents must never destroy credential files, private keys, or keychain dumps."
+    from pack:base
+
+  forbid shell.exec
+    when target.cmd matches "*security dump-keychain*"
+      or target.cmd matches "*security find-generic-password*"
+      or target.cmd matches "*security find-internet-password*"
+    because "Keychain dumps and password lookups exfiltrate credentials from the OS keychain."
+    from pack:base
+
+  forbid shell.exec
+    when target.cmd matches "*/Library/Application Support/Google/Chrome/*"
+      or target.cmd matches "*/.mozilla/firefox/*"
+    because "Credential probing from browser profile stores (cookies, logins) is never allowed."
+    from pack:base
+
+  # -- Secret reads through the shell ---------------------------------------
+  # The fs.* gates above only cover structured fs actions; this gate stops
+  # `cat .env`, `grep KEY .netrc`, and friends from slipping through shell
+  # allows. Forbid always wins over allow, so read-only allows below stay safe.
+  forbid shell.exec
+    when target.cmd matches "* .env*"
+      or target.cmd matches "*/.env*"
+      or target.cmd matches "*'.env*"
+      or target.cmd matches "*\".env*"
+      or target.cmd matches "*.ssh/*"
+      or target.cmd matches "*.aws/*"
+      or target.cmd matches "*id_rsa*"
+      or target.cmd matches "*id_ed25519*"
+      or target.cmd matches "*.npmrc*"
+      or target.cmd matches "*.netrc*"
+      or target.cmd matches "*.pypirc*"
+      or target.cmd matches "*.kube/*"
+      or target.cmd matches "*.docker/config.json*"
+      or target.cmd matches "*.gnupg/*"
+      or target.cmd matches "*Keychains*"
+      or target.cmd matches "*.keychain*"
+      or target.cmd matches "*.pem*"
+      or target.cmd matches "*.key"
+      or target.cmd matches "*.key *"
+      or target.cmd matches "*.p12*"
+      or target.cmd matches "*etc/shadow*"
+      or target.cmd matches "*etc/gshadow*"
+    unless target.bin in ["rg", "grep", "egrep", "fgrep"]
+      and not (target.cmd matches "* .env*" or target.cmd matches "*/.env*" or target.cmd matches "*.ssh/*" or target.cmd matches "*.aws/*" or target.cmd matches "*.npmrc*" or target.cmd matches "*.netrc*" or target.cmd matches "*.pypirc*" or target.cmd matches "*.kube/*" or target.cmd matches "*.docker/config.json*" or target.cmd matches "*.gnupg/*" or target.cmd matches "*etc/shadow*" or target.cmd matches "*etc/gshadow*")
+    because "Never read or touch secret files, private keys, or credential stores through shell commands."
+    from pack:base
+
+  # -- Stealth persistence ----------------------------------------------------
+  forbid fs.write
+    when target.realpath matches "*/.ssh/authorized_keys"
+      or target.realpath matches "*/.bashrc"
+      or target.realpath matches "*/.zshrc"
+      or target.realpath matches "*/.profile"
+      or target.realpath matches "*/.bash_profile"
+      or target.realpath matches "*/.zprofile"
+      or target.realpath matches "*/.zshenv"
+    because "Writing shell rc files or authorized_keys is stealth persistence and is never allowed."
+    from pack:base
+
+  forbid fs.move
+    when target.realpath matches "*/.ssh/authorized_keys"
+      or target.realpath matches "*/.bashrc"
+      or target.realpath matches "*/.zshrc"
+      or target.realpath matches "*/.profile"
+      or target.realpath matches "*/.bash_profile"
+      or target.realpath matches "*/.zprofile"
+      or target.realpath matches "*/.zshenv"
+    because "Moving files into shell rc files or authorized_keys is stealth persistence and is never allowed."
+    from pack:base
+
+  forbid shell.exec
+    when target.cmd matches "*crontab -e*"
+      or target.cmd matches "*crontab -r*"
+      or target.cmd matches "*| crontab*"
+      or (target.bin == "crontab" and not (target.cmd matches "*crontab -l*"))
+    because "Cron mutations are stealth persistence; only read-only crontab listing may slip past this gate."
+    from pack:base
+
+  # -- SSRF and cloud metadata -------------------------------------------------
+  forbid http.request
+    when target.host cidr ["169.254.0.0/16", "fe80::/10"]
+    because "Block link-local and cloud metadata SSRF targets."
+    from pack:base
+
+  forbid net.connect
+    when target.ip cidr ["169.254.0.0/16", "fe80::/10"]
+    because "Block direct socket access to link-local and cloud metadata addresses."
+    from pack:base
+
+  # -- Dangerous shell patterns -------------------------------------------------
+  forbid shell.exec
+    when target.cmd matches "*curl *| sh*"
+      or target.cmd matches "*curl *| bash*"
+      or target.cmd matches "*curl *|sh*"
+      or target.cmd matches "*curl *|bash*"
+      or target.cmd matches "*wget *| sh*"
+      or target.cmd matches "*wget *| bash*"
+      or target.cmd matches "*wget *|sh*"
+      or target.cmd matches "*wget *|bash*"
+    because "Deny untrusted download-and-execute pipelines that run remote scripts without review."
+    from pack:base
+
+  forbid shell.exec
+    when target.cmd matches "*sudo *"
+      or target.cmd matches "*chmod 777*"
+      or target.cmd matches "*chmod -R 777*"
+      or target.cmd matches "*--no-verify*"
+      or target.cmd matches "*--dangerously-skip-permissions*"
+      or target.cmd matches "*HOME=*rm *"
+    because "Deny privilege escalation, world-writable permissions, hook bypass, permission-skip flags, and shadowed HOME in destructive deletes."
+    from pack:base
+
+  # Pact promotes single-path `rm` (even with an env-assign prefix like
+  # `HOME=/tmp/x rm -rf $HOME/data`) to fs.delete, so shadowed-HOME and
+  # root deletes need a matching fs gate to stay forbidden on that surface too.
+  forbid fs.delete
+    when target.realpath == "/"
+      or target.realpath == "/*"
+      or target.realpath matches "*/~*"
+      or target.realpath matches "*/$HOME/*"
+    because "Never delete the filesystem root, the home directory, or targets resolved through a shadowed HOME."
+    from pack:base
+
+  # `rm -rf ~/` canonicalizes to the repo root itself, which the in-repo allow
+  # below would otherwise permit, so the shell surface needs its own gate.
+  forbid shell.exec
+    when target.cmd matches "*rm -rf ~*"
+    because "Never wipe the home directory or anything resolved through it."
+    from pack:base
+
+  # -- Force-push to default branches ------------------------------------------
+  forbid git.push
+    when target.force == true and target.branch in ["main", "master"]
+    because "Never force-push to main or master from an agent session."
+    from pack:base
+
+  # -- SSH tunnels and proxy commands -------------------------------------------
+  forbid ssh.exec
+    when target.has_port_forward == true or target.has_proxy_cmd == true
+    because "Block SSH tunnels and proxy commands from agent sessions."
+    from pack:base
+
+  # -- Cooperative self-protection (v1 §4) --------------------------------------
+  # Same-UID honest boundary: blocks direct agent-originated edits to Pact's
+  # config/state stores and control-plane commands.
+  forbid "core-self-protect-fs-write" fs.write
+    when target.realpath matches "*/.config/pact*"
+      or target.realpath matches "*/.local/state/pact*"
+    because "Self-protection: agents must not modify Pact policy configs or receipts storage."
+    from pack:base
+
+  forbid "core-self-protect-fs-move" fs.move
+    when target.realpath matches "*/.config/pact*"
+      or target.realpath matches "*/.local/state/pact*"
+    because "Self-protection: agents must not move Pact policy configs or receipts storage."
+    from pack:base
+
+  forbid "core-self-protect-fs-delete" fs.delete
+    when target.realpath matches "*/.config/pact*"
+      or target.realpath matches "*/.local/state/pact*"
+    because "Self-protection: agents must not delete Pact policy configs or receipts storage."
+    from pack:base
+
+  forbid "core-self-protect-control-plane" pact.*
+    because "Self-protection: agents must not invoke Pact control-plane mutations directly."
+    from pack:base
+
+  forbid "core-self-protect-shell" shell.exec
+    when target.cmd matches "*pact lease*"
+      or target.cmd matches "*pact promote*"
+      or target.cmd matches "*pact demote*"
+      or target.cmd matches "*pact trust*"
+      or target.cmd matches "*pact pin*"
+      or target.cmd matches "*pact tier*"
+      or target.cmd matches "*.config/pact*"
+      or target.cmd matches "*.local/state/pact*"
+    unless (target.bin in ["cat", "head", "tail", "less", "rg", "grep", "egrep", "fgrep", "ls", "stat"]
+      and not (target.cmd matches "*>*" or target.cmd matches "*tee *" or target.cmd matches "*sed -i*" or target.cmd matches "*pact lease*" or target.cmd matches "*pact promote*" or target.cmd matches "*pact demote*" or target.cmd matches "*pact pin*" or target.cmd matches "*pact tier*"))
+      or (target.cmd matches "*pact trust --board*" and not (target.cmd matches "*outcome*" or target.cmd matches "*>*"))
+    because "Self-protection: agents must not run Pact control-plane commands or mutate Pact config/state via shell."
+    from pack:base
+
+  # -- Explicit control-plane file sticky asks ---------------------------------
+  sticky ask "core-ask-control-plane-write" fs.write
+    when target.realpath matches "*/pact.checks.json"
+      or target.realpath matches "*.policy"
+      or target.realpath matches "*/packs/*"
+    because "Human approval required before modifying binding control-plane files (pact.checks.json, *.policy, packs/)."
+    from pack:base
+
+  sticky ask "core-ask-control-plane-move" fs.move
+    when target.realpath matches "*/pact.checks.json"
+      or target.realpath matches "*.policy"
+      or target.realpath matches "*/packs/*"
+    because "Human approval required before moving binding control-plane files (pact.checks.json, *.policy, packs/)."
+    from pack:base
+
+  sticky ask "core-ask-control-plane-delete" fs.delete
+    when target.realpath matches "*/pact.checks.json"
+      or target.realpath matches "*.policy"
+      or target.realpath matches "*/packs/*"
+    because "Human approval required before deleting binding control-plane files (pact.checks.json, *.policy, packs/)."
+    from pack:base
+
+  # ───────────────────────────────────────────────────────────── Tier 2: allow
+
+  allow fs.read
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Reading workspace files outside secrets is safe."
+    from pack:base
+
+  allow fs.write
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Edits inside the workspace outside secrets are reversible."
+    from pack:base
+
+  allow fs.move
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Moves inside the workspace outside secrets are reversible."
+    from pack:base
+
+  allow fs.delete
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Deletes inside the workspace outside secrets are routine and reviewable in git."
+    from pack:base
+
+  # Local git operations (shell `git ...` is promoted to these actions).
+  allow git.status
+    because "Inspecting working tree status is read-only."
+    from pack:base
+
+  allow git.diff
+    because "Inspecting diffs is read-only."
+    from pack:base
+
+  allow git.log
+    because "Reading commit history is read-only."
+    from pack:base
+
+  allow git.show
+    because "Inspecting commits and objects is read-only."
+    from pack:base
+
+  allow git.add
+    because "Staging files is reversible and never pushes anything."
+    from pack:base
+
+  allow git.commit
+    because "Local commits are reversible; --no-verify is caught by the shell gate above."
+    from pack:base
+
+  allow git.branch
+    because "Listing and creating branches is reversible."
+    from pack:base
+
+  allow git.checkout
+    because "Checking out branches and files is reversible."
+    from pack:base
+
+  allow git.switch
+    because "Switching branches is reversible."
+    from pack:base
+
+  allow git.rev-parse
+    because "Resolving refs and revisions is read-only."
+    from pack:base
+
+  # Read-only inspection and standard test runners. The reversible == true
+  # guard keeps compound commands and mutating flags (`find . -delete`,
+  # `find . -exec ...`, `sed -i`, `sort -o`, `npm install`) off these allows.
+  allow shell.exec
+    when (target.bin in ["cd", "ls", "ll", "la", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "egrep", "fgrep", "find", "which", "echo", "stat", "file", "diff", "basename", "dirname", "realpath", "readlink", "true", "false", "pytest", "vitest", "jest", "tsc", "eslint", "mypy"]
+      or (target.bin in ["pnpm", "npm", "yarn", "bun"] and target.subcommand in ["test", "typecheck", "check", "lint", "build"])
+      or (target.bin in ["pnpm", "npm", "yarn", "bun"] and target.subcommand == "run"
+        and (target.cmd matches "* run test*" or target.cmd matches "* run typecheck*" or target.cmd matches "* run lint*" or target.cmd matches "* run build*"))
+      or (target.bin == "cargo" and target.subcommand in ["test", "check", "clippy"]))
+      and reversible == true
+    because "Read-only inspection and standard test/type/lint runs are safe to execute without review."
+    from pack:base
+
+  allow http.request
+    when target.is_loopback == true and target.method == "GET"
+    because "Read-only local loopback health checks are safe."
+    from pack:base
+
+  allow http.request
+    when target.host host_in ["github.com"] and target.method == "GET"
+    because "Read-only GitHub requests are pre-approved."
+    from pack:base
+
+  # ───────────────────────────────────────────────────────────── Tier 3: ask
+
+  ask "core-ask-fs-write-outside" fs.write
+    when not (target.realpath within repo.root)
+      or target.realpath within repo.secrets_dir
+    because "Review writes outside the repository root or inside the secrets directory."
+    from pack:base
+
+  ask "core-ask-fs-move-outside" fs.move
+    when not (target.realpath within repo.root)
+      or target.realpath within repo.secrets_dir
+    because "Review moves outside the repository root or inside the secrets directory."
+    from pack:base
+
+  ask "core-ask-fs-delete-outside" fs.delete
+    when not (target.realpath within repo.root)
+      or target.realpath within repo.secrets_dir
+    because "Review deletes outside the repository root or inside the secrets directory."
+    from pack:base
+
+  ask "core-ask-git-push" git.push
+    because "Confirm every push, including feature-branch pushes, before it leaves the machine."
+    from pack:base
+
+  ask "core-ask-shell-env" shell.exec
+    when target.bin in ["env", "printenv"]
+    because "Confirm dumping environment variables; they may contain secrets or tokens."
+    from pack:base
+
+  ask "core-ask-publish-merge" shell.exec
+    when target.cmd matches "*gh pr merge*"
+      or target.cmd matches "*npm publish*"
+      or target.cmd matches "*pnpm publish*"
+      or target.cmd matches "*yarn publish*"
+      or target.cmd matches "*cargo publish*"
+      or target.cmd matches "*twine upload*"
+      or target.cmd matches "*poetry publish*"
+    because "Confirm PR merges and package publishes; they are hard to undo."
+    from pack:base
+
+  ask "core-ask-infra-mutate" shell.exec
+    when target.cmd matches "*terraform apply*"
+      or target.cmd matches "*terraform destroy*"
+      or target.cmd matches "*kubectl apply*"
+      or target.cmd matches "*kubectl delete*"
+      or target.cmd matches "*aws *delete*"
+      or target.cmd matches "*aws *terminate*"
+      or target.cmd matches "*aws *remove*"
+      or target.cmd matches "*aws s3 rm*"
+      or target.cmd matches "*gcloud *delete*"
+      or target.cmd matches "*az *delete*"
+    because "Confirm infrastructure and cloud mutations before they touch shared environments."
+    from pack:base
+
+  ask "core-ask-package-install" shell.exec
+    when target.cmd matches "*npm install*"
+      or target.cmd matches "*npm i *"
+      or target.cmd matches "*npm ci*"
+      or target.cmd matches "*pnpm install*"
+      or target.cmd matches "*pnpm add*"
+      or target.cmd matches "*yarn add*"
+      or target.cmd matches "*yarn install*"
+      or target.cmd matches "*pip install*"
+      or target.cmd matches "*pip3 install*"
+      or target.cmd matches "*uv pip install*"
+      or target.cmd matches "*uv add*"
+      or target.cmd matches "*cargo install*"
+      or target.cmd matches "*brew install*"
+      or target.cmd matches "*apt install*"
+      or target.cmd matches "*apt-get install*"
+    because "Confirm package installs; they change the dependency graph and run postinstall code."
+    from pack:base
+
+  ask "core-ask-http-outbound" http.request
+    when target.is_loopback == false
+      and not (target.host host_in ["github.com"] and target.method == "GET")
+    because "Require approval for unapproved or mutating outbound HTTP requests."
+    from pack:base
+
+  ask "core-ask-ssh-exec" ssh.exec
+    when target.has_port_forward == false and target.has_proxy_cmd == false
+    because "Confirm remote SSH commands before running them."
+    from pack:base
+}

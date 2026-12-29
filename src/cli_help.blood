@@ -1,0 +1,324 @@
+namespace blood_pact
+
+priv fn global_help_text() -> str {
+    "blood-pact 0.1.0 — local-first policy engine for AI agents (Pact v1)
+
+Usage:
+  blood-pact <command> [options]
+
+Setup & Monitoring:
+  init         Install starter policies and wire supported agent hooks
+  watch        Tail recent policy decisions and hook activity
+  trust        Report approval reputation, unbolting proposals, and staleness
+
+Policy Inspection & Evaluation:
+  check        Parse and lint policy files or directories
+  eval         Evaluate a single action against policies (JSON output)
+  explain      Render effective rules, relaxes, requires, and context
+  context      Build a budgeted context packet of facts and preferences
+
+State & Enforcement:
+  run          Run a named check from pact.checks.json and record tree-SHA evidence
+  verify       Run one or all checks from pact.checks.json and record evidence
+  attest       Record or list review/human_approval evidence in evidence.json
+  lease        Grant, list, or revoke bounded task leases
+  replay       Compare a proposed policy against historical receipts
+  hook         Evaluate an agent tool-call hook payload from stdin
+
+Testing & Diagnostics:
+  test         Run .cases.json policy test suites or fixtures.json
+  conformance  Run Pact v1 conformance fixtures
+  bench        Measure normalized policy evaluation throughput
+  version      Print the blood-pact version
+
+Options:
+  -h, --help     Show help for blood-pact or a specific command
+  -V, --version  Print version information
+
+Run 'blood-pact <command> --help' for command-specific options."
+}
+
+priv fn command_help_text(cmd: str) -> Option<str> {
+    match cmd {
+        "init" => .Some(
+            "Usage: blood-pact init [options]
+
+Install starter policies and wire detected agent harnesses (Claude Code,
+Pitchfork, Git pre-commit hooks).
+
+Options:
+  --posture <mode>        Starter posture: guided | check-in | delegated (default: check-in)
+  --harness <list>        Comma-separated harnesses to wire (repeatable)
+  --home <dir>            Override HOME directory
+  --config-dir <dir>      Override policy config directory
+  --state-dir <dir>       Override receipt/lease state directory
+  --repo-dir <dir>        Repository directory for git hook setup
+  --blood-pact-bin <path> Path to blood-pact binary embedded in hooks
+  --dry-run               Preview planned changes without writing files
+  --status                Show current installation and hook status
+  --uninstall             Remove blood-pact wiring created by init
+  --json                  Emit structured JSON report
+  --now <iso>             Override current timestamp (RFC 3339)
+  -h, --help              Show this help message"
+        )
+        "check" => .Some(
+            "Usage: blood-pact check <policy-dir-or-file...> [options]
+
+Parse, compile, and lint one or more .policy files or directories.
+
+Options:
+  --pinned-scopes <list>  Comma-separated scopes treated as pinned
+  --now <iso>             Override current timestamp (RFC 3339)
+  -h, --help              Show this help message"
+        )
+        "eval" => .Some(
+            "Usage: blood-pact eval --action <namespace.verb> [policy-dir-or-file...] [options]
+
+Normalize and evaluate a single action against policies, printing a JSON
+decision. Exits 0 when execution is allowed, 2 when blocked or invalid,
+and 1 on CLI usage errors.
+
+Options:
+  --action <name>         Action name (required), e.g. fs.write, shell.exec
+  --files <list>          Comma-separated policy files or directories
+  --scope <name>          Policy scope to evaluate (default: global)
+  --raw <json>            Raw action arguments JSON object
+  --facts <json>          Runtime facts JSON object
+  --cwd <dir>             Working directory for normalization
+  --repo-root <dir>       Repository root directory (default: --cwd)
+  --env-stage <stage>     Environment stage override
+  --tier <tier>           Actor tier: unknown | local-small | mid | frontier
+  --task-id <id>          Task ID for lease matching
+  --pinned-scopes <list>  Comma-separated pinned scopes
+  --enforce <true|false>  Enforce load-time lint errors (default: true)
+  --now <iso>             Override current timestamp (RFC 3339)
+  -h, --help              Show this help message"
+        )
+        "explain" => .Some(
+            "Usage: blood-pact explain <policy-dir-or-file...> [options]
+
+Deterministically render effective rules, relaxes, requires, and context
+for one or all scopes.
+
+Options:
+  --scope <name>          Explain only the named scope
+  --pinned-scopes <list>  Comma-separated pinned scopes
+  --format <text|json>    Output format (default: text)
+  --now <iso>             Override current timestamp (RFC 3339)
+  -h, --help              Show this help message"
+        )
+        "context" => .Some(
+            "Usage: blood-pact context [policy-dir-or-file...] [options]
+
+Build a byte-budgeted JSON context packet of active facts and preferences.
+
+Options:
+  --files <list>          Comma-separated policy files or directories
+  --scope <name>          Target policy scope (default: global)
+  --surface <name>        Target surface hint (default: chat)
+  --facts <json>          Runtime facts JSON object
+  --pinned-scopes <list>  Comma-separated pinned scopes
+  --now <iso>             Override current timestamp (RFC 3339)
+  -h, --help              Show this help message"
+        )
+        "lease" => .Some(
+            "Usage: blood-pact lease <subcommand> [options]
+
+Grant, inspect, or revoke bounded execution leases in the local store.
+
+Subcommands:
+  grant   Grant a new lease (--task, --action, --max-uses required)
+  list    List active leases (or all with --all)
+  revoke  Revoke a lease by ID: blood-pact lease revoke <leaseId>
+
+Grant options:
+  --task <id>                Task identifier (required)
+  --action <pattern>         Action pattern covered by the lease (required)
+  --max-uses <n>             Maximum number of uses, >= 1 (required)
+  --scope <name>             Optional scope restriction
+  --principal <id>           Optional principal restriction
+  --min-tier <tier>          unknown | local-small | mid | frontier
+  --expires <iso>            Optional expiry timestamp (RFC 3339)
+  --by <name>                Granter name (default: human)
+  --reason <text>            Optional reason note
+
+Common options:
+  --state-dir <dir>          Override receipt/lease state directory
+  --all                      Include expired/revoked leases (list)
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "trust" => .Some(
+            "Usage: blood-pact trust [options]
+       blood-pact trust outcome <receipt-id> <approved|rejected|undone> [options]
+
+Summarize historical approval repetitions, eligible unbolting proposals,
+stale/drifted relaxes grants, unguarded high-stakes allows, and optional
+deterministic post-action spot-check sampling. Use 'trust outcome' to
+record a human outcome on an existing receipt.
+
+Options:
+  --state-dir <dir>          Override receipt/lease state directory
+  --config-dir <dir>         Override policy config directory
+  --policy <list>            Comma-separated policy files or directories
+  --scope <name>             Filter report to a single scope
+  --min-reps <n>             Minimum repetitions for eligibility (default: 5)
+  --proposals                Print only eligible proposal snippets
+  --board                    Show the 4-rung ownership board per active scope
+  --stale                    Show only stale/drifted grants and unguarded high-stakes allows
+  --stale-days <n>           Lookback window for staleness in days (default: 30)
+  --sample [n]               Spot-check up to n recent allow receipts (default: 5)
+  --seed <n>                 Deterministic seed for sampling (default: 0)
+  --now <iso>                Override current timestamp (RFC 3339)
+  --json                     Emit structured JSON report
+  -h, --help                 Show this help message"
+        )
+        "watch" => .Some(
+            "Usage: blood-pact watch [options]
+
+Stream or snapshot recent policy decisions from the receipt store.
+
+Options:
+  --state-dir <dir>          Override receipt/lease state directory
+  --only <effects>           Comma-separated filter (allow,ask,forbid,trial,relaxes,notify; repeatable)
+  --all                      Include allow decisions and all event types
+  --limit <n>                Initial number of recent entries (default: 20)
+  --once                     Print matching entries and exit immediately
+  --json                     Emit newline-delimited JSON
+  --poll-ms <n>              Poll interval in milliseconds (default: 500)
+  --max-events <n>           Stop after emitting <n> events
+  --harness <name>           Filter by actor harness name
+  --scope <name>             Filter by policy scope
+  --action-prefix <prefix>   Filter by action name prefix
+  -h, --help                 Show this help message"
+        )
+        "replay" => .Some(
+            "Usage: blood-pact replay --base <path> --proposed <path> [options]
+
+Replay historical receipts against a base and proposed policy to measure
+blast radius and decision transitions.
+
+Options:
+  --base <path>              Base policy file or directory (required)
+  --proposed <path>          Proposed policy file or directory (required)
+  --receipts <path>          Optional explicit receipts JSON file
+  --state-dir <dir>          Override state directory when --receipts is omitted
+  --pinned-scopes <list>     Comma-separated pinned scopes
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "run" => .Some(
+            "Usage: blood-pact run <check-name> [options]
+
+Execute a named argv check from pact.checks.json directly (no shell) and
+record a tree-SHA-bound check attestation in <state-dir>/evidence.json
+when it exits 0 without modifying repository files. Refuses to run if
+pact.checks.json has unapproved diffs vs HEAD without human_approval.
+
+Options:
+  --repo-dir <dir>           Repository directory (default: current dir)
+  --state-dir <dir>          Override state directory (holds evidence.json)
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "verify" => .Some(
+            "Usage: blood-pact verify [check-name] [options]
+
+Run one named check or all checks registered in pact.checks.json directly
+(no shell) and record tree-SHA-bound check attestations in <state-dir>/evidence.json.
+
+Options:
+  --repo-dir <dir>           Repository directory (default: current dir)
+  --state-dir <dir>          Override state directory (holds evidence.json)
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "attest" => .Some(
+            "Usage: blood-pact attest --kind <review|human_approval> [options]
+       blood-pact attest list [--state-dir <dir>] [--repo <dir>] [--kind <k>] [--tree-sha <sha>] [--tier <t>] [--depth <d>]
+
+Record or inspect revision-bound review and human_approval entries in
+<state-dir>/evidence.json. Check attestations cannot be forged here;
+use 'blood-pact run <check-name>' instead.
+
+Options:
+  --kind <kind>              review | human_approval (required to record)
+  --repo <dir>               Repository path (default: current dir)
+  --tree-sha <sha>           Candidate Git tree SHA (default: computed from repo)
+  --base-tree-sha <sha>      Base Git tree SHA (required for --kind review)
+  --name <name>              Record name (default: review | pact.checks.json)
+  --registry-digest <sha256> Registry digest for human_approval (default: from pact.checks.json)
+  --passed <true|false>      Pass/approval status (default: true)
+  --tier <tier>              Optional meta.tier (unknown | local-small | mid | frontier)
+  --depth <depth>            Optional meta.depth (quick | standard | full)
+  --reviewer-thread-id <id>  Optional meta.reviewer_thread_id
+  --reason <text>            Optional meta.reason
+  --expires-at <iso>         Optional meta.expires_at (RFC 3339)
+  --state-dir <dir>          Override state directory (holds evidence.json)
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "hook" => .Some(
+            "Usage: blood-pact hook <pre-tool-use|claude-code> [options]
+
+Evaluate a PreToolUse hook payload fail-closed.
+Policy decisions emit Claude Code hookSpecificOutput JSON on stdout (exit 0):
+  - forbid / require_failed / lint error -> permissionDecision: \"deny\"
+  - ask / live undo ratchet              -> permissionDecision: \"ask\"
+  - allow with notify                    -> permissionDecision: \"allow\" + additionalContext
+  - plain allow                          -> empty stdout
+Fatal input/config errors exit 2 with a message on stderr.
+When --scope is omitted, auto-selects scope \"repo:<name>\" if compiled for the active Git repo.
+Lazily hydrates tree-SHA-bound checks and reviews from <state-dir>/evidence.json
+when the policy contains matching require rules (binding git.push strictly to HEAD^{tree}).
+Base tree SHA is always computed authoritatively from Git (payload base_tree_sha is ignored).
+
+Options:
+  --event <name>             Hook event for claude-code (pre-tool-use)
+  --config-dir <dir>         Override policy config directory
+  --state-dir <dir>          Override receipt/lease/evidence state directory
+  --scope <name>             Policy scope to evaluate (default: repo:<name> if defined, else global)
+  --cwd <dir>                Override working directory from payload
+  --actor-model <name>       Actor model name (overrides payload actor_model/model)
+  --actor-tier <tier>        Actor tier: unknown | local-small | mid | frontier
+  --tiers-file <path>        Optional tiers.json mapping model names to tiers
+  --task, --task-id <id>     Override task ID for lease matching
+  --request-id <id>          Override receipt request ID
+  --pinned-scopes <list>     Comma-separated pinned scopes
+  --no-store                 Skip writing receipts or consuming leases
+  --now <iso>                Override current timestamp (RFC 3339)
+  -h, --help                 Show this help message"
+        )
+        "test" => .Some(
+            "Usage: blood-pact test <files-or-dirs...>
+
+Run .cases.json policy test suites (or fixtures.json conformance files).
+
+Options:
+  -h, --help                 Show this help message"
+        )
+        "conformance" => .Some(
+            "Usage: blood-pact conformance <fixtures.json...>
+
+Run Pact v1 conformance fixture files.
+
+Options:
+  -h, --help                 Show this help message"
+        )
+        "bench" => .Some(
+            "Usage: blood-pact bench [packs-dir] [options]
+
+Benchmark normalized policy evaluation throughput (JSON output).
+
+Options:
+  --iters <n>                Number of evaluations to run (default: 1000)
+  -h, --help                 Show this help message"
+        )
+        "version" => .Some(
+            "Usage: blood-pact version
+
+Print the blood-pact version string."
+        )
+        _ => .None
+    }
+}

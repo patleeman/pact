@@ -1,0 +1,829 @@
+namespace blood_pact
+
+// Repo-owned check registry (`pact.checks.json`), Git tree-SHA artifact binding,
+// and unified protected evidence store (`<state-dir>/evidence.json`).
+//
+// Design invariants:
+// - Zero shell parsing or `/bin/sh -c`: checks are explicit argv arrays executed directly.
+// - Editing `pact.checks.json` invalidates runner trust until committed to HEAD or
+//   explicitly approved with a `kind: "human_approval"` record matching its SHA-256 digest.
+// - Evidence binds to candidate Git tree SHA (via a temporary GIT_INDEX_FILE), so
+//   `run -> commit -> push` preserves attestations while any non-ignored file edit invalidates them.
+// - Reviews require matching BOTH `base_tree_sha` and `tree_sha`.
+// - Persistence lives at `<state-dir>/evidence.json`, alongside `receipts.json` and `leases.json`,
+//   reusing locked atomic writes in `src/store.blood`.
+
+pub struct CheckDef {
+    pub name: str
+    pub argv: Vec<str>
+}
+
+pub struct CheckRegistry {
+    pub path: str
+    pub digest: str
+    pub checks: Vec<CheckDef>
+}
+
+pub struct EvidenceRecord {
+    pub kind: str
+    pub repo: str
+    pub tree_sha: str
+    pub base_tree_sha: str
+    pub name: str
+    pub registry_digest: str
+    pub passed: bool
+    pub timestamp: str
+    pub meta: Val
+}
+
+pub struct HydratedEvidence {
+    pub checks_passed: Vec<str>
+    pub reviewer_passed: bool
+    pub tree_sha: str
+    pub base_tree_sha: str
+    pub registry_digest: str
+    pub registry_approved: bool
+}
+
+pub fn evidence_file_path(state_dir: str) -> str {
+    std.path.join_in(.Posix, state_dir, "evidence.json")
+}
+
+pub fn registry_file_path(repo_root: str) -> str {
+    std.path.join_in(.Posix, repo_root, "pact.checks.json")
+}
+
+// ---------------------------------------------------------------------------
+// Check registry (`pact.checks.json`) parsing & digest
+// ---------------------------------------------------------------------------
+
+pub fn compute_registry_digest(raw_text: str) -> str {
+    "sha256:${sha256_hex(raw_text, 64)}"
+}
+
+/// Canonicalizes a SHA-256 registry digest to `"sha256:<64-lowercase-hex>"`.
+/// Accepts both bare 64-hex and `"sha256:<64-hex>"` (case-insensitive).
+pub fn normalize_registry_digest(digest: str) -> str {
+    let d = to_lower_ascii(digest.trim())
+    if d == "" { return "" }
+    let hex = if d.starts_with("sha256:") {
+        slice_owned(d, 7, d.len())
+    } else {
+        d.clone()
+    }
+    if hex.len() == 64 {
+        let all_hex = true
+        for i in 0..64 {
+            let b = hex.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex { return "sha256:$hex" }
+    }
+    d
+}
+
+pub fn parse_check_registry(raw_text: str, path: str) -> Result<CheckRegistry, str> {
+    let trimmed = raw_text.trim()
+    if trimmed == "" {
+        return .Err("$path: check registry is empty (expected a JSON object mapping check names to argv arrays)")
+    }
+    let jv = std.json.Value.parse(trimmed) catch {
+        _ => return .Err("$path: invalid JSON in check registry")
+    }
+    let root = json_to_val(jv)
+    let .Obj { keys, vals } = root else {
+        return .Err("$path: check registry must be a JSON object mapping check names to argv arrays")
+    }
+    let checks: Vec<CheckDef> = []
+    for i in 0..keys.len() {
+        let name = keys[i].trim()
+        if name == "" {
+            return .Err("$path: check name must not be empty")
+        }
+        let v = vals[i]
+        let .List { items } = v else {
+            return .Err("$path: check '$name' must be a non-empty JSON array of strings (argv)")
+        }
+        if items.len() == 0 {
+            return .Err("$path: check '$name' must have a non-empty argv array")
+        }
+        let argv: Vec<str> = []
+        for j in 0..items.len() {
+            let .Str(arg) = items[j] else {
+                return .Err("$path: check '$name' argv[$j] must be a string")
+            }
+            if contains_nul_byte(arg) {
+                return .Err("$path: check '$name' argv[$j] must not contain NUL bytes")
+            }
+            if j == 0 && arg.trim() == "" {
+                return .Err("$path: check '$name' program (argv[0]) must not be empty")
+            }
+            argv.push(arg.clone())
+        }
+        checks.push(CheckDef { name, argv })
+    }
+    .Ok(CheckRegistry {
+        path: path.clone(),
+        digest: compute_registry_digest(raw_text),
+        checks,
+    })
+}
+
+priv fn contains_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+pub fn load_check_registry(repo_root: str) -> Result<CheckRegistry, str> needs { std.sys.Fs } {
+    let p = registry_file_path(repo_root)
+    let exists = std.sys.Fs.exists(p) catch { _ => return .Err("failed to stat $p") }
+    if !exists {
+        return .Err("missing check registry at $p")
+    }
+    let raw = std.sys.Fs.read_text(p) catch { _ => return .Err("failed to read $p") }
+    parse_check_registry(raw, p)
+}
+
+pub fn registry_find_check(reg: CheckRegistry, name: str) -> Option<CheckDef> {
+    for i in 0..reg.checks.len() {
+        if reg.checks[i].name == name {
+            return .Some(reg.checks[i].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Evidence store JSON serialization & atomic persistence
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_evidence_kind(kind: str) -> bool {
+    kind == "check" || kind == "review" || kind == "human_approval"
+}
+
+pub fn is_valid_review_depth(depth: str) -> bool {
+    let d = to_lower_ascii(depth.trim())
+    d == "quick" || d == "standard" || d == "full"
+}
+
+priv fn evidence_record_to_val(r: EvidenceRecord) -> Val {
+    let b = ObjBuilder.new()
+    b.set_str("kind", r.kind)
+    b.set_str("repo", r.repo)
+    b.set_str("tree_sha", r.tree_sha)
+    if r.base_tree_sha != "" {
+        b.set_str("base_tree_sha", r.base_tree_sha)
+    } else {
+        b.set_str("base_tree_sha", "")
+    }
+    b.set_str("name", r.name)
+    b.set_str("registry_digest", r.registry_digest)
+    b.set_bool("passed", r.passed)
+    b.set_str("timestamp", r.timestamp)
+    let meta = if r.meta is .Obj { .. } { r.meta.clone() } else { val_obj_empty() }
+    b.set("meta", meta)
+    b.build()
+}
+
+pub fn evidence_records_to_json(records: [EvidenceRecord]) -> str {
+    let items: Vec<Val> = []
+    for i in 0..records.len() {
+        items.push(evidence_record_to_val(records[i]))
+    }
+    let root = ObjBuilder.new()
+    root.set_u64("version", 1)
+    root.set("records", .List { items })
+    val_to_json(root.build())
+}
+
+pub fn parse_evidence_records_json(text: str) -> Result<Vec<EvidenceRecord>, str> {
+    let trimmed = text.trim()
+    if trimmed == "" { return .Ok([]) }
+    let jv = std.json.Value.parse(trimmed) catch {
+        _ => return .Err("malformed JSON in evidence store")
+    }
+    let v = json_to_val(jv)
+    let .Obj { .. } = v else {
+        return .Err("evidence store must be a JSON object")
+    }
+    let out: Vec<EvidenceRecord> = []
+    if val_obj_get_view(v, "records") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let rv = items[i]
+            if !(rv is .Obj { .. }) { continue }
+            let .Some(kind) = val_obj_get_str(rv, "kind") else { continue }
+            if !is_valid_evidence_kind(kind) { continue }
+            let .Some(repo) = val_obj_get_str(rv, "repo") else { continue }
+            let tree_sha = val_obj_get_str(rv, "tree_sha") ?? ""
+            let base_tree_sha = val_obj_get_str(rv, "base_tree_sha") ?? ""
+            let name = val_obj_get_str(rv, "name") ?? ""
+            let registry_digest = normalize_registry_digest(val_obj_get_str(rv, "registry_digest") ?? "")
+            let passed = val_obj_get_bool(rv, "passed") ?? false
+            let timestamp = val_obj_get_str(rv, "timestamp") ?? ""
+            let meta = match val_obj_get_cloned(rv, "meta") {
+                .Some(mv) => if mv is .Obj { .. } { mv } else { val_obj_empty() }
+                .None => val_obj_empty()
+            }
+            out.push(EvidenceRecord {
+                kind,
+                repo,
+                tree_sha,
+                base_tree_sha,
+                name,
+                registry_digest,
+                passed,
+                timestamp,
+                meta,
+            })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn load_evidence_records_strict(state_dir: str) -> Result<Vec<EvidenceRecord>, str> needs { std.sys.Fs } {
+    let p = evidence_file_path(state_dir)
+    let exists = std.sys.Fs.exists(p) catch { _ => return .Err("failed to stat $p") }
+    if !exists { return .Ok([]) }
+    let text = std.sys.Fs.read_text(p) catch { _ => return .Err("failed to read $p") }
+    parse_evidence_records_json(text)
+}
+
+/// Loads all evidence records; missing, unreadable, or corrupt files fail closed to `[]`.
+pub fn load_evidence_records(state_dir: str) -> Vec<EvidenceRecord> needs { std.sys.Fs } {
+    match load_evidence_records_strict(state_dir) {
+        .Ok(recs) => recs
+        .Err(_) => []
+    }
+}
+
+priv fn evidence_record_same_key(a: EvidenceRecord, b: EvidenceRecord) -> bool {
+    if a.kind != b.kind || a.repo != b.repo || a.name != b.name {
+        return false
+    }
+    if a.kind == "human_approval" {
+        return normalize_registry_digest(a.registry_digest) == normalize_registry_digest(b.registry_digest)
+    }
+    if a.kind == "review" {
+        let ta = to_lower_ascii((val_obj_get_str(a.meta, "tier") ?? "").trim())
+        let tb = to_lower_ascii((val_obj_get_str(b.meta, "tier") ?? "").trim())
+        let da = to_lower_ascii((val_obj_get_str(a.meta, "depth") ?? "").trim())
+        let db = to_lower_ascii((val_obj_get_str(b.meta, "depth") ?? "").trim())
+        return a.tree_sha == b.tree_sha && a.base_tree_sha == b.base_tree_sha && ta == tb && da == db
+    }
+    a.tree_sha == b.tree_sha
+}
+
+/// Atomically records an evidence entry in `<state-dir>/evidence.json` under the
+/// shared store lock, replacing any prior record for the same logical key.
+pub fn record_evidence(
+    state_dir: str,
+    rec: EvidenceRecord,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    if !is_valid_evidence_kind(rec.kind) {
+        return .Err("invalid evidence kind '${rec.kind}' (expected check|review|human_approval)")
+    }
+    if rec.repo.trim() == "" {
+        return .Err("evidence record requires non-empty repo path")
+    }
+    if rec.kind == "review" {
+        if rec.base_tree_sha.trim() == "" || rec.tree_sha.trim() == "" {
+            return .Err("review evidence requires both base_tree_sha and tree_sha")
+        }
+        if val_obj_get_str(rec.meta, "depth") is .Some(d) {
+            let dt = d.trim()
+            if dt != "" && !is_valid_review_depth(dt) {
+                return .Err("invalid review meta.depth '$dt' (expected quick|standard|full)")
+            }
+        }
+        if val_obj_get_str(rec.meta, "tier") is .Some(t) {
+            let tt = t.trim()
+            if tt != "" && (tier_from_str(to_lower_ascii(tt)) is .None) {
+                return .Err("invalid review meta.tier '$tt' (expected unknown|local-small|mid|frontier)")
+            }
+        }
+    }
+    if rec.kind == "check" && (rec.tree_sha.trim() == "" || rec.name.trim() == "" || rec.registry_digest.trim() == "") {
+        return .Err("check evidence requires tree_sha, name, and registry_digest")
+    }
+    if rec.kind == "human_approval" && rec.registry_digest.trim() == "" {
+        return .Err("human_approval evidence requires registry_digest")
+    }
+
+    let lock_path = acquire_store_lock(state_dir) catch {
+        _ => return .Err("failed to acquire lock in $state_dir")
+    }
+    defer { release_store_lock(lock_path) }
+
+    let existing = match load_evidence_records_strict(state_dir) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let norm_rec = rec.clone()
+    norm_rec.registry_digest = normalize_registry_digest(rec.registry_digest)
+    let next: Vec<EvidenceRecord> = []
+    for i in 0..existing.len() {
+        if !evidence_record_same_key(existing[i], norm_rec) {
+            next.push(existing[i].clone())
+        }
+    }
+    next.push(norm_rec)
+    let json = evidence_records_to_json(next.view_of())
+    atomic_write_text(evidence_file_path(state_dir), "$json\n") catch {
+        _ => return .Err("failed to write ${evidence_file_path(state_dir)}")
+    }
+    .Ok(())
+}
+
+priv fn is_evidence_expired(rec: EvidenceRecord, now_iso: str) -> bool {
+    if val_obj_get_str(rec.meta, "expires_at") is .Some(exp) {
+        let t = exp.trim()
+        if t != "" && now_iso.trim() != "" {
+            return is_lease_expired(t, now_iso)
+        }
+    }
+    false
+}
+
+/// Pure query: whether `records` holds a valid non-expired `human_approval` for
+/// `(repo_root, registry_digest)`.
+pub fn has_valid_human_approval_in(
+    records: [EvidenceRecord],
+    repo_root: str,
+    registry_digest: str,
+    now_iso: str,
+) -> bool {
+    let want = normalize_registry_digest(registry_digest)
+    if repo_root == "" || want == "" { return false }
+    let saw_approved = false
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.kind != "human_approval" { continue }
+        if r.repo != repo_root || normalize_registry_digest(r.registry_digest) != want { continue }
+        if is_evidence_expired(r, now_iso) { continue }
+        if !r.passed { return false }
+        saw_approved = true
+    }
+    saw_approved
+}
+
+pub fn has_explicit_revocation_in(
+    records: [EvidenceRecord],
+    repo_root: str,
+    registry_digest: str,
+    now_iso: str,
+) -> bool {
+    let want = normalize_registry_digest(registry_digest)
+    if repo_root == "" || want == "" { return false }
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.kind != "human_approval" { continue }
+        if r.repo != repo_root || normalize_registry_digest(r.registry_digest) != want { continue }
+        if is_evidence_expired(r, now_iso) { continue }
+        if !r.passed { return true }
+    }
+    false
+}
+
+pub fn has_valid_human_approval(
+    state_dir: str,
+    repo_root: str,
+    registry_digest: str,
+    now_iso: str,
+) -> bool needs { std.sys.Fs } {
+    let records = load_evidence_records(state_dir)
+    has_valid_human_approval_in(records.view_of(), repo_root, registry_digest, now_iso)
+}
+
+/// Pure query: returns deduplicated passed check names matching `(repo_root, tree_sha, registry_digest)`
+/// when `registry_approved == true`.
+pub fn valid_checks_from_evidence(
+    records: [EvidenceRecord],
+    repo_root: str,
+    tree_sha: str,
+    registry_digest: str,
+    registry_approved: bool,
+    now_iso: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = normalize_registry_digest(registry_digest)
+    if !registry_approved || repo_root == "" || tree_sha == "" || want == "" {
+        return out
+    }
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.kind != "check" || !r.passed { continue }
+        if r.repo != repo_root || r.tree_sha != tree_sha || normalize_registry_digest(r.registry_digest) != want { continue }
+        if r.name.trim() == "" { continue }
+        if is_evidence_expired(r, now_iso) { continue }
+        str_vec_push_unique(mut out, r.name)
+    }
+    out
+}
+
+/// Pure query: returns true iff at least one non-expired passing `review` record matches
+/// BOTH `base_tree_sha` and `tree_sha` for `repo_root`, AND no non-expired failing `review`
+/// record exists for the same `(repo_root, base_tree_sha, tree_sha)` pair.
+pub fn valid_review_from_evidence(
+    records: [EvidenceRecord],
+    repo_root: str,
+    base_tree_sha: str,
+    tree_sha: str,
+    now_iso: str,
+) -> bool {
+    if repo_root == "" || base_tree_sha == "" || tree_sha == "" {
+        return false
+    }
+    let saw_pass = false
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.kind != "review" { continue }
+        if r.repo != repo_root || r.base_tree_sha != base_tree_sha || r.tree_sha != tree_sha { continue }
+        if is_evidence_expired(r, now_iso) { continue }
+        if !r.passed { return false }
+        saw_pass = true
+    }
+    saw_pass
+}
+
+// ---------------------------------------------------------------------------
+// Git helpers: repo root, registry cleanliness, and temp-index tree SHA
+// ---------------------------------------------------------------------------
+
+priv fn exit_is_zero(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn is_hex_sha(s: str) -> bool {
+    let n = s.len()
+    if n != 40 && n != 64 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn run_git_status(repo_dir: str, args: [str], env_opt: Option<Vec<str>>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    if repo_dir != "" {
+        cmd.args.push("-C")
+        cmd.args.push(repo_dir.clone())
+    }
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    cmd.env = env_opt.clone()
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    .Some(out)
+}
+
+pub fn resolve_git_repo_root(dir: str) -> Option<str> needs { std.sys.Process } {
+    let target = if dir.trim() != "" { dir.trim() } else { "." }
+    let .Some(out) = run_git_status(target, ["rev-parse", "--show-toplevel"], .None) else {
+        return .None
+    }
+    if !exit_is_zero(out.status) { return .None }
+    let root = out.stdout.trim()
+    if root == "" { .None } else { .Some(strip_trailing_slash(root)) }
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") {
+        s = slice_owned(s, 0, s.len() - 1)
+    }
+    s
+}
+
+pub fn git_head_tree_sha(repo_root: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = run_git_status(repo_root, ["rev-parse", "--verify", "HEAD^{tree}"], .None) else {
+        return .None
+    }
+    if !exit_is_zero(out.status) { return .None }
+    let sha = out.stdout.trim()
+    if is_hex_sha(sha) { .Some(sha) } else { .None }
+}
+
+pub fn git_parent_tree_sha(repo_root: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = run_git_status(repo_root, ["rev-parse", "--verify", "HEAD^1^{tree}"], .None) else {
+        return .None
+    }
+    if !exit_is_zero(out.status) { return .None }
+    let sha = out.stdout.trim()
+    if is_hex_sha(sha) { .Some(sha) } else { .None }
+}
+
+/// Returns true only when `HEAD` exists, `pact.checks.json` is committed in `HEAD`,
+/// and neither the index nor the working tree has diffs for `pact.checks.json` vs `HEAD`.
+pub fn is_registry_committed_clean(repo_root: str) -> bool needs { std.sys.Process } {
+    let .Some(head_out) = run_git_status(repo_root, ["rev-parse", "--verify", "HEAD"], .None) else {
+        return false
+    }
+    if !exit_is_zero(head_out.status) { return false }
+
+    let .Some(cat_out) = run_git_status(repo_root, ["cat-file", "-e", "HEAD:pact.checks.json"], .None) else {
+        return false
+    }
+    if !exit_is_zero(cat_out.status) { return false }
+
+    let .Some(diff_out) = run_git_status(repo_root, ["diff", "--quiet", "HEAD", "--", "pact.checks.json"], .None) else {
+        return false
+    }
+    exit_is_zero(diff_out.status)
+}
+
+pub fn is_registry_approved(
+    state_dir: str,
+    repo_root: str,
+    registry_digest: str,
+    now_iso: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if repo_root == "" || registry_digest == "" { return false }
+    let records = load_evidence_records(state_dir)
+    if has_explicit_revocation_in(records.view_of(), repo_root, registry_digest, now_iso) {
+        return false
+    }
+    if is_registry_committed_clean(repo_root) {
+        return true
+    }
+    has_valid_human_approval_in(records.view_of(), repo_root, registry_digest, now_iso)
+}
+
+priv fn build_env_with_git_index(tmp_index_path: str) -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let k_opt = entries[i].key.to_str() catch { _ => continue }
+        if k_opt == "GIT_INDEX_FILE" { continue }
+        let v_opt = entries[i].value.to_str() catch { _ => continue }
+        out.push("$k_opt=$v_opt")
+    }
+    out.push("GIT_INDEX_FILE=$tmp_index_path")
+    out
+}
+
+priv fn resolve_tmp_index_path() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(d) => {
+            let t = d.trim()
+            if t != "" { strip_trailing_slash(t) } else { "/tmp" }
+        }
+        .None => "/tmp"
+    }
+    let pid = std.sys.Process.pid()
+    let tick = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    "$base/blood-pact-idx-$pid-$tick-$wall"
+}
+
+/// Computes the candidate Git tree SHA representing the full working tree
+/// (staged changes, unstaged edits, deletions, and untracked non-ignored files)
+/// using a temporary `GIT_INDEX_FILE` that is removed immediately on return.
+/// Clean commits and identical uncommitted working trees yield the exact same tree SHA.
+pub fn compute_candidate_tree_sha(repo_root: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(idx_out) = run_git_status(repo_root, ["rev-parse", "--git-path", "index"], .None) else {
+        return .Err("failed to run git rev-parse --git-path index in $repo_root")
+    }
+    if !exit_is_zero(idx_out.status) {
+        return .Err("not a git repository: $repo_root")
+    }
+    let raw_idx = idx_out.stdout.trim()
+    let real_index = if raw_idx.starts_with("/") {
+        raw_idx
+    } else {
+        std.path.join_in(.Posix, repo_root, raw_idx)
+    }
+
+    let tmp_index = resolve_tmp_index_path()
+    defer { std.sys.Fs.remove(tmp_index) catch { _ => () } }
+
+    let idx_exists = std.sys.Fs.exists(real_index) catch { _ => false }
+    if idx_exists {
+        let _ = std.sys.Fs.copy_file(real_index, tmp_index) catch {
+            _ => return .Err("failed to copy git index to temp file")
+        }
+    }
+
+    let env_vec = build_env_with_git_index(tmp_index)
+    let .Some(add_out) = run_git_status(repo_root, ["add", "-A"], .Some(env_vec.clone())) else {
+        return .Err("failed to run git add -A with temp index")
+    }
+    if !exit_is_zero(add_out.status) {
+        return .Err("git add -A failed: ${add_out.stderr.trim()}")
+    }
+
+    let .Some(tree_out) = run_git_status(repo_root, ["write-tree"], .Some(env_vec)) else {
+        return .Err("failed to run git write-tree with temp index")
+    }
+    if !exit_is_zero(tree_out.status) {
+        return .Err("git write-tree failed: ${tree_out.stderr.trim()}")
+    }
+    let sha = tree_out.stdout.trim()
+    if !is_hex_sha(sha) {
+        return .Err("unexpected git write-tree output: '$sha'")
+    }
+    .Ok(sha)
+}
+
+/// Lazily hydrates `checks_passed` and `reviewer_passed` from `<state-dir>/evidence.json`
+/// for the repo containing `cwd`. Avoids spawning `git add -A` unless (a) `evidence.json`
+/// exists with records for a repo AND (b) `needs_evidence` is true (policy contains a binding
+/// `require check(...)` or `require reviewer` rule).
+/// When `use_head_tree` is true (e.g., `git.push`), verifies checks and reviews strictly
+/// against `HEAD^{tree}` (the outgoing committed tree Git actually pushes) rather than
+/// a dirty working tree.
+/// Computes `base_tree_sha` authoritatively from Git and never trusts a hook stdin override.
+pub fn hydrate_evidence_for_hook_lazy_for_action(
+    state_dir: str,
+    cwd: str,
+    needs_checks: bool,
+    needs_review: bool,
+    use_head_tree: bool,
+    now_iso: str,
+) -> HydratedEvidence needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let empty = HydratedEvidence {
+        checks_passed: [],
+        reviewer_passed: false,
+        tree_sha: "",
+        base_tree_sha: "",
+        registry_digest: "",
+        registry_approved: false,
+    }
+    if (!needs_checks && !needs_review) || cwd.trim() == "" { return empty }
+    // Fast path: skip all Git subprocesses when evidence.json does not exist or is empty.
+    let ev_path = evidence_file_path(state_dir)
+    let ev_exists = std.sys.Fs.exists(ev_path) catch { _ => false }
+    if !ev_exists { return empty }
+    let records = load_evidence_records(state_dir)
+    if records.len() == 0 { return empty }
+    let has_relevant = false
+    for i in 0..records.len() {
+        let rk = records[i].kind
+        if (needs_checks && rk == "check") || (needs_review && rk == "review") {
+            has_relevant = true
+            break
+        }
+    }
+    if !has_relevant { return empty }
+
+    let .Some(repo_root) = resolve_git_repo_root(cwd) else { return empty }
+    let has_repo_rec = false
+    for i in 0..records.len() {
+        let rk = records[i].kind
+        if records[i].repo == repo_root && ((needs_checks && rk == "check") || (needs_review && rk == "review")) {
+            has_repo_rec = true
+            break
+        }
+    }
+    if !has_repo_rec { return empty }
+
+    let head_tree = git_head_tree_sha(repo_root) ?? ""
+    let tree_sha = if use_head_tree {
+        if head_tree == "" { return empty }
+        head_tree.clone()
+    } else {
+        match compute_candidate_tree_sha(repo_root) {
+            .Ok(s) => s
+            .Err(_) => return empty
+        }
+    }
+    let base_tree_sha = if !use_head_tree && head_tree != "" && tree_sha != head_tree {
+        head_tree
+    } else {
+        git_parent_tree_sha(repo_root) ?? head_tree
+    }
+
+    let reg_digest = ""
+    let reg_approved = false
+    if needs_checks {
+        if load_check_registry(repo_root) is .Ok(reg) {
+            reg_digest = reg.digest
+            if !has_explicit_revocation_in(records.view_of(), repo_root, reg_digest, now_iso) {
+                reg_approved = is_registry_committed_clean(repo_root)
+                    || has_valid_human_approval_in(records.view_of(), repo_root, reg_digest, now_iso)
+            }
+        }
+    }
+
+    let checks_passed = if needs_checks {
+        valid_checks_from_evidence(
+            records.view_of(),
+            repo_root,
+            tree_sha,
+            reg_digest,
+            reg_approved,
+            now_iso,
+        )
+    } else {
+        []
+    }
+    let reviewer_passed = if needs_review {
+        valid_review_from_evidence(
+            records.view_of(),
+            repo_root,
+            base_tree_sha,
+            tree_sha,
+            now_iso,
+        )
+    } else {
+        false
+    }
+
+    HydratedEvidence {
+        checks_passed,
+        reviewer_passed,
+        tree_sha,
+        base_tree_sha,
+        registry_digest: reg_digest,
+        registry_approved: reg_approved,
+    }
+}
+
+pub fn hydrate_evidence_for_hook_lazy(
+    state_dir: str,
+    cwd: str,
+    needs_checks: bool,
+    needs_review: bool,
+    now_iso: str,
+) -> HydratedEvidence needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    hydrate_evidence_for_hook_lazy_for_action(state_dir, cwd, needs_checks, needs_review, false, now_iso)
+}
+
+/// Hydrates `checks_passed` and `reviewer_passed` from `<state-dir>/evidence.json`
+/// for the repo containing `cwd` (kept for existing callers/tests).
+pub fn hydrate_evidence_for_hook(
+    state_dir: str,
+    cwd: str,
+    base_tree_override: str,
+    now_iso: str,
+) -> HydratedEvidence needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let empty = HydratedEvidence {
+        checks_passed: [],
+        reviewer_passed: false,
+        tree_sha: "",
+        base_tree_sha: "",
+        registry_digest: "",
+        registry_approved: false,
+    }
+    if cwd.trim() == "" { return empty }
+    let ev_path = evidence_file_path(state_dir)
+    let ev_exists = std.sys.Fs.exists(ev_path) catch { _ => false }
+    if !ev_exists { return empty }
+    let records = load_evidence_records(state_dir)
+    if records.len() == 0 { return empty }
+
+    let .Some(repo_root) = resolve_git_repo_root(cwd) else { return empty }
+    let .Ok(tree_sha) = compute_candidate_tree_sha(repo_root) else { return empty }
+    let head_tree = git_head_tree_sha(repo_root) ?? ""
+    let base_tree_sha = if base_tree_override.trim() != "" {
+        base_tree_override.trim()
+    } else if head_tree != "" && tree_sha != head_tree {
+        head_tree
+    } else {
+        git_parent_tree_sha(repo_root) ?? head_tree
+    }
+
+    let reg_digest = ""
+    let reg_approved = false
+    if load_check_registry(repo_root) is .Ok(reg) {
+        reg_digest = reg.digest
+        if !has_explicit_revocation_in(records.view_of(), repo_root, reg_digest, now_iso) {
+            reg_approved = is_registry_committed_clean(repo_root)
+                || has_valid_human_approval_in(records.view_of(), repo_root, reg_digest, now_iso)
+        }
+    }
+
+    let checks_passed = valid_checks_from_evidence(
+        records.view_of(),
+        repo_root,
+        tree_sha,
+        reg_digest,
+        reg_approved,
+        now_iso,
+    )
+    let reviewer_passed = valid_review_from_evidence(
+        records.view_of(),
+        repo_root,
+        base_tree_sha,
+        tree_sha,
+        now_iso,
+    )
+
+    HydratedEvidence {
+        checks_passed,
+        reviewer_passed,
+        tree_sha,
+        base_tree_sha,
+        registry_digest: reg_digest,
+        registry_approved: reg_approved,
+    }
+}

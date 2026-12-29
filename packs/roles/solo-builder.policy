@@ -1,0 +1,31 @@
+scope "pack:role:solo-builder" {
+  autonomy check-in
+    from pack:role
+
+  allow fs.read
+    because "Local file reads are safe for solo development."
+    from pack:role
+
+  allow fs.list
+    because "Directory listings are read-only."
+    from pack:role
+
+  allow git.status
+    because "Git status checks are read-only."
+    from pack:role
+
+  allow git.diff
+    because "Git diff inspection is read-only."
+    from pack:role
+
+  ask git.push
+    because "Confirm pushes even when working solo."
+    from pack:role
+
+  fact role.profile = "solo-builder"
+    from pack:role
+
+  pref reply.style = "Keep updates direct and concise. Lead with what changed and how it was verified."
+    when surface == "chat"
+    from pack:role
+}

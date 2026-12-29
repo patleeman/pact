@@ -1,0 +1,271 @@
+namespace blood_pact
+
+priv fn p_parse_literal(mut p: ParserState) -> Val fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if t.kind is .Str {
+        let _ = p_next(mut p)
+        return .Str(t.str_val.clone())
+    }
+    if t.kind is .Num {
+        let _ = p_next(mut p)
+        return .Num(t.num_val)
+    }
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            let _ = p_next(mut p)
+            return .Bool(t.text == "true")
+        }
+        if stage_from_str(t.text) is .Some(_) || tier_from_str(t.text) is .Some(_) {
+            let _ = p_next(mut p)
+            return .Str(t.text.clone())
+        }
+    }
+    if p_at_punct(p, "[") {
+        let _ = p_next(mut p)
+        let items: Vec<Val> = []
+        if !p_at_punct(p, "]") {
+            while true {
+                items.push(p_parse_literal(mut p)?)
+                if !p_eat_punct(mut p, ",") { break }
+            }
+        }
+        let _ = p_expect_punct(mut p, "]")?
+        return .List { items }
+    }
+    fail p_fail(p, t, "expected a literal value but found ${p_describe(t)}")
+}
+
+priv fn p_parse_expr_arg(mut p: ParserState) -> ExprArg fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if t.kind is .Str {
+        let _ = p_next(mut p)
+        return .Lit(.Str(t.str_val.clone()))
+    }
+    if t.kind is .Num {
+        let _ = p_next(mut p)
+        return .Lit(.Num(t.num_val))
+    }
+    if p_at_punct(p, "[") {
+        let _ = p_next(mut p)
+        let items: Vec<Val> = []
+        if !p_at_punct(p, "]") {
+            while true {
+                items.push(p_parse_literal(mut p)?)
+                if !p_eat_punct(mut p, ",") { break }
+            }
+        }
+        let _ = p_expect_punct(mut p, "]")?
+        return .Lit(.List { items })
+    }
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            let _ = p_next(mut p)
+            return .Lit(.Bool(t.text == "true"))
+        }
+        if stage_from_str(t.text) is .Some(st) {
+            let _ = p_next(mut p)
+            return .StageLit(st)
+        }
+        if tier_from_str(t.text) is .Some(tr) {
+            let _ = p_next(mut p)
+            return .TierLit(tr)
+        }
+        let parts = p_parse_path_parts(mut p)?
+        return .Path { parts }
+    }
+    fail p_fail(p, t, "expected an argument but found ${p_describe(t)}")
+}
+
+priv fn p_parse_named_args_tail(mut p: ParserState) -> Vec<NamedArg> fails { PolicyParseError } {
+    let args: Vec<NamedArg> = []
+    if !p_at_punct(p, ")") {
+        let _ = p_expect_punct(mut p, ",")?
+        while true {
+            let name_tok = p_expect_ident(mut p)?
+            let _ = p_expect_punct(mut p, "=")?
+            let val = p_parse_expr_arg(mut p)?
+            args.push(NamedArg { name: name_tok.text, value: val })
+            if !p_eat_punct(mut p, ",") { break }
+        }
+    }
+    let _ = p_expect_punct(mut p, ")")?
+    args
+}
+
+priv fn p_peek_comp_op(p: ParserState) -> Option<CompOp> {
+    let t = p_peek(p)
+    if t.kind is .Punct {
+        return match t.text {
+            "==" => .Some(.Eq)
+            "!=" => .Some(.Ne)
+            "<" => .Some(.Lt)
+            "<=" => .Some(.Le)
+            ">" => .Some(.Gt)
+            ">=" => .Some(.Ge)
+            _ => .None
+        }
+    }
+    if t.kind is .Ident {
+        return match t.text {
+            "in" => .Some(.In)
+            "matches" => .Some(.Matches)
+            "within" => .Some(.Within)
+            "host_in" => .Some(.HostIn)
+            "cidr" => .Some(.Cidr)
+            "all_in" => .Some(.AllIn)
+            "any_in" => .Some(.AnyIn)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn p_parse_cmp_rhs(mut p: ParserState) -> ExprArg fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if t.kind is .Str {
+        let _ = p_next(mut p)
+        return .Lit(.Str(t.str_val.clone()))
+    }
+    if t.kind is .Num {
+        let nx = p_peek_at(p, 1).clone()
+        let follow = (nx.kind is .Punct) && (nx.text == "." || nx.text == "/") && nx.start == t.end
+        if follow {
+            let raw = p_read_uri_run(mut p)?
+            return .Lit(.Str(raw))
+        }
+        let _ = p_next(mut p)
+        return .Lit(.Num(t.num_val))
+    }
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            let _ = p_next(mut p)
+            return .Lit(.Bool(t.text == "true"))
+        }
+        let parts = p_parse_path_parts(mut p)?
+        if parts.len() == 1 {
+            if stage_from_str(parts[0]) is .Some(st) {
+                return .StageLit(st)
+            }
+            if tier_from_str(parts[0]) is .Some(tr) {
+                return .TierLit(tr)
+            }
+        }
+        return .Path { parts }
+    }
+    if p_at_punct(p, "[") {
+        let _ = p_next(mut p)
+        let items: Vec<Val> = []
+        if !p_at_punct(p, "]") {
+            while true {
+                items.push(p_parse_literal(mut p)?)
+                if !p_eat_punct(mut p, ",") { break }
+            }
+        }
+        let _ = p_expect_punct(mut p, "]")?
+        return .Lit(.List { items })
+    }
+    if (t.kind is .Punct) && is_uri_punct(t.text) {
+        let raw = p_read_uri_run(mut p)?
+        return .Lit(.Str(raw))
+    }
+    fail p_fail(p, t, "expected a value or path after comparison operator but found ${p_describe(t)}")
+}
+
+priv fn p_parse_primary(mut p: ParserState) -> Expr fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    let span = p_span_of(t)
+    if p_at_punct(p, "(") {
+        let _ = p_next(mut p)
+        let inner = p_parse_expr(mut p)?
+        let _ = p_expect_punct(mut p, ")")?
+        return inner
+    }
+    if t.kind is .Ident {
+        let nx = p_peek_at(p, 1).clone()
+        if t.text == "judge" && (nx.kind is .Punct) && nx.text == "(" {
+            fail p_fail(p, t, "'judge(...)' was removed in Pact v1 (deferred to v2)")
+        }
+        if (t.text == "match" || t.text == "check") && (nx.kind is .Punct) && nx.text == "(" {
+            let call_kind = t.text.clone()
+            let _ = p_next(mut p)
+            let _ = p_next(mut p)
+            if call_kind == "match" {
+                let name = ""
+                let args: Vec<ExprArg> = []
+                if !p_at_punct(p, ")") {
+                    while true {
+                        let arg = p_parse_expr_arg(mut p)?
+                        if name == "" && args.len() == 0 {
+                            if arg is .Lit(.Str(s)) {
+                                name = s.clone()
+                            } else {
+                                args.push(arg)
+                            }
+                        } else {
+                            args.push(arg)
+                        }
+                        if !p_eat_punct(mut p, ",") { break }
+                    }
+                }
+                let _ = p_expect_punct(mut p, ")")?
+                return .MatchCall { name, args, span }
+            }
+            let name = p_expect_str(mut p)?
+            let args = p_parse_named_args_tail(mut p)?
+            return .CheckCall { name, args, span }
+        }
+        if t.text == "true" || t.text == "false" {
+            fail p_fail(p, t, "unexpected token '${t.text}'")
+        }
+        let parts = p_parse_path_parts(mut p)?
+        if p_at_ident(p, "not") {
+            let nxt = p_peek_at(p, 1)
+            if (nxt.kind is .Ident) && nxt.text == "in" {
+                let not_tok = p_next(mut p)
+                let _ = p_next(mut p)
+                let right = p_parse_cmp_rhs(mut p)?
+                let cmp = Expr.Cmp { left: parts, op: .In, right, span: span.clone() }
+                return .Not { operand: Box.new(cmp), span: p_span_of(not_tok) }
+            }
+        }
+        if p_peek_comp_op(p) is .Some(op) {
+            let _ = p_next(mut p)
+            let right = p_parse_cmp_rhs(mut p)?
+            return .Cmp { left: parts, op, right, span }
+        }
+        return .Path { parts, span }
+    }
+    fail p_fail(p, t, "unexpected token ${p_describe(t)}")
+}
+
+priv fn p_parse_unary(mut p: ParserState) -> Expr fails { PolicyParseError } {
+    if p_at_ident(p, "not") {
+        let op_tok = p_next(mut p)
+        let operand = p_parse_unary(mut p)?
+        return .Not { operand: Box.new(operand), span: p_span_of(op_tok) }
+    }
+    p_parse_primary(mut p)?
+}
+
+priv fn p_parse_and(mut p: ParserState) -> Expr fails { PolicyParseError } {
+    let left = p_parse_unary(mut p)?
+    while p_at_ident(p, "and") {
+        let sp = expr_span(left)
+        let _ = p_next(mut p)
+        let right = p_parse_unary(mut p)?
+        left = .And { left: Box.new(left), right: Box.new(right), span: sp }
+    }
+    left
+}
+
+priv fn p_parse_expr(mut p: ParserState) -> Expr fails { PolicyParseError } {
+    let left = p_parse_and(mut p)?
+    while p_at_ident(p, "or") {
+        let sp = expr_span(left)
+        let _ = p_next(mut p)
+        let right = p_parse_and(mut p)?
+        left = .Or { left: Box.new(left), right: Box.new(right), span: sp }
+    }
+    left
+}
+

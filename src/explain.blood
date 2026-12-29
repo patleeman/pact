@@ -1,0 +1,500 @@
+namespace blood_pact
+
+// Deterministic plain-English permission summary rendered directly from the compiled AST.
+// Zero LLM involvement — humans see the exact enforced semantics out-of-band.
+
+priv fn format_expr_arg_plain(arg: ExprArg) -> str {
+    match arg {
+        .Lit(v) => val_to_json(v)
+        .StageLit(st) => stage_name(st)
+        .TierLit(tr) => tier_name(tr)
+        .Path { parts } => std.text.join(parts.clone(), ".")
+    }
+}
+
+pub fn format_expr_plain(e: Expr) -> str {
+    match e {
+        .Or { left, right, .. } => "${format_expr_plain(left.view())} or ${format_expr_plain(right.view())}"
+        .And { left, right, .. } => {
+            let ls = match left.view() {
+                .Or { .. } => "(${format_expr_plain(left.view())})"
+                _ => format_expr_plain(left.view())
+            }
+            let rs = match right.view() {
+                .Or { .. } => "(${format_expr_plain(right.view())})"
+                _ => format_expr_plain(right.view())
+            }
+            "$ls and $rs"
+        }
+        .Not { operand, .. } => {
+            match operand.view() {
+                .Or { .. } | .And { .. } => "not (${format_expr_plain(operand.view())})"
+                _ => "not ${format_expr_plain(operand.view())}"
+            }
+        }
+        .Cmp { left, op, right, .. } => {
+            let lhs = std.text.join(left.clone(), ".")
+            let op_s = comp_op_name(op)
+            let rhs = format_expr_arg_plain(right)
+            "$lhs $op_s $rhs"
+        }
+        .Path { parts, .. } => std.text.join(parts.clone(), ".")
+        .MatchCall { name, args, .. } => {
+            let parts: Vec<str> = [val_to_json(.Str(name.clone()))]
+            for i in 0..args.len() {
+                parts.push(format_expr_arg_plain(args[i]))
+            }
+            "match(${std.text.join(parts, ", ")})"
+        }
+        .CheckCall { name, args, .. } => {
+            let parts: Vec<str> = [val_to_json(.Str(name.clone()))]
+            for i in 0..args.len() {
+                parts.push("${args[i].name}=${format_expr_arg_plain(args[i].value)}")
+            }
+            "check(${std.text.join(parts, ", ")})"
+        }
+    }
+}
+
+priv fn format_action_pattern_plain(ap: ActionPattern) -> str {
+    if ap.args.len() == 0 { return ap.pattern.clone() }
+    let parts: Vec<str> = []
+    for i in 0..ap.args.len() {
+        parts.push("${ap.args[i].name}: ${val_to_json(ap.args[i].value)}")
+    }
+    "${ap.pattern}(${std.text.join(parts, ", ")})"
+}
+
+priv fn format_requirement_plain(req: RequirementExpr) -> str {
+    match req {
+        .Check { name, .. } => "check(\"$name\")"
+        .Provenance => "provenance"
+        .Reviewer => "reviewer"
+        .ReplayDiff => "replay_diff"
+    }
+}
+
+priv fn format_rule_line(sr: ScopedRule, now_iso: str, pinned_scopes: Option<Vec<str>>, include_id: bool) -> str {
+    let r = sr.stmt
+    let act = format_action_pattern_plain(r.action)
+    let id_tag = if include_id && r.has_explicit_id { " [${r.id}]" } else { "" }
+    let cond = match r.clauses.when_expr {
+        .Some(we) => " when ${format_expr_plain(we)}"
+        .None => ""
+    }
+    let unl = match r.clauses.unless_expr {
+        .Some(ue) => " unless ${format_expr_plain(ue)}"
+        .None => ""
+    }
+    let meta: Vec<str> = []
+    if r.relaxes is .Some(tid) {
+        let active = is_scope_pinned(sr.scope, pinned_scopes)
+        match r.clauses.expires {
+            .Some(ex) => {
+                let status = if !active { "unpinned" } else if is_date_expired(ex, now_iso) { "expired" } else { "active" }
+                meta.push("relaxes $tid until $ex, $status")
+            }
+            .None => {
+                let status = if !active { "unpinned" } else { "active" }
+                meta.push("relaxes $tid, permanent, $status")
+            }
+        }
+    } else if r.clauses.expires is .Some(exp) {
+        meta.push("expires $exp")
+    }
+    if r.is_trial {
+        if r.clauses.until is .Some(u) {
+            meta.push("trial until ${format_until(u)}")
+        } else {
+            meta.push("trial")
+        }
+    }
+    if r.notify && (r.effect is .Allow) {
+        meta.push("notify")
+    }
+    if (r.effect is .Ask) && !r.is_trial {
+        if r.is_sticky {
+            meta.push("sticky, non-relaxable, non-leaseable")
+        } else if is_ratchet_rule(r) {
+            meta.push("ratchet, non-leaseable")
+        } else if is_control_plane_or_self_protect_rule(r) {
+            meta.push("control-plane, non-leaseable")
+        }
+    }
+    let meta_s = if meta.len() > 0 { " (${std.text.join(meta, "; ")})" } else { "" }
+    let bc = (r.clauses.because ?? "").trim()
+    let bc_s = if bc != "" { " — $bc" } else { "" }
+    "  - $act$id_tag$cond$unl$meta_s$bc_s"
+}
+
+priv fn format_require_line(srq: ScopedRequire) -> str {
+    let rq = srq.stmt
+    let rl = format_requirement_plain(rq.requirement)
+    let target = match rq.action {
+        .Some(ap) => " for ${format_action_pattern_plain(ap)}"
+        .None => ""
+    }
+    let id_tag = if rq.has_explicit_id { " [${rq.id}]" } else { "" }
+    let cond = match rq.clauses.when_expr {
+        .Some(we) => " when ${format_expr_plain(we)}"
+        .None => ""
+    }
+    let unl = match rq.clauses.unless_expr {
+        .Some(ue) => " unless ${format_expr_plain(ue)}"
+        .None => ""
+    }
+    let trial_tag = if rq.is_trial {
+        match rq.clauses.until {
+            .Some(u) => " (trial until ${format_until(u)}; skips live checks)"
+            .None => " (trial; skips live checks)"
+        }
+    } else {
+        ""
+    }
+    let bc = (rq.clauses.because ?? "").trim()
+    let bc_s = if bc != "" { " — $bc" } else { "" }
+    "  - require $rl$target$id_tag$cond$unl$trial_tag$bc_s"
+}
+
+priv fn explain_atom_bytes(key: str, value: Val) -> u64 {
+    let j = val_to_json(value)
+    key.len() + 1 + j.len() + 1
+}
+
+pub fn explain_scope_text(
+    compiled: CompiledPolicy,
+    scope_name: str,
+    now_iso: str,
+    pinned_scopes: Option<Vec<str>>,
+) -> str {
+    let chain = resolve_scope_chain(compiled, ScopeRef { scope: scope_name.clone(), extra_scopes: [] })
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+
+    let parents: Vec<str> = []
+    for i in 0..chain.ordered.len() {
+        let nm = chain.ordered[i].name
+        if nm != scope_name && !str_vec_contains(parents.view_of(), nm) {
+            parents.push(nm.clone())
+        }
+    }
+
+    let autonomy: AutonomyLevel = .CheckIn
+    for i in 0..stmts.autonomies.len() {
+        let a = stmts.autonomies[i].stmt
+        if a.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        autonomy = autonomy_join(autonomy, a.level)
+    }
+
+    let max_floor: Option<Stage> = .None
+    for i in 0..stmts.stage_floors.len() {
+        let sf = stmts.stage_floors[i]
+        if sf.stmt.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        max_floor = match max_floor {
+            .None => .Some(sf.stmt.stage)
+            .Some(prev) => .Some(stage_max(prev, sf.stmt.stage))
+        }
+    }
+
+    let own_pref_bytes: u64 = 0
+    let total_pref_bytes: u64 = 0
+    let total_fact_bytes: u64 = 0
+    for i in 0..stmts.facts.len() {
+        total_fact_bytes += explain_atom_bytes(stmts.facts[i].stmt.key, stmts.facts[i].stmt.value)
+    }
+    for i in 0..stmts.prefs.len() {
+        let sz = stmts.prefs[i].stmt.value.len()
+        total_pref_bytes += sz
+        if stmts.prefs[i].scope == scope_name {
+            own_pref_bytes += sz
+        }
+    }
+
+    let pinned = is_scope_pinned(scope_name, pinned_scopes)
+    let lines: Vec<str> = []
+    let inh_s = if parents.len() > 0 { " (inherits ${std.text.join(parents, " -> ")})" } else { "" }
+    lines.push("Scope: $scope_name$inh_s")
+    let pin_s = if pinned { "pinned" } else { "unpinned" }
+    let floor_s = match max_floor {
+        .Some(st) => " · Stage floor: ${stage_name(st)}"
+        .None => ""
+    }
+    lines.push("Pin: $pin_s · Fallback: ${autonomy_name(autonomy)}$floor_s · Fact budget: $total_fact_bytes / 3072 B · Pref budget: $own_pref_bytes / 1024 B ($total_pref_bytes / 3072 B composed)")
+
+    let allows: Vec<str> = []
+    let asks: Vec<str> = []
+    let forbids: Vec<str> = []
+    let relaxes_list: Vec<str> = []
+    let trials: Vec<str> = []
+    let expired: Vec<str> = []
+
+    for i in 0..stmts.rules.len() {
+        let sr = stmts.rules[i]
+        let r = sr.stmt
+        let is_exp = if r.clauses.expires is .Some(ex) { is_date_expired(ex, now_iso) } else { false }
+        let is_lapsed = if r.is_trial {
+            if r.clauses.until is .Some(u) { is_until_lapsed(u, now_iso) } else { false }
+        } else {
+            false
+        }
+        if is_exp || is_lapsed {
+            expired.push(format_rule_line(sr, now_iso, pinned_scopes, true))
+            continue
+        }
+        if r.is_trial {
+            trials.push("${effect_name(r.effect)}: ${format_rule_line(sr, now_iso, pinned_scopes, true)}")
+            continue
+        }
+        match r.effect {
+            .Allow => {
+                allows.push(format_rule_line(sr, now_iso, pinned_scopes, true))
+                if r.relaxes is .Some(_) {
+                    relaxes_list.push(format_rule_line(sr, now_iso, pinned_scopes, true))
+                }
+            }
+            .Ask => asks.push(format_rule_line(sr, now_iso, pinned_scopes, true))
+            .Forbid => forbids.push(format_rule_line(sr, now_iso, pinned_scopes, true))
+        }
+    }
+
+    let reqs: Vec<str> = []
+    for i in 0..stmts.reqs.len() {
+        let srq = stmts.reqs[i]
+        let rq = srq.stmt
+        let is_exp = if rq.clauses.expires is .Some(ex) { is_date_expired(ex, now_iso) } else { false }
+        let is_lapsed = if rq.is_trial {
+            if rq.clauses.until is .Some(u) { is_until_lapsed(u, now_iso) } else { false }
+        } else {
+            false
+        }
+        if is_exp || is_lapsed {
+            expired.push(format_require_line(srq))
+            continue
+        }
+        if rq.is_trial {
+            trials.push(format_require_line(srq))
+        } else {
+            reqs.push(format_require_line(srq))
+        }
+    }
+
+    lines.push("")
+    lines.push("Allowed silently (${allows.len()})")
+    if allows.len() == 0 {
+        if autonomy is .CheckIn {
+            lines.push("  - (none explicitly listed; reversible actions allowed by check-in fallback)")
+        } else {
+            lines.push("  - (none; deep-pair fallback pauses unmatched actions)")
+        }
+    } else {
+        for l in allows { lines.push(l.clone()) }
+    }
+
+    lines.push("")
+    lines.push("Pauses for approval (${asks.len()})")
+    if asks.len() == 0 {
+        lines.push("  - (none explicitly listed)")
+    } else {
+        for l in asks { lines.push(l.clone()) }
+    }
+
+    if reqs.len() > 0 {
+        lines.push("")
+        lines.push("Required checks (${reqs.len()})")
+        for l in reqs { lines.push(l.clone()) }
+    }
+
+    lines.push("")
+    lines.push("Never allowed (${forbids.len()})")
+    if forbids.len() == 0 {
+        lines.push("  - (none explicitly listed)")
+    } else {
+        for l in forbids { lines.push(l.clone()) }
+    }
+
+    if relaxes_list.len() > 0 {
+        lines.push("")
+        lines.push("Active relaxes exceptions (${relaxes_list.len()})")
+        for l in relaxes_list { lines.push(l.clone()) }
+    }
+
+    if trials.len() > 0 {
+        lines.push("")
+        lines.push("Trial rules — non-binding (${trials.len()})")
+        for l in trials { lines.push(l.clone()) }
+    }
+
+    if expired.len() > 0 {
+        lines.push("")
+        lines.push("Expired or lapsed (${expired.len()})")
+        for l in expired { lines.push(l.clone()) }
+    }
+
+    if stmts.facts.len() > 0 || stmts.prefs.len() > 0 {
+        lines.push("")
+        let q_note = if !pinned { " (unpinned scope atoms quarantined until pinned)" } else { "" }
+        lines.push("Context pushed to agents$q_note")
+        for i in 0..stmts.facts.len() {
+            let sf = stmts.facts[i]
+            let f = sf.stmt
+            let exp_s = if f.expires is .Some(ex) { " (expires $ex)" } else { "" }
+            let cond_s = if f.when_expr is .Some(we) { " when ${format_expr_plain(we)}" } else { "" }
+            lines.push("  - fact ${f.key} = ${val_to_json(f.value)}$cond_s$exp_s")
+        }
+        for i in 0..stmts.prefs.len() {
+            let sp = stmts.prefs[i]
+            let pf = sp.stmt
+            let exp_s = if pf.expires is .Some(ex) { " (expires $ex)" } else { "" }
+            let cond_s = if pf.when_expr is .Some(we) { " when ${format_expr_plain(we)}" } else { "" }
+            lines.push("  - pref ${pf.key}: ${pf.value}$cond_s$exp_s")
+        }
+    }
+
+    std.text.join(lines, "\n")
+}
+
+priv fn rule_to_explain_val(sr: ScopedRule, now_iso: str, pinned_scopes: Option<Vec<str>>) -> Val {
+    let r = sr.stmt
+    let b = ObjBuilder.new()
+    b.set_str("id", r.id)
+    b.set_str("scope", sr.scope)
+    b.set_str("effect", effect_name(r.effect))
+    b.set_str("action", format_action_pattern_plain(r.action))
+    b.set_bool("isTrial", r.is_trial)
+    b.set_bool("isSticky", r.is_sticky)
+    if r.notify { b.set_bool("notify", true) }
+    if r.clauses.when_expr is .Some(we) { b.set_str("when", format_expr_plain(we)) }
+    if r.clauses.unless_expr is .Some(ue) { b.set_str("unless", format_expr_plain(ue)) }
+    if r.clauses.because is .Some(bc) { b.set_str("because", bc) }
+    if r.clauses.expires is .Some(ex) {
+        b.set_str("expires", ex)
+        b.set_bool("expired", is_date_expired(ex, now_iso))
+    }
+    if r.clauses.until is .Some(u) {
+        b.set_str("until", format_until(u))
+    }
+    if r.relaxes is .Some(tid) {
+        b.set_str("relaxes", tid)
+        b.set_bool("relaxesActive", is_relaxes_active_at_runtime_check(sr, now_iso, pinned_scopes))
+    }
+    b.build()
+}
+
+priv fn is_relaxes_active_at_runtime_check(sr: ScopedRule, now_iso: str, pinned_scopes: Option<Vec<str>>) -> bool {
+    let r = sr.stmt
+    if r.is_trial || !(r.effect is .Allow) { return false }
+    if !is_scope_pinned(sr.scope, pinned_scopes) { return false }
+    if r.clauses.expires is .Some(exp) {
+        if is_date_expired(exp, now_iso) { return false }
+    }
+    true
+}
+
+pub fn explain_scope_json(
+    compiled: CompiledPolicy,
+    scope_name: str,
+    now_iso: str,
+    pinned_scopes: Option<Vec<str>>,
+) -> Val {
+    let chain = resolve_scope_chain(compiled, ScopeRef { scope: scope_name.clone(), extra_scopes: [] })
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+    let autonomy: AutonomyLevel = .CheckIn
+    for i in 0..stmts.autonomies.len() {
+        let a = stmts.autonomies[i].stmt
+        if a.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, now_iso) { continue }
+        }
+        autonomy = autonomy_join(autonomy, a.level)
+    }
+    let allows: Vec<Val> = []
+    let asks: Vec<Val> = []
+    let forbids: Vec<Val> = []
+    let relaxes: Vec<Val> = []
+    let trials: Vec<Val> = []
+    for i in 0..stmts.rules.len() {
+        let sr = stmts.rules[i]
+        let r = sr.stmt
+        let is_exp = if r.clauses.expires is .Some(ex) { is_date_expired(ex, now_iso) } else { false }
+        let is_lapsed = if r.is_trial {
+            if r.clauses.until is .Some(u) { is_until_lapsed(u, now_iso) } else { false }
+        } else {
+            false
+        }
+        if is_exp || is_lapsed { continue }
+        let rv = rule_to_explain_val(sr, now_iso, pinned_scopes)
+        if r.is_trial {
+            trials.push(rv)
+        } else {
+            match r.effect {
+                .Allow => {
+                    if r.relaxes is .Some(_) {
+                        relaxes.push(rv.clone())
+                    }
+                    allows.push(rv)
+                }
+                .Ask => asks.push(rv)
+                .Forbid => forbids.push(rv)
+            }
+        }
+    }
+    let reqs: Vec<Val> = []
+    for i in 0..stmts.reqs.len() {
+        let srq = stmts.reqs[i]
+        let rq = srq.stmt
+        let is_exp = if rq.clauses.expires is .Some(ex) { is_date_expired(ex, now_iso) } else { false }
+        let is_lapsed = if rq.is_trial {
+            if rq.clauses.until is .Some(u) { is_until_lapsed(u, now_iso) } else { false }
+        } else {
+            false
+        }
+        if is_exp || is_lapsed { continue }
+        let rb = ObjBuilder.new()
+        rb.set_str("id", rq.id)
+        rb.set_str("scope", srq.scope)
+        rb.set_str("requirement", format_requirement_plain(rq.requirement))
+        rb.set_bool("isTrial", rq.is_trial)
+        if rq.action is .Some(ap) { rb.set_str("action", format_action_pattern_plain(ap)) }
+        if rq.clauses.when_expr is .Some(we) { rb.set_str("when", format_expr_plain(we)) }
+        if rq.clauses.because is .Some(bc) { rb.set_str("because", bc) }
+        if rq.is_trial {
+            trials.push(rb.build())
+        } else {
+            reqs.push(rb.build())
+        }
+    }
+    let facts_v: Vec<Val> = []
+    for i in 0..stmts.facts.len() {
+        let fb = ObjBuilder.new()
+        fb.set_str("key", stmts.facts[i].stmt.key)
+        fb.set("value", stmts.facts[i].stmt.value.clone())
+        fb.set_str("scope", stmts.facts[i].scope)
+        if stmts.facts[i].stmt.expires is .Some(ex) { fb.set_str("expires", ex) }
+        facts_v.push(fb.build())
+    }
+    let prefs_v: Vec<Val> = []
+    for i in 0..stmts.prefs.len() {
+        let pb = ObjBuilder.new()
+        pb.set_str("key", stmts.prefs[i].stmt.key)
+        pb.set_str("value", stmts.prefs[i].stmt.value)
+        pb.set_str("scope", stmts.prefs[i].scope)
+        if stmts.prefs[i].stmt.expires is .Some(ex) { pb.set_str("expires", ex) }
+        prefs_v.push(pb.build())
+    }
+    let b = ObjBuilder.new()
+    b.set_str("policyCommit", compiled.policy_commit)
+    b.set_str("scope", scope_name)
+    b.set_bool("pinned", is_scope_pinned(scope_name, pinned_scopes))
+    b.set_str("fallback", autonomy_name(autonomy))
+    b.set("allow", .List { items: allows })
+    b.set("ask", .List { items: asks })
+    b.set("forbid", .List { items: forbids })
+    b.set("require", .List { items: reqs })
+    b.set("relaxes", .List { items: relaxes })
+    b.set("trial", .List { items: trials })
+    b.set("facts", .List { items: facts_v })
+    b.set("prefs", .List { items: prefs_v })
+    b.build()
+}

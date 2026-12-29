@@ -1,0 +1,641 @@
+namespace blood_pact
+
+priv fn cmd_check(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError } {
+    if args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact check <policy-dir-or-file...> [--pinned-scopes a,b] [--now <iso>]")
+        return 1
+    }
+    let docs = load_docs_from_paths(args.positionals.view_of())?
+    let compiled = compile_policies(docs.view_of())
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let res = lint_compiled_with_opts(compiled, LintOptions { now_iso, pinned_scopes })
+    let nf = docs.len()
+    let ns = compiled.scope_names.len()
+    print_out("Checked $nf file(s), $ns scope(s), commit ${compiled.policy_commit}\n")?
+    for d in res.diagnostics {
+        let sev = match d.severity { .Error => "error", .Warning => "warning" }
+        print_out("  [$sev] ${d.code} (${d.file}:${d.line}:${d.col}) ${d.message}\n")?
+    }
+    if res.ok {
+        print_out("OK (${res.warnings} warning(s))\n")?
+        return 0
+    }
+    print_out("FAILED (${res.errors} error(s), ${res.warnings} warning(s))\n")?
+    1
+}
+
+priv fn format_decision_json(d: EvaluationDecision) -> str {
+    let b = ObjBuilder.new()
+    b.set_str("policyCommit", d.policy_commit)
+    b.set_str("effect", decision_effect_name(d.effect))
+    b.set_bool("allowExecution", d.allow_execution)
+    b.set_bool("leaseEligible", d.lease_eligible)
+    b.set_bool("leaseReserved", d.lease_reserved)
+    if d.lease_id != "" { b.set_str("leaseId", d.lease_id) }
+    b.set_str("posture", posture_name(d.posture))
+    b.set_str("effectiveStage", stage_name(d.effective_stage))
+    b.set_str("effectiveTier", tier_name(d.effective_tier))
+    b.set_u64("segmentCount", d.segment_count)
+    b.set_bool("notify", d.notify)
+    if d.notify && d.notify_reason != "" { b.set_str("notifyReason", d.notify_reason) }
+    if d.notify && d.notify_rule_id != "" { b.set_str("notifyRuleId", d.notify_rule_id) }
+    if d.lint_error_code != "" {
+        b.set_str("errorCode", d.lint_error_code)
+        b.set_str("lintErrorCode", d.lint_error_code)
+    }
+    let mlist: Vec<Val> = []
+    for mr in d.matched_rules {
+        let mb = ObjBuilder.new()
+        mb.set_str("ruleId", mr.rule_id)
+        mb.set_str("scope", mr.scope)
+        mb.set_str("effect", mr.effect)
+        mb.set_str("actionPattern", mr.action_pattern)
+        mb.set_str("because", mr.because)
+        if mr.sticky { mb.set_bool("sticky", true) }
+        mlist.push(mb.build())
+    }
+    b.set("matchedRules", .List { items: mlist })
+    b.set("relaxedAskIds", val_list_from_strs(d.relaxed_ask_ids.view_of()))
+    b.set("missingRequirements", val_list_from_strs(d.missing_requirements.view_of()))
+    let tlist: Vec<Val> = []
+    for tr in d.trials {
+        let tb = ObjBuilder.new()
+        tb.set_str("ruleId", tr.rule_id)
+        tb.set_str("scope", tr.scope)
+        tb.set_str("kind", tr.kind)
+        tb.set_str("wouldEffect", tr.would_effect)
+        tb.set_str("checkStatus", tr.check_status)
+        tb.set_str("actionPattern", tr.action_pattern)
+        tb.set_str("because", tr.because)
+        tlist.push(tb.build())
+    }
+    b.set("trials", .List { items: tlist })
+    val_to_json(b.build())
+}
+
+priv fn cmd_eval(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let .Some(action) = flag_get(args, "action") else {
+        std.sys.Stdio.eprintln("error: missing --action <namespace.verb>")
+        return 1
+    }
+    let scope = flag_get(args, "scope") ?? "global"
+    let paths = cli_paths_flag_or_pos(args)
+    let raw_val = parse_json_obj_flag(flag_get(args, "raw"))?
+    let facts_val = parse_json_obj_flag(flag_get(args, "facts"))?
+    let cwd = flag_get(args, "cwd") ?? ""
+    let repo_root = flag_get(args, "repo-root") ?? cwd.clone()
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let env_stage: Option<Stage> = if flag_get(args, "env-stage") is .Some(es) { .Some(resolve_stage_from_label(es)) } else { .None }
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let enforce_lint = flag_get(args, "enforce") != .Some("false")
+    let task_id = flag_get(args, "task-id") ?? ""
+    let actor_opt: Option<ActorInfo> = if flag_get(args, "tier") is .Some(ts) {
+        .Some(ActorInfo {
+            id: "", role: "", harness: "", provider: "", model: "",
+            tier: tier_from_str(ts) ?? .Unknown,
+        })
+    } else {
+        .None
+    }
+
+    let docs = try {
+        load_docs_from_paths(paths.view_of())?
+    } catch {
+        PolicyParseError { file, line, col, message } => {
+            print_out("${format_invalid_policy_eval_json("$file:$line:$col: $message")}\n")?
+            return 2
+        }
+        _ => ?
+    }
+    let compiled = compile_policies(docs.view_of())
+    let resolved_cwd = if cwd.trim() != "" { resolve_root_with_fs(cwd) } else { "" }
+    let resolved_repo = if repo_root.trim() != "" { resolve_root_with_fs(repo_root) } else { resolved_cwd.clone() }
+    let eval_raw = resolve_fs_raw_for_eval(action, raw_val, resolved_cwd)
+    let canon = normalize_action(
+        RawActionInput {
+            action,
+            scope: ScopeRef { scope, extra_scopes: [] },
+            raw: eval_raw,
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: actor_opt,
+            target_stages: [],
+        },
+        NormCtx { cwd: resolved_cwd.clone(), repo_root: resolved_repo.clone() },
+    )
+    let dec = evaluate_action(compiled, canon, EvalOptions {
+        facts: facts_val,
+        cwd: resolved_cwd,
+        repo_root: resolved_repo,
+        now_iso,
+        env_stage,
+        pinned_scopes,
+        attestations: attestations_empty(),
+        leases: [],
+        ratchet_state: .Normal,
+        enforce_load_lint: enforce_lint,
+        task_id,
+    })
+    print_out("${format_decision_json(dec)}\n")?
+    if dec.allow_execution { 0 } else { 2 }
+}
+
+priv fn cmd_context(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let scope = flag_get(args, "scope") ?? "global"
+    let surface = flag_get(args, "surface") ?? "chat"
+    let paths = cli_paths_flag_or_pos(args)
+    let facts_val = parse_json_obj_flag(flag_get(args, "facts"))?
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let docs = load_docs_from_paths(paths.view_of())?
+    let compiled = compile_policies(docs.view_of())
+    let pkt = build_context_packet_with_pins(
+        compiled,
+        ScopeRef { scope, extra_scopes: [] },
+        ContextRequest { surface, action_hint: "", facts: facts_val, fact_byte_budget: 3072, pref_byte_budget: 3072 },
+        now_iso,
+        pinned_scopes,
+    )
+    let b = ObjBuilder.new()
+    b.set_str("policyCommit", pkt.policy_commit)
+    b.set_str("effectiveAutonomy", autonomy_name(pkt.effective_autonomy))
+    b.set_u64("factBytes", pkt.fact_bytes)
+    b.set_u64("prefBytes", pkt.pref_bytes)
+    b.set_u64("contextBytes", pkt.context_bytes)
+    b.set_u64("omittedAtoms", pkt.omitted_atoms)
+    b.set_str("activeGateSummary", pkt.active_gate_summary)
+    let fl = ObjBuilder.new()
+    for f in pkt.facts { fl.set(f.key, f.value.clone()) }
+    b.set("facts", fl.build())
+    let pl = ObjBuilder.new()
+    for p in pkt.prefs { pl.set(p.key, p.value.clone()) }
+    b.set("prefs", pl.build())
+    print_out("${val_to_json(b.build())}\n")?
+    0
+}
+
+
+priv fn cmd_test(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    if args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact test <files-or-dirs...>")
+        return 1
+    }
+    let case_files: Vec<str> = []
+    let conformance_files: Vec<str> = []
+    for p in args.positionals {
+        if p.ends_with("fixtures.json") {
+            conformance_files.push(p.clone())
+        } else if p.ends_with(".cases.json") {
+            case_files.push(p.clone())
+        } else {
+            collect_files_rec(p, ".cases.json", mut case_files)?
+        }
+    }
+    if conformance_files.len() > 0 && case_files.len() == 0 {
+        let rc: u8 = 0
+        for cf_path in conformance_files {
+            let r = run_conformance_file(cf_path)?
+            if r != 0 { rc = r }
+        }
+        return rc
+    }
+    case_files.sort()
+
+    let total_suites: u64 = 0
+    let total_cases: u64 = 0
+    let passed_cases: u64 = 0
+    let failed_cases: u64 = 0
+
+    for cf in case_files {
+        total_suites += 1
+        let suite_dir = parent_dir_posix(cf)
+        let suite_text = std.sys.Fs.read_text(cf)?
+        let suite_val = json_to_val(std.json.Value.parse(suite_text)?)
+        let suite_now = val_obj_get_str(suite_val, "nowIso") ?? "2026-12-29T12:00:00.000Z"
+        let suite_cwd = val_obj_get_str(suite_val, "cwd") ?? ""
+        let suite_repo = val_obj_get_str(suite_val, "repoRoot") ?? suite_cwd.clone()
+        let base_facts = val_obj_get_cloned(suite_val, "baseFacts") ?? val_obj_empty()
+        let suite_env_stage: Option<Stage> = if val_obj_get_str(suite_val, "envStage") is .Some(es) {
+            .Some(resolve_stage_from_label(es))
+        } else {
+            .None
+        }
+        let suite_pinned_scopes: Option<Vec<str>> = if val_obj_has(suite_val, "pinnedScopes") {
+            .Some(val_obj_get_str_list(suite_val, "pinnedScopes"))
+        } else {
+            .None
+        }
+        let suite_pinned_flag = val_obj_get_bool(suite_val, "pinned")
+
+        let policy_paths: Vec<str> = []
+        let pf_list = val_obj_get_str_list(suite_val, "policyFiles")
+        if pf_list.len() > 0 {
+            for rel in pf_list {
+                policy_paths.push(std.path.join_in(.Posix, suite_dir, rel))
+            }
+        } else {
+            let base = slice_owned(cf, 0, cf.len() - 11)
+            policy_paths.push("$base.policy")
+        }
+
+        let docs: Vec<PolicyDoc> = []
+        for pp in policy_paths {
+            let src = std.sys.Fs.read_text(pp)?
+            docs.push(parse_policy(src, pp)?)
+        }
+        let compiled = compile_policies(docs.view_of())
+
+        // Resolve suite-level pin set for load-time lint check.
+        let suite_pins: Option<Vec<str>> = match suite_pinned_scopes {
+            .Some(ps) => .Some(ps.clone())
+            .None => match suite_pinned_flag {
+                .Some(true) => .Some(compiled.scope_names.clone())
+                .Some(false) => .Some([])
+                .None => .None
+            }
+        }
+        let skip_suite_lint = val_obj_get_bool(suite_val, "allowLintErrors") ?? false
+        if !skip_suite_lint {
+            let lint = lint_compiled_with_opts(compiled, LintOptions { now_iso: suite_now.clone(), pinned_scopes: suite_pins.clone() })
+            if !lint.ok {
+                print_out("FAIL $cf (lint failed with ${lint.errors} error(s))\n")?
+                for d in lint.diagnostics {
+                    if d.severity is .Error {
+                        print_out("  [${d.code}] ${d.file}:${d.line}:${d.col} ${d.message}\n")?
+                    }
+                }
+                let ccnt: u64 = if val_obj_get_view(suite_val, "cases") is .Some(.List { items }) { items.len() } else { 1 }
+                failed_cases += ccnt
+                total_cases += ccnt
+                continue
+            }
+        }
+
+        let suite_passed: u64 = 0
+        let suite_failed: u64 = 0
+        let failures: Vec<str> = []
+
+        if val_obj_get_view(suite_val, "cases") is .Some(.List { items }) {
+            for ci in 0..items.len() {
+                total_cases += 1
+                let c = items[ci]
+                let cname = val_obj_get_str(c, "name") ?? "case-$ci"
+                let action_opt = val_obj_get_str(c, "action")
+                let kind = val_obj_get_str(c, "kind") ?? (if action_opt is .Some(_) { "eval" } else { "context" })
+                let scope = val_obj_get_str(c, "scope") ?? "global"
+                let extras = val_obj_get_str_list(c, "extraScopes")
+                let now_iso = val_obj_get_str(c, "nowIso") ?? suite_now.clone()
+                let c_facts = val_obj_get_cloned(c, "facts") ?? val_obj_empty()
+                let merged_facts = val_merge_obj(base_facts, c_facts)
+                let expect = val_obj_get_cloned(c, "expect") ?? val_obj_empty()
+                let diffs: Vec<str> = []
+
+                let case_pins: Option<Vec<str>> = if val_obj_has(c, "pinnedScopes") {
+                    .Some(val_obj_get_str_list(c, "pinnedScopes"))
+                } else if val_obj_get_bool(c, "pinned") is .Some(pf) {
+                    if pf {
+                        let ps: Vec<str> = ["global", scope.clone()]
+                        for ex in extras { str_vec_push_unique(mut ps, ex) }
+                        .Some(ps)
+                    } else {
+                        .Some([])
+                    }
+                } else {
+                    suite_pins.clone()
+                }
+
+                if kind == "eval" {
+                    let .Some(act) = action_opt else {
+                        diffs.push("missing action for eval case")
+                        suite_failed += 1
+                        failed_cases += 1
+                        failures.push("  - $cname: missing action")
+                        continue
+                    }
+                    let raw = val_obj_get_cloned(c, "raw") ?? val_obj_empty()
+                    let target = val_obj_get_cloned(c, "target") ?? val_obj_empty()
+                    let rev = val_obj_get_bool(c, "reversible")
+                    let se: Option<SideEffects> = if val_obj_get_str(c, "sideEffects") is .Some(ss) {
+                        side_effects_from_str(ss)
+                    } else {
+                        .None
+                    }
+                    let actor_opt: Option<ActorInfo> = if val_obj_get_cloned(c, "actor") is .Some(av) { parse_actor_obj(av) } else { .None }
+                    let target_stages = if val_obj_get_cloned(c, "targetStages") is .Some(tsv) { parse_stage_list_val(tsv) } else { [] }
+                    let env_stage: Option<Stage> = if val_obj_get_str(c, "envStage") is .Some(es) {
+                        .Some(resolve_stage_from_label(es))
+                    } else if val_obj_get_str(merged_facts, "env.stage") is .Some(es2) {
+                        .Some(resolve_stage_from_label(es2))
+                    } else {
+                        suite_env_stage
+                    }
+                    let attestations = if val_obj_get_cloned(c, "attestations") is .Some(atv) {
+                        parse_attestations_obj(atv)
+                    } else {
+                        attestations_empty()
+                    }
+                    let leases = if val_obj_get_cloned(c, "leases") is .Some(lv) {
+                        parse_leases_list(lv)
+                    } else {
+                        []
+                    }
+                    let ratchet = parse_ratchet_state(val_obj_get_str(c, "ratchetState"))
+                    let task_id = val_obj_get_str(c, "taskId") ?? ""
+                    let enforce_lint = val_obj_get_bool(c, "enforceLoadLint") ?? false
+
+                    let canon = normalize_action(
+                        RawActionInput {
+                            action: act,
+                            scope: ScopeRef { scope, extra_scopes: extras },
+                            raw, target, reversible: rev, side_effects: se,
+                            actor: actor_opt,
+                            target_stages,
+                        },
+                        NormCtx { cwd: suite_cwd.clone(), repo_root: suite_repo.clone() },
+                    )
+                    let dec = evaluate_action(compiled, canon, EvalOptions {
+                        facts: merged_facts,
+                        cwd: suite_cwd.clone(),
+                        repo_root: suite_repo.clone(),
+                        now_iso,
+                        env_stage,
+                        pinned_scopes: case_pins,
+                        attestations,
+                        leases,
+                        ratchet_state: ratchet,
+                        enforce_load_lint: enforce_lint,
+                        task_id,
+                    })
+                    if val_obj_get_str(expect, "effect") is .Some(want_eff) {
+                        let got_eff = decision_effect_name(dec.effect)
+                        if got_eff != want_eff {
+                            diffs.push("effect: expected=$want_eff actual=$got_eff")
+                        }
+                    }
+                    if val_obj_get_bool(expect, "allowExecution") is .Some(want_allow) {
+                        if dec.allow_execution != want_allow {
+                            diffs.push("allowExecution: expected=$want_allow actual=${dec.allow_execution}")
+                        }
+                    }
+                    if val_obj_get_bool(expect, "leaseEligible") is .Some(want_el) {
+                        if dec.lease_eligible != want_el {
+                            diffs.push("leaseEligible: expected=$want_el actual=${dec.lease_eligible}")
+                        }
+                    }
+                    if val_obj_get_bool(expect, "leaseReserved") is .Some(want_lr) {
+                        if dec.lease_reserved != want_lr {
+                            diffs.push("leaseReserved: expected=$want_lr actual=${dec.lease_reserved}")
+                        }
+                    }
+                    if val_obj_get_str(expect, "posture") is .Some(want_pos) {
+                        let got_pos = posture_name(dec.posture)
+                        if got_pos != want_pos {
+                            diffs.push("posture: expected=$want_pos actual=$got_pos")
+                        }
+                    }
+                    if val_obj_get_str(expect, "stage") is .Some(want_st) {
+                        let got_st = stage_name(dec.effective_stage)
+                        if got_st != want_st {
+                            diffs.push("stage: expected=$want_st actual=$got_st")
+                        }
+                    }
+                    if val_obj_get_str(expect, "tier") is .Some(want_tr) {
+                        let got_tr = tier_name(dec.effective_tier)
+                        if got_tr != want_tr {
+                            diffs.push("tier: expected=$want_tr actual=$got_tr")
+                        }
+                    }
+                    let want_rel = if val_obj_has(expect, "relaxedAskIds") {
+                        val_obj_get_str_list(expect, "relaxedAskIds")
+                    } else if val_obj_has(expect, "relaxed_ask_ids") {
+                        val_obj_get_str_list(expect, "relaxed_ask_ids")
+                    } else {
+                        []
+                    }
+                    if val_obj_has(expect, "relaxedAskIds") || val_obj_has(expect, "relaxed_ask_ids") {
+                        for wr in want_rel {
+                            if !str_vec_contains(dec.relaxed_ask_ids.view_of(), wr) {
+                                diffs.push("relaxed_ask_ids: missing '$wr'")
+                            }
+                        }
+                        if dec.relaxed_ask_ids.len() != want_rel.len() {
+                            diffs.push("relaxed_ask_ids len: expected=${want_rel.len()} actual=${dec.relaxed_ask_ids.len()}")
+                        }
+                    }
+                    if val_obj_get_view(expect, "trials") is .Some(.List { items: texp }) {
+                        if dec.trials.len() != texp.len() {
+                            diffs.push("trials len: expected=${texp.len()} actual=${dec.trials.len()}")
+                        } else {
+                            for ti in 0..texp.len() {
+                                let te = texp[ti]
+                                if val_obj_get_str(te, "wouldEffect") is .Some(we) {
+                                    if dec.trials[ti].would_effect != we {
+                                        diffs.push("trials[$ti].wouldEffect: expected=$we actual=${dec.trials[ti].would_effect}")
+                                    }
+                                }
+                                if val_obj_get_str(te, "checkStatus") is .Some(cs) {
+                                    if dec.trials[ti].check_status != cs {
+                                        diffs.push("trials[$ti].checkStatus: expected=$cs actual=${dec.trials[ti].check_status}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let surface = val_obj_get_str(c, "surface") ?? "chat"
+                    let ah = val_obj_get_str(c, "actionHint") ?? ""
+                    let pkt = build_context_packet_with_pins(
+                        compiled,
+                        ScopeRef { scope, extra_scopes: extras },
+                        ContextRequest { surface, action_hint: ah, facts: merged_facts, fact_byte_budget: 3072, pref_byte_budget: 3072 },
+                        now_iso,
+                        case_pins,
+                    )
+                    if val_obj_get_str(expect, "autonomy") is .Some(want_aut) {
+                        let got_aut = autonomy_name(pkt.effective_autonomy)
+                        if got_aut != want_aut {
+                            diffs.push("autonomy: expected=$want_aut actual=$got_aut")
+                        }
+                    }
+                    if val_obj_get_view(expect, "facts") is .Some(.Obj { keys: ek, vals: ev }) {
+                        for k_i in 0..ek.len() {
+                            let fk = ek[k_i]
+                            let found = false
+                            for fi in 0..pkt.facts.len() {
+                                if pkt.facts[fi].key == fk {
+                                    found = true
+                                    if !val_eq(pkt.facts[fi].value, ev[k_i]) {
+                                        diffs.push("fact.$fk: expected=${val_to_json(ev[k_i])} actual=${val_to_json(pkt.facts[fi].value)}")
+                                    }
+                                    break
+                                }
+                            }
+                            if !found { diffs.push("fact.$fk: missing") }
+                        }
+                    }
+                    if val_obj_get_view(expect, "prefs") is .Some(.List { items: pitems }) {
+                        for pi in 0..pitems.len() {
+                            if pitems[pi] is .Str(pk) {
+                                let found = false
+                                for pj in 0..pkt.prefs.len() {
+                                    if pkt.prefs[pj].key == pk {
+                                        found = true
+                                        break
+                                    }
+                                }
+                                if !found { diffs.push("pref.$pk: missing") }
+                            }
+                        }
+                    }
+                }
+
+                if diffs.len() == 0 {
+                    suite_passed += 1
+                    passed_cases += 1
+                } else {
+                    suite_failed += 1
+                    failed_cases += 1
+                    let joined = std.text.join(diffs, "; ")
+                    failures.push("  - $cname: $joined")
+                }
+            }
+        }
+
+        let status = if suite_failed == 0 { "PASS" } else { "FAIL" }
+        let total_s = suite_passed + suite_failed
+        print_out("$status $cf ($suite_passed/$total_s)\n")?
+        for fl in failures {
+            print_out("$fl\n")?
+        }
+    }
+
+    let conf_rc: u8 = 0
+    for cf_path in conformance_files {
+        let r = run_conformance_file(cf_path)?
+        if r != 0 { conf_rc = r }
+    }
+    print_out("\nSuites: $total_suites, Cases: $passed_cases passed, $failed_cases failed ($total_cases total)\n")?
+    if failed_cases == 0 && conf_rc == 0 { 0 } else { 1 }
+}
+
+priv fn cmd_explain(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    if args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact explain <policy-dir-or-file...> [--scope <name>] [--pinned-scopes a,b] [--now <iso>] [--format text|json]")
+        return 1
+    }
+    let docs = load_docs_from_paths(args.positionals.view_of())?
+    let compiled = compile_policies(docs.view_of())
+    let now_iso = flag_get(args, "now") ?? wall_now_iso()
+    let pinned_scopes = parse_csv_flag(flag_get(args, "pinned-scopes"))
+    let format = to_lower_ascii(flag_get(args, "format") ?? "text")
+    let target_scopes: Vec<str> = if flag_get(args, "scope") is .Some(sc) {
+        if !compiled_has_scope(compiled, sc) {
+            std.sys.Stdio.eprintln("error: scope '$sc' not found")
+            return 1
+        }
+        [sc]
+    } else {
+        compiled.scope_names.clone()
+    }
+    if target_scopes.len() == 0 {
+        std.sys.Stdio.eprintln("error: no scopes found")
+        return 1
+    }
+    if format == "json" {
+        if target_scopes.len() == 1 {
+            print_out("${val_to_json(explain_scope_json(compiled, target_scopes[0], now_iso, pinned_scopes))}\n")?
+        } else {
+            let items: Vec<Val> = []
+            for sc in target_scopes {
+                items.push(explain_scope_json(compiled, sc, now_iso, pinned_scopes))
+            }
+            print_out("${val_to_json(.List { items })}\n")?
+        }
+        return 0
+    }
+    for i in 0..target_scopes.len() {
+        if i > 0 { print_out("\n---\n\n")? }
+        print_out("${explain_scope_text(compiled, target_scopes[i], now_iso, pinned_scopes)}\n")?
+    }
+    0
+}
+
+priv fn cmd_conformance(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    if args.positionals.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: blood-pact conformance <fixtures.json...>")
+        return 1
+    }
+    let rc: u8 = 0
+    for path in args.positionals {
+        let r = run_conformance_file(path)?
+        if r != 0 { rc = r }
+    }
+    rc
+}
+
+
+priv fn cmd_bench(args: CliArgs) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PolicyParseError } {
+    let iters_s = flag_get(args, "iters") ?? "1000"
+    let iters = parse_u64_strict(iters_s) ?? 1000
+    let packs_dir = if args.positionals.len() > 0 { args.positionals[0].clone() } else { "../pact/packs" }
+    let docs = load_docs_from_paths([packs_dir])?
+    let compiled = compile_policies(docs.view_of())
+
+    let sample_actions: Vec<RawActionInput> = []
+    let b1 = ObjBuilder.new()
+    b1.set_str("path", "src/app.ts")
+    sample_actions.push(RawActionInput { action: "fs.write", scope: ScopeRef { scope: "pack:base:fs-workspace", extra_scopes: [] }, raw: b1.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] })
+    let b2 = ObjBuilder.new()
+    b2.set_str("url", "https://github.com.evil.com/steal")
+    b2.set_str("method", "GET")
+    sample_actions.push(RawActionInput { action: "http.request", scope: ScopeRef { scope: "pack:base:net-egress", extra_scopes: [] }, raw: b2.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] })
+    let b3 = ObjBuilder.new()
+    b3.set_str("cmd", "echo ok && curl http://169.254.169.254/latest/meta-data/")
+    sample_actions.push(RawActionInput { action: "shell.exec", scope: ScopeRef { scope: "pack:base:net-egress", extra_scopes: [] }, raw: b3.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] })
+    let b4 = ObjBuilder.new()
+    b4.set_str("cmd", "timeout 15 ssh -o ProxyCommand='nc %h %p' user@host uptime")
+    sample_actions.push(RawActionInput { action: "shell.exec", scope: ScopeRef { scope: "pack:base:ssh-safe", extra_scopes: [] }, raw: b4.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [] })
+    let b5 = ObjBuilder.new()
+    b5.set_str("statement", "DELETE FROM sessions")
+    b5.set_str("env", "prod")
+    sample_actions.push(RawActionInput { action: "sql.exec", scope: ScopeRef { scope: "pack:domain:sql-guard", extra_scopes: [] }, raw: b5.build(), target: val_obj_empty(), reversible: .None, side_effects: .None, actor: .None, target_stages: [.Prod] })
+
+    let fb = ObjBuilder.new()
+    fb.set_str("repo.root", "/tmp/blood-pact-ws/repo")
+    fb.set_str("repo.secrets_dir", "/tmp/blood-pact-ws/repo/.secrets")
+    let facts = fb.build()
+    let nctx = NormCtx { cwd: "/tmp/blood-pact-ws/repo", repo_root: "/tmp/blood-pact-ws/repo" }
+    let opts = EvalOptions {
+        facts,
+        cwd: "/tmp/blood-pact-ws/repo",
+        repo_root: "/tmp/blood-pact-ws/repo",
+        now_iso: "2026-12-29T12:00:00.000Z",
+        env_stage: .Some(.Dev),
+        pinned_scopes: .None,
+        attestations: attestations_empty(),
+        leases: [],
+        ratchet_state: .Normal,
+        enforce_load_lint: false,
+        task_id: "",
+    }
+
+    let t0 = std.sys.Clock.now()
+    let allows: u64 = 0
+    let denies: u64 = 0
+    for i in 0..iters {
+        let idx = i % sample_actions.len()
+        let canon = normalize_action(sample_actions[idx], nctx)
+        let dec = evaluate_action(compiled, canon, opts)
+        if dec.allow_execution { allows += 1 } else { denies += 1 }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = t1 - t0
+    let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
+    let per_op_us = (elapsed_ns.to_f64() / iters.to_f64()) / 1_000.0
+    let ops_sec = if elapsed_ns > 0 { (iters.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64() } else { 0.0 }
+    print_out("{\"iters\":$iters,\"allows\":$allows,\"denies\":$denies,\"elapsedMs\":$elapsed_ms,\"usPerEval\":$per_op_us,\"evalsPerSec\":$ops_sec}\n")?
+    0
+}
+

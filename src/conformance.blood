@@ -1,0 +1,709 @@
+namespace blood_pact
+
+// Direct shared runner for Pact v1 cross-engine conformance/v1/fixtures.json.
+
+priv fn reg_lookup_stage(reg_opt: Option<Val>, table_key: str, item_key: str) -> Option<Stage> {
+    let .Some(reg) = reg_opt else { return .None }
+    let .Some(tbl) = val_obj_get_view(reg, table_key) else { return .None }
+    if val_obj_get_str(tbl, item_key) is .Some(s) {
+        return .Some(resolve_stage_from_label(s))
+    }
+    .None
+}
+
+priv fn reg_lookup_tier(reg_opt: Option<Val>, model: str) -> Tier {
+    if model == "" { return .Unknown }
+    let .Some(reg) = reg_opt else { return .Unknown }
+    let .Some(tbl) = val_obj_get_view(reg, "tiers") else { return .Unknown }
+    if val_obj_get_str(tbl, model) is .Some(s) {
+        return tier_from_str(s) ?? .Unknown
+    }
+    .Unknown
+}
+
+priv fn merge_registries(base_opt: Option<Val>, over_opt: Option<Val>) -> Option<Val> {
+    if base_opt is .None && over_opt is .None { return .None }
+    let base = base_opt ?? val_obj_empty()
+    let over = over_opt ?? val_obj_empty()
+    let keys: [str] = ["workspaces", "destinations", "tiers"]
+    let out = ObjBuilder.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let bv = val_obj_get_cloned(base, k) ?? val_obj_empty()
+        let ov = val_obj_get_cloned(over, k) ?? val_obj_empty()
+        let merged = val_merge_obj(bv, ov)
+        if merged is .Obj { keys: mks, .. } {
+            if mks.len() > 0 { out.set(k, merged) }
+        }
+    }
+    .Some(out.build())
+}
+
+priv fn parse_fixture_leases(v: Val) -> Vec<PolicyLease> {
+    let out: Vec<PolicyLease> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let lv = items[i]
+            if !(lv is .Obj { .. }) { continue }
+            let mt_s = val_obj_get_str(lv, "minTier") ?? (val_obj_get_str(lv, "min_tier") ?? "unknown")
+            let max_u = (val_obj_get_num(lv, "maxUses") ?? (val_obj_get_num(lv, "max_uses") ?? 1.0)).to_u64()
+            let used_u = (val_obj_get_num(lv, "usedCount") ?? (val_obj_get_num(lv, "used_count") ?? 0.0)).to_u64()
+            out.push(PolicyLease {
+                id: val_obj_get_str(lv, "id") ?? "lease-$i",
+                task_id: val_obj_get_str(lv, "taskId") ?? (val_obj_get_str(lv, "task_id") ?? ""),
+                action_pattern: val_obj_get_str(lv, "actionPat")
+                    ?? val_obj_get_str(lv, "actionPattern")
+                    ?? val_obj_get_str(lv, "action")
+                    ?? "*",
+                min_tier: tier_from_str(mt_s) ?? .Unknown,
+                max_uses: max_u,
+                used_count: used_u,
+                expires_iso: val_obj_get_str(lv, "expiresAt") ?? (val_obj_get_str(lv, "expires") ?? "2099-12-31"),
+                revoked: val_obj_get_bool(lv, "revoked") ?? false,
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_conformance_step(
+    compiled: CompiledPolicy,
+    action_val: Val,
+    expect: Val,
+    regs: Option<Val>,
+    leases: Vec<PolicyLease>,
+    now_iso: str,
+    label: str,
+) -> Vec<str> {
+    let diffs: Vec<str> = []
+    let act_name = val_obj_get_str(action_val, "action") ?? ""
+    let scope = val_obj_get_str(action_val, "scope") ?? "global"
+    let extras = val_obj_get_str_list(action_val, "extraScopes")
+    let raw = val_obj_get_cloned(action_val, "raw") ?? val_obj_empty()
+    let target = val_obj_get_cloned(action_val, "target") ?? val_obj_empty()
+    let task_id = val_obj_get_str(action_val, "taskId") ?? ""
+
+    let actor_opt: Option<ActorInfo> = .None
+    let fb = ObjBuilder.new()
+    if val_obj_get_cloned(action_val, "actor") is .Some(av) {
+        if av is .Obj { .. } {
+            let model = val_obj_get_str(av, "model") ?? ""
+            let reg_tier = reg_lookup_tier(regs, model)
+            let claim_tier_opt: Option<Tier> = if val_obj_get_str(av, "tier") is .Some(ts) {
+                tier_from_str(ts)
+            } else {
+                .None
+            }
+            let eff_tier = match claim_tier_opt {
+                .Some(ct) => tier_min(ct, reg_tier)
+                .None => reg_tier
+            }
+            fb.set_str("actor.tier", tier_name(reg_tier))
+            actor_opt = .Some(ActorInfo {
+                id: val_obj_get_str(av, "id") ?? "",
+                role: val_obj_get_str(av, "role") ?? "",
+                harness: val_obj_get_str(av, "harness") ?? "",
+                provider: val_obj_get_str(av, "provider") ?? "",
+                model,
+                tier: eff_tier,
+            })
+        }
+    }
+
+    let env_stage: Stage = reg_lookup_stage(regs, "workspaces", scope) ?? .Prod
+    fb.set_str("env.stage", stage_name(env_stage))
+
+    let target_stages: Vec<Stage> = []
+    if act_name.starts_with("sql.") {
+        let env_label = val_obj_get_str(raw, "env") ?? ""
+        if env_label != "" {
+            let dest_st = reg_lookup_stage(regs, "destinations", env_label) ?? .Prod
+            target_stages.push(dest_st)
+        } else {
+            target_stages.push(.Prod)
+        }
+    }
+
+    let canon = normalize_action(
+        RawActionInput {
+            action: act_name,
+            scope: ScopeRef { scope, extra_scopes: extras },
+            raw,
+            target,
+            reversible: .None,
+            side_effects: .None,
+            actor: actor_opt,
+            target_stages,
+        },
+        NormCtx { cwd: "", repo_root: "" },
+    )
+    let dec = evaluate_action(compiled, canon, EvalOptions {
+        facts: fb.build(),
+        cwd: "",
+        repo_root: "",
+        now_iso: now_iso.clone(),
+        env_stage: .Some(env_stage),
+        pinned_scopes: .None,
+        attestations: attestations_empty(),
+        leases: leases.clone(),
+        ratchet_state: .Normal,
+        enforce_load_lint: false,
+        task_id,
+    })
+
+    let prefix = if label != "" { "$label: " } else { "" }
+    if val_obj_get_str(expect, "effect") is .Some(want_eff) {
+        let got = decision_effect_name(dec.effect)
+        if got != want_eff {
+            diffs.push("${prefix}effect expected=$want_eff actual=$got")
+        }
+    }
+    if val_obj_get_bool(expect, "allowExecution") is .Some(want_allow) {
+        if dec.allow_execution != want_allow {
+            diffs.push("${prefix}allowExecution expected=$want_allow actual=${dec.allow_execution}")
+        }
+    }
+    if val_obj_get_str(expect, "stage") is .Some(want_st) {
+        let got = stage_name(dec.effective_stage)
+        if got != want_st {
+            diffs.push("${prefix}stage expected=$want_st actual=$got")
+        }
+    }
+    if val_obj_get_str(expect, "actorTier") is .Some(want_tr) {
+        let got = tier_name(dec.effective_tier)
+        if got != want_tr {
+            diffs.push("${prefix}actorTier expected=$want_tr actual=$got")
+        }
+    }
+    if val_obj_get_bool(expect, "leaseEligible") is .Some(want_le) {
+        if dec.lease_eligible != want_le {
+            diffs.push("${prefix}leaseEligible expected=$want_le actual=${dec.lease_eligible}")
+        }
+    }
+    if val_obj_get_bool(expect, "leaseUsed") is .Some(want_lu) {
+        if dec.lease_reserved != want_lu {
+            diffs.push("${prefix}leaseUsed expected=$want_lu actual=${dec.lease_reserved}")
+        }
+    }
+    if val_obj_get_num(expect, "leaseRemainingUses") is .Some(want_rem_f) {
+        if leases.len() > 0 {
+            let l0 = leases[0]
+            let rem = l0.max_uses - l0.used_count - (if dec.lease_reserved { 1 } else { 0 })
+            let want_rem = want_rem_f.to_u64()
+            if rem != want_rem {
+                diffs.push("${prefix}leaseRemainingUses expected=$want_rem actual=$rem")
+            }
+        }
+    }
+    if val_obj_get_str(expect, "trialCheckMustNotRun") is .Some(check_name) {
+        for ti in 0..dec.trials.len() {
+            if dec.trials[ti].check_status == "passed" {
+                diffs.push("${prefix}trial check '$check_name' must not run live")
+            }
+        }
+    }
+    if val_obj_get_str(expect, "trialStatus") is .Some(want_ts) {
+        let found = false
+        for ti in 0..dec.trials.len() {
+            if dec.trials[ti].check_status == want_ts || dec.trials[ti].would_effect == want_ts {
+                found = true
+                break
+            }
+        }
+        if !found {
+            diffs.push("${prefix}trialStatus '$want_ts' not found in trial verdicts")
+        }
+    }
+    diffs
+}
+
+priv fn resolve_temp_base_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(d) {
+        let t = d.trim()
+        if t != "" { return t }
+    }
+    "/tmp"
+}
+
+priv fn make_lease_race_receipt(
+    policy_commit: str,
+    action_name: str,
+    request_id: str,
+    now_iso: str,
+    actor_tier: Tier,
+) -> StoreReceipt {
+    StoreReceipt {
+        receipt_id: "",
+        request_id: request_id.clone(),
+        ts: now_iso.clone(),
+        scope: "global",
+        extra_scopes: [],
+        harness: "conformance",
+        actor_id: "agent-race",
+        actor_role: "worker",
+        actor_provider: "conformance",
+        actor_model: "conformance-model",
+        actor_tier: tier_name(actor_tier),
+        action_name: action_name.clone(),
+        ns: action_namespace_of(action_name),
+        target: val_obj_empty(),
+        target_stages: [],
+        effective_stage: "prod",
+        facts: val_obj_empty(),
+        policy_commit: policy_commit.clone(),
+        effect: "ask",
+        allow_execution: false,
+        posture: "ask",
+        matched_rules: [],
+        relaxed_ask_ids: [],
+        reversible: false,
+        side_effects: "unknown",
+        lease_id: "",
+        execution_status: "pending",
+        human_outcome: "",
+        outcome_ts: "",
+        notify: false,
+        notify_reason: "",
+    }
+}
+
+priv fn reserve_once_for_race(
+    state_dir: str,
+    policy_commit: str,
+    action_name: str,
+    request_id: str,
+    now_iso: str,
+    lease_id: str,
+    task_id: str,
+    min_tier: Tier,
+) -> Option<ReserveLeaseResult> needs { std.sys.Clock, std.sys.Fs } {
+    let res = try {
+        store_reserve_lease_and_record_receipt(
+            state_dir,
+            ReserveLeaseInput {
+                receipt: make_lease_race_receipt(policy_commit, action_name.clone(), request_id, now_iso.clone(), min_tier),
+                candidate_lease_ids: [lease_id.clone()],
+                actor_tier: min_tier,
+                scope: "global",
+                principal: "",
+                task_id: task_id.clone(),
+                action_name: action_name.clone(),
+                target: val_obj_empty(),
+                now_iso: now_iso.clone(),
+            },
+        )?
+    } catch {
+        _ => return .None
+    }
+    .Some(res)
+}
+
+priv fn run_concurrent_lease_fixture(
+    fx: Val,
+    fid: str,
+    now_iso: str,
+) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let diffs: Vec<str> = []
+    let pol_src = val_obj_get_str(fx, "policy") ?? ""
+    let doc = parse_policy(pol_src, "fx_$fid.policy")?
+    let compiled = compile_policies([doc])
+    let lease_val = val_obj_get_cloned(fx, "lease") ?? val_obj_empty()
+    let expect = val_obj_get_cloned(fx, "expect") ?? val_obj_empty()
+
+    let task_id = val_obj_get_str(lease_val, "taskId") ?? "task-race"
+    let action_pat = val_obj_get_str(lease_val, "actionPat")
+        ?? val_obj_get_str(lease_val, "actionPattern")
+        ?? "mcp.vendor.call"
+    let max_uses = (val_obj_get_num(lease_val, "maxUses") ?? 1.0).to_u64()
+    let granted_by = val_obj_get_str(lease_val, "grantedBy") ?? "human"
+    let min_tier = tier_from_str(val_obj_get_str(lease_val, "minTier") ?? "unknown") ?? .Unknown
+
+    let tmp_base = resolve_temp_base_dir()
+    let stamp_w = std.sys.Clock.wall().ns
+    let stamp_m = std.sys.Clock.now()
+    let state_dir = std.path.join_in(.Posix, tmp_base, "blood-pact-conf-$fid-$stamp_w-$stamp_m")
+    std.sys.Fs.make_dir_all(state_dir)?
+    defer { std.sys.Fs.remove_tree(state_dir) catch { _ => () } }
+
+    let local_diffs: Vec<str> = []
+    let granted = store_grant_lease(
+        state_dir,
+        GrantLeaseInput {
+            task_id: task_id.clone(),
+            scope: "",
+            principal: "",
+            min_tier,
+            action_pat: action_pat.clone(),
+            max_uses,
+            expires_at: "2099-12-31",
+            granted_by,
+            reason: "conformance race fixture",
+        },
+        now_iso.clone(),
+    )?
+
+    let dir_a = state_dir.clone()
+    let dir_b = state_dir.clone()
+    let commit_a = compiled.policy_commit.clone()
+    let commit_b = compiled.policy_commit.clone()
+    let act_a = action_pat.clone()
+    let act_b = action_pat.clone()
+    let task_a = task_id.clone()
+    let task_b = task_id.clone()
+    let now_a = now_iso.clone()
+    let now_b = now_iso.clone()
+    let lid_a = granted.id.clone()
+    let lid_b = granted.id.clone()
+
+    let (opt_a, opt_b) = scope {
+        let ta = fork {
+            reserve_once_for_race(dir_a, commit_a, act_a, "req-race-1", now_a, lid_a, task_a, min_tier)
+        }
+        let tb = fork {
+            reserve_once_for_race(dir_b, commit_b, act_b, "req-race-2", now_b, lid_b, task_b, min_tier)
+        }
+        let ra = std.tasks.Task.join_ok(move ta)
+        let rb = std.tasks.Task.join_ok(move tb)
+        (ra, rb)
+    }
+    let .Some(res_a) = opt_a else {
+        local_diffs.push("concurrent reservation thread A failed")
+        return local_diffs
+    }
+    let .Some(res_b) = opt_b else {
+        local_diffs.push("concurrent reservation thread B failed")
+        return local_diffs
+    }
+
+    let winners: u64 = 0
+    let losers: u64 = 0
+    if res_a.lease_used { winners += 1 } else { losers += 1 }
+    if res_b.lease_used { winners += 1 } else { losers += 1 }
+
+    if val_obj_get_num(expect, "winners") is .Some(want_w_f) {
+        let want_w = want_w_f.to_u64()
+        if winners != want_w {
+            local_diffs.push("winners expected=$want_w actual=$winners")
+        }
+    }
+    if val_obj_get_num(expect, "losers") is .Some(want_l_f) {
+        let want_l = want_l_f.to_u64()
+        if losers != want_l {
+            local_diffs.push("losers expected=$want_l actual=$losers")
+        }
+    }
+
+    let winner_req_id = if res_a.lease_used { "req-race-1" } else { "req-race-2" }
+    let winner_rcpt_id = if res_a.lease_used { res_a.receipt.receipt_id.clone() } else { res_b.receipt.receipt_id.clone() }
+    let winner_lease_id = if res_a.lease_used { res_a.lease_id.clone() } else { res_b.lease_id.clone() }
+
+    // Idempotent retry by the winner's requestId must return the exact same receipt without double-charging.
+    let retry = store_reserve_lease_and_record_receipt(
+        state_dir,
+        ReserveLeaseInput {
+            receipt: make_lease_race_receipt(compiled.policy_commit.clone(), action_pat.clone(), winner_req_id, now_iso.clone(), min_tier),
+            candidate_lease_ids: [granted.id.clone()],
+            actor_tier: min_tier,
+            scope: "global",
+            principal: "",
+            task_id: task_id.clone(),
+            action_name: action_pat.clone(),
+            target: val_obj_empty(),
+            now_iso: now_iso.clone(),
+        },
+    )?
+    if val_obj_get_bool(expect, "idempotentReusedSameReceipt") is .Some(true) {
+        let reused_ok = retry.idempotent_replay && !retry.lease_used && retry.receipt.receipt_id == winner_rcpt_id
+        if !reused_ok {
+            local_diffs.push("idempotentReusedSameReceipt failed: replay=${retry.idempotent_replay} lease_used=${retry.lease_used} orig=$winner_rcpt_id got=${retry.receipt.receipt_id}")
+        }
+    }
+
+    // Pre-dispatch cancel / crash recovery release must restore the unused lease unit.
+    let released = store_release_lease(state_dir, winner_lease_id, winner_rcpt_id, now_iso.clone())?
+    if !released {
+        local_diffs.push("release_lease returned false for pending winner reservation")
+    }
+    let after_leases = store_list_leases(state_dir, task_id, true, now_iso.clone())?
+    let rem_after: u64 = 0
+    for li in 0..after_leases.len() {
+        if after_leases[li].id == granted.id {
+            rem_after = after_leases[li].max_uses - after_leases[li].used_count
+            break
+        }
+    }
+    if val_obj_get_num(expect, "remainingAfterCancelRelease") is .Some(want_rem_f) {
+        let want_rem = want_rem_f.to_u64()
+        if rem_after != want_rem {
+            local_diffs.push("remainingAfterCancelRelease expected=$want_rem actual=$rem_after")
+        }
+    }
+    for d in local_diffs { diffs.push(d.clone()) }
+    diffs
+}
+
+pub fn run_conformance_file(fixtures_path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, PolicyParseError, std.json.Bad } {
+    let text = std.sys.Fs.read_text(fixtures_path)?
+    let suite = json_to_val(std.json.Value.parse(text)?)
+    let spec_ver = val_obj_get_str(suite, "specVersion") ?? "1.0"
+    let now_iso = val_obj_get_str(suite, "nowIso") ?? "2026-12-29T12:00:00.000Z"
+    let .Some(.List { items: fixtures }) = val_obj_get_view(suite, "fixtures") else {
+        std.sys.Stdio.write_out("FAIL: $fixtures_path has no 'fixtures' array\n")?
+        return 1
+    }
+
+    let passed: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+
+    for i in 0..fixtures.len() {
+        let fx = fixtures[i]
+        let fid = val_obj_get_str(fx, "id") ?? "$i"
+        let fname = val_obj_get_str(fx, "name") ?? ""
+        let kind = val_obj_get_str(fx, "kind") ?? ""
+
+        if kind == "lint" {
+            let pol_src = val_obj_get_str(fx, "policy") ?? ""
+            let doc = parse_policy(pol_src, "fx_$fid.policy")?
+            let compiled = compile_policies([doc])
+            let lint = lint_compiled_with_opts(compiled, LintOptions { now_iso: now_iso.clone(), pinned_scopes: .None })
+            let expect = val_obj_get_cloned(fx, "expect") ?? val_obj_empty()
+            let diffs: Vec<str> = []
+            if val_obj_get_bool(expect, "ok") is .Some(want_ok) {
+                if lint.ok != want_ok {
+                    diffs.push("lint.ok expected=$want_ok actual=${lint.ok}")
+                }
+            }
+            let want_codes = val_obj_get_str_list(expect, "errorCodes")
+            for wc in want_codes {
+                let found = false
+                for di in 0..lint.diagnostics.len() {
+                    if (lint.diagnostics[di].severity is .Error) && lint.diagnostics[di].code == wc {
+                        found = true
+                        break
+                    }
+                }
+                if !found { diffs.push("missing lint error code '$wc'") }
+            }
+            if diffs.len() == 0 {
+                passed += 1
+                std.sys.Stdio.write_out("PASS [$fid] $fname\n")?
+            } else {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL [$fid] $fname: ${std.text.join(diffs, "; ")}\n")?
+            }
+            continue
+        }
+
+        if kind == "eval" {
+            let pol_src = val_obj_get_str(fx, "policy") ?? ""
+            let doc = parse_policy(pol_src, "fx_$fid.policy")?
+            let compiled = compile_policies([doc])
+            let base_regs = val_obj_get_cloned(fx, "registries")
+            let leases = if val_obj_get_cloned(fx, "leases") is .Some(lv) {
+                parse_fixture_leases(lv)
+            } else {
+                []
+            }
+            let all_diffs: Vec<str> = []
+            if val_obj_get_view(fx, "steps") is .Some(.List { items: steps }) {
+                for si in 0..steps.len() {
+                    let st = steps[si]
+                    let label = val_obj_get_str(st, "label") ?? "step-$si"
+                    let st_act = val_obj_get_cloned(st, "action") ?? val_obj_empty()
+                    let st_exp = val_obj_get_cloned(st, "expect") ?? val_obj_empty()
+                    let st_regs = merge_registries(base_regs, val_obj_get_cloned(st, "registries"))
+                    let sd = eval_conformance_step(compiled, st_act, st_exp, st_regs, leases.clone(), now_iso.clone(), label)
+                    for d in sd { all_diffs.push(d.clone()) }
+                }
+            } else {
+                let act = val_obj_get_cloned(fx, "action") ?? val_obj_empty()
+                let exp = val_obj_get_cloned(fx, "expect") ?? val_obj_empty()
+                let sd = eval_conformance_step(compiled, act, exp, base_regs, leases, now_iso.clone(), "")
+                for d in sd { all_diffs.push(d.clone()) }
+            }
+            if all_diffs.len() == 0 {
+                passed += 1
+                std.sys.Stdio.write_out("PASS [$fid] $fname\n")?
+            } else {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL [$fid] $fname: ${std.text.join(all_diffs, "; ")}\n")?
+            }
+            continue
+        }
+
+        if kind == "relaxes_suite" {
+            let base_src = val_obj_get_str(fx, "basePolicy") ?? ""
+            let base_doc = parse_policy(base_src, "base.policy")?
+            let all_diffs: Vec<str> = []
+            let cases_total: u64 = 0
+            if val_obj_get_view(fx, "cases") is .Some(.List { items: cases }) {
+                cases_total = cases.len()
+                for ci in 0..cases.len() {
+                    let c = cases[ci]
+                    let label = val_obj_get_str(c, "label") ?? "case-$ci"
+                    let repo_src = val_obj_get_str(c, "repoPolicy") ?? ""
+                    let repo_doc = parse_policy(repo_src, "repo.policy")?
+                    let pinned = val_obj_get_bool(c, "pinned") ?? false
+                    let pinned_scopes: Vec<str> = ["global"]
+                    if pinned {
+                        for sc_i in 0..repo_doc.scopes.len() {
+                            str_vec_push_unique(mut pinned_scopes, repo_doc.scopes[sc_i].name)
+                        }
+                    }
+                    let compiled = compile_policies([base_doc.clone(), repo_doc])
+                    let lint = lint_compiled_with_opts(compiled, LintOptions {
+                        now_iso: now_iso.clone(),
+                        pinned_scopes: .Some(pinned_scopes.clone()),
+                    })
+                    let expect = val_obj_get_cloned(c, "expect") ?? val_obj_empty()
+                    if val_obj_get_bool(expect, "lintOk") is .Some(want_lok) {
+                        if lint.ok != want_lok {
+                            all_diffs.push("$label: lintOk expected=$want_lok actual=${lint.ok}")
+                        }
+                    }
+                    let want_codes = val_obj_get_str_list(expect, "errorCodes")
+                    for wc in want_codes {
+                        let found = false
+                        for di in 0..lint.diagnostics.len() {
+                            if (lint.diagnostics[di].severity is .Error) && lint.diagnostics[di].code == wc {
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            all_diffs.push("$label: missing lint error code '$wc'")
+                        }
+                    }
+                    if val_obj_get_cloned(c, "action") is .Some(act_val) {
+                        let act_name = val_obj_get_str(act_val, "action") ?? ""
+                        let scope = val_obj_get_str(act_val, "scope") ?? "global"
+                        let raw = val_obj_get_cloned(act_val, "raw") ?? val_obj_empty()
+                        let canon = normalize_action(
+                            RawActionInput {
+                                action: act_name,
+                                scope: ScopeRef { scope, extra_scopes: [] },
+                                raw,
+                                target: val_obj_empty(),
+                                reversible: .None,
+                                side_effects: .None,
+                                actor: .None,
+                                target_stages: [],
+                            },
+                            NormCtx { cwd: "", repo_root: "" },
+                        )
+                        let dec = evaluate_action(compiled, canon, EvalOptions {
+                            facts: val_obj_empty(),
+                            cwd: "",
+                            repo_root: "",
+                            now_iso: now_iso.clone(),
+                            env_stage: .None,
+                            pinned_scopes: .Some(pinned_scopes),
+                            attestations: attestations_empty(),
+                            leases: [],
+                            ratchet_state: .Normal,
+                            enforce_load_lint: false,
+                            task_id: "",
+                        })
+                        if val_obj_get_str(expect, "effect") is .Some(want_eff) {
+                            let got = decision_effect_name(dec.effect)
+                            if got != want_eff {
+                                all_diffs.push("$label: effect expected=$want_eff actual=$got")
+                            }
+                        }
+                        if val_obj_get_bool(expect, "allowExecution") is .Some(want_allow) {
+                            if dec.allow_execution != want_allow {
+                                all_diffs.push("$label: allowExecution expected=$want_allow actual=${dec.allow_execution}")
+                            }
+                        }
+                        if val_obj_has(expect, "relaxedAskIds") {
+                            let want_rel = val_obj_get_str_list(expect, "relaxedAskIds")
+                            for wr in want_rel {
+                                if !str_vec_contains(dec.relaxed_ask_ids.view_of(), wr) {
+                                    all_diffs.push("$label: relaxedAskIds missing '$wr'")
+                                }
+                            }
+                            if dec.relaxed_ask_ids.len() != want_rel.len() {
+                                all_diffs.push("$label: relaxedAskIds len expected=${want_rel.len()} actual=${dec.relaxed_ask_ids.len()}")
+                            }
+                        }
+                    }
+                }
+            }
+            if all_diffs.len() == 0 {
+                passed += 1
+                std.sys.Stdio.write_out("PASS [$fid] $fname ($cases_total sub-cases)\n")?
+            } else {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL [$fid] $fname: ${std.text.join(all_diffs, "; ")}\n")?
+            }
+            continue
+        }
+
+        if kind == "concurrent_lease" {
+            let race_diffs = run_concurrent_lease_fixture(fx, fid, now_iso.clone())?
+            if race_diffs.len() == 0 {
+                passed += 1
+                std.sys.Stdio.write_out("PASS [$fid] $fname\n")?
+            } else {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL [$fid] $fname: ${std.text.join(race_diffs, "; ")}\n")?
+            }
+            continue
+        }
+
+        if kind == "replay" {
+            let base_src = val_obj_get_str(fx, "basePolicy") ?? ""
+            let prop_src = val_obj_get_str(fx, "proposedPolicy") ?? ""
+            let base_doc = parse_policy(base_src, "base_$fid.policy")?
+            let prop_doc = parse_policy(prop_src, "proposed_$fid.policy")?
+            let base_compiled = compile_policies([base_doc])
+            let prop_compiled = compile_policies([prop_doc])
+            let rcpts: Vec<StoreReceipt> = []
+            if val_obj_get_view(fx, "receipts") is .Some(.List { items: ritems }) {
+                for ri in 0..ritems.len() {
+                    if val_to_receipt(ritems[ri]) is .Some(rc) {
+                        rcpts.push(rc)
+                    }
+                }
+            }
+            let report = replay_policy(base_compiled, prop_compiled, rcpts.view_of(), replay_options_default(now_iso.clone()))
+            let expect = val_obj_get_cloned(fx, "expect") ?? val_obj_empty()
+            let rdiffs: Vec<str> = []
+            if val_obj_get_num(expect, "indeterminateMin") is .Some(want_min_f) {
+                let want_min = want_min_f.to_u64()
+                if report.indeterminate < want_min {
+                    rdiffs.push("indeterminate expected>=$want_min actual=${report.indeterminate}")
+                }
+            }
+            if val_obj_get_str(expect, "hasWarningSubstring") is .Some(want_sub) {
+                let want_lc = to_lower_ascii(want_sub)
+                let found_warn = false
+                for wi in 0..report.warnings.len() {
+                    if to_lower_ascii(report.warnings[wi]).contains(want_lc) {
+                        found_warn = true
+                        break
+                    }
+                }
+                if !found_warn {
+                    rdiffs.push("warnings missing substring '$want_sub'")
+                }
+            }
+            if rdiffs.len() == 0 {
+                passed += 1
+                std.sys.Stdio.write_out("PASS [$fid] $fname\n")?
+            } else {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL [$fid] $fname: ${std.text.join(rdiffs, "; ")}\n")?
+            }
+            continue
+        }
+
+        failed += 1
+        std.sys.Stdio.write_out("FAIL [$fid] $fname (unknown fixture kind '$kind')\n")?
+    }
+
+    let total = passed + skipped + failed
+    std.sys.Stdio.write_out("\nConformance v$spec_ver: $passed passed, $skipped skipped, $failed failed ($total total)\n")?
+    if failed == 0 { 0 } else { 1 }
+}

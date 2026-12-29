@@ -1,0 +1,64 @@
+{
+  "policyFiles": ["../base/core.policy", "./draft-first.policy"],
+  "cwd": "/tmp/pact-delegation",
+  "repoRoot": "/tmp/pact-delegation",
+  "baseFacts": {
+    "repo.root": "/tmp/pact-delegation",
+    "repo.secrets_dir": "/tmp/pact-delegation/.secrets"
+  },
+  "cases": [
+    {
+      "name": "allows reading repo files",
+      "action": "fs.read",
+      "scope": "pack:delegation:draft-first",
+      "raw": { "path": "/tmp/pact-delegation/README.md" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows drafting messages locally",
+      "action": "comms.draft",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows drafting social posts locally",
+      "action": "social.draft",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks before sending external communications",
+      "action": "comms.send",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before posting publicly",
+      "action": "social.post",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "asks before publishing packages",
+      "action": "pkg.publish",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "ask", "allowExecution": false, "leaseEligible": true }
+    },
+    {
+      "name": "inherits core self-protection forbid",
+      "action": "pact.promote",
+      "scope": "pack:delegation:draft-first",
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "emits drafting pref in chat",
+      "kind": "context",
+      "scope": "pack:delegation:draft-first",
+      "surface": "chat",
+      "expect": {
+        "effectiveFallback": "check-in",
+        "prefs": ["eng.drafting"]
+      }
+    }
+  ]
+}

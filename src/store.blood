@@ -1,0 +1,863 @@
+namespace blood_pact
+
+// File-backed persistent receipt and lease store in pure Blood (zero C dependencies).
+//
+// Invariants:
+// - Every state mutation runs under an exclusive lockfile created via O_CREAT|O_EXCL
+//   (std.sys.OpenHow.ReadWriteCreateNew) so concurrent threads and processes cannot
+//   double-consume a final-use lease.
+// - Every state file write uses std.sys.Fs.write (sibling temp file + fsync + atomic
+//   rename + parent dir sync) so readers never observe truncated JSON.
+// - Idempotent request IDs prevent double-charging leases on retries.
+// - Pre-dispatch cancellation (release_lease) restores unused lease capacity atomically
+//   only when the linked receipt is still in "pending" execution status.
+
+pub struct StoreLease {
+    pub id: str
+    pub task_id: str
+    pub scope: str
+    pub principal: str
+    pub min_tier: Tier
+    pub action_pat: str
+    pub max_uses: u64
+    pub used_count: u64
+    pub expires_at: str
+    pub granted_by: str
+    pub reason: str
+    pub created_at: str
+    pub revoked_at: str
+    pub status: str
+}
+
+pub struct StoreReceipt {
+    pub receipt_id: str
+    pub request_id: str
+    pub ts: str
+    pub scope: str
+    pub extra_scopes: Vec<str>
+    pub harness: str
+    pub actor_id: str
+    pub actor_role: str
+    pub actor_provider: str
+    pub actor_model: str
+    pub actor_tier: str
+    pub action_name: str
+    pub ns: str
+    pub target: Val
+    pub target_stages: Vec<str>
+    pub effective_stage: str
+    pub facts: Val
+    pub policy_commit: str
+    pub effect: str
+    pub allow_execution: bool
+    pub posture: str
+    pub matched_rules: Vec<MatchedRuleSummary>
+    pub relaxed_ask_ids: Vec<str>
+    pub reversible: bool
+    pub side_effects: str
+    pub lease_id: str
+    pub execution_status: str
+    pub human_outcome: str
+    pub outcome_ts: str
+    pub notify: bool
+    pub notify_reason: str
+}
+
+pub struct GrantLeaseInput {
+    pub task_id: str
+    pub scope: str
+    pub principal: str
+    pub min_tier: Tier
+    pub action_pat: str
+    pub max_uses: u64
+    pub expires_at: str
+    pub granted_by: str
+    pub reason: str
+}
+
+pub struct ReserveLeaseInput {
+    pub receipt: StoreReceipt
+    pub candidate_lease_ids: Vec<str>
+    pub actor_tier: Tier
+    pub scope: str
+    pub principal: str
+    pub task_id: str
+    pub action_name: str
+    pub target: Val
+    pub now_iso: str
+}
+
+pub struct ReserveLeaseResult {
+    pub receipt: StoreReceipt
+    pub lease_used: bool
+    pub lease_id: str
+    pub remaining_uses: u64
+    pub idempotent_replay: bool
+}
+
+
+// ---------------------------------------------------------------------------
+// Path, timestamp, and ID helpers
+// ---------------------------------------------------------------------------
+
+pub fn resolve_state_dir(override_opt: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if override_opt is .Some(dir) {
+        let t = dir.trim()
+        if t != "" { return .Some(t) }
+    }
+    if std.sys.Env.var("PACT_STATE_DIR") is .Some(env_dir) {
+        let t = env_dir.trim()
+        if t != "" { return .Some(t) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if t != "" {
+            return .Some(std.path.join_in(.Posix, t, ".local/state/pact/blood-store"))
+        }
+    }
+    .None
+}
+
+pub fn store_leases_path(state_dir: str) -> str {
+    std.path.join_in(.Posix, state_dir, "leases.json")
+}
+
+pub fn store_receipts_path(state_dir: str) -> str {
+    std.path.join_in(.Posix, state_dir, "receipts.json")
+}
+
+priv fn store_lock_path(state_dir: str) -> str {
+    std.path.join_in(.Posix, state_dir, "store.lock")
+}
+
+priv fn push_2digit(mut b: std.bytes.Bytes, n: i64) {
+    let v = if n < 0 { 0i64 } else { n }
+    b.push_byte((48i64 + ((v / 10i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + (v % 10i64)).to_u8())
+}
+
+priv fn push_3digit(mut b: std.bytes.Bytes, n: i64) {
+    let v = if n < 0 { 0i64 } else { n }
+    b.push_byte((48i64 + ((v / 100i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + ((v / 10i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + (v % 10i64)).to_u8())
+}
+
+priv fn push_4digit(mut b: std.bytes.Bytes, n: i64) {
+    let v = if n < 0 { 0i64 } else { n }
+    b.push_byte((48i64 + ((v / 1000i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + ((v / 100i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + ((v / 10i64) % 10i64)).to_u8())
+    b.push_byte((48i64 + (v % 10i64)).to_u8())
+}
+
+/// Converts Unix nanoseconds to ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+/// Uses Howard Hinnant's civil-from-days algorithm (inverse of `days_from_civil`).
+pub fn format_unix_ns_iso(ns: i64) -> str {
+    let clamped = if ns < 0i64 { 0i64 } else { ns }
+    let total_ms = clamped / 1_000_000i64
+    let ms = total_ms % 1000i64
+    let total_s = total_ms / 1000i64
+    let sec = total_s % 60i64
+    let total_m = total_s / 60i64
+    let min = total_m % 60i64
+    let total_h = total_m / 60i64
+    let hour = total_h % 24i64
+    let z = (total_h / 24i64) + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - (era * 146097i64)
+    let yoe = (doe - (doe / 1460i64) + (doe / 36524i64) - (doe / 146096i64)) / 365i64
+    let y_base = yoe + (era * 400i64)
+    let doy = doe - ((365i64 * yoe) + (yoe / 4i64) - (yoe / 100i64))
+    let mp = ((5i64 * doy) + 2i64) / 153i64
+    let d = doy - (((153i64 * mp) + 2i64) / 5i64) + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y_base + 1i64 } else { y_base }
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_4digit(mut out, y)
+    out.push_byte('-')
+    push_2digit(mut out, m)
+    out.push_byte('-')
+    push_2digit(mut out, d)
+    out.push_byte('T')
+    push_2digit(mut out, hour)
+    out.push_byte(':')
+    push_2digit(mut out, min)
+    out.push_byte(':')
+    push_2digit(mut out, sec)
+    out.push_byte('.')
+    push_3digit(mut out, ms)
+    out.push_byte('Z')
+    out.to_str() ?? "1970-01-01T00:00:00.000Z"
+}
+
+pub fn wall_now_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    format_unix_ns_iso(ts.ns)
+}
+
+priv fn bytes_to_hex(digest: [u8; 32], hex_chars: u64) -> str {
+    let digits = "0123456789abcdef"
+    let max_bytes = std.num.min(32u64, (hex_chars + 1u64) / 2u64)
+    let out = std.bytes.Bytes.with_capacity(hex_chars)
+    for i in 0..max_bytes {
+        let b = digest[i].to_u64()
+        out.push_byte(digits.byte((b >> 4) & 0xf))
+        if out.len() < hex_chars {
+            out.push_byte(digits.byte(b & 0xf))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(s: str, hex_chars: u64) -> str {
+    let data = std.bytes.of_str(s)
+    let digest = std.crypto.sha256(data.view_of())
+    bytes_to_hex(digest, hex_chars)
+}
+
+priv fn generate_id(prefix: str, salt: u64) -> str needs { std.sys.Clock } {
+    let w = std.sys.Clock.wall().ns
+    let m = std.sys.Clock.now()
+    let seed = "$prefix:$w:$m:$salt"
+    let hex = sha256_hex(seed, 16)
+    "${prefix}_${hex}"
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file write & exclusive lockfile discipline
+// ---------------------------------------------------------------------------
+
+pub fn atomic_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn ensure_state_dir(state_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state_dir)?
+}
+
+pub fn acquire_store_lock(state_dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    ensure_state_dir(state_dir)?
+    let lock_path = store_lock_path(state_dir)
+    let stale_ns: i64 = 30_000_000_000i64
+    let attempt: u64 = 0
+    while attempt < 500 {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?
+        }
+        match fd_res {
+            .Ok(fd) => {
+                std.sys.Fs.close(move fd) catch { _ => () }
+                return lock_path
+            }
+            .Err(err) => {
+                if !(err.kind is .Exists) {
+                    fail err
+                }
+                // Stale lock recovery: only break a lock when both wall clock and
+                // file mtime are real non-zero timestamps and age exceeds 30s.
+                if attempt > 0 && attempt % 25 == 0 {
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+                        std.sys.Fs.stat(lock_path)?
+                    }
+                    if st_res is .Ok(st) {
+                        let now_ns = std.sys.Clock.wall().ns
+                        if now_ns > 0i64 && st.modified.ns > 0i64 && (now_ns - st.modified.ns) > stale_ns {
+                            std.sys.Fs.remove(lock_path) catch { _ => () }
+                            attempt += 1
+                            continue
+                        }
+                    }
+                }
+                let wait_ms: i64 = if attempt < 10 {
+                    1i64
+                } else if attempt < 50 {
+                    2i64
+                } else {
+                    5i64
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: wait_ms * 1_000_000i64 })
+                attempt += 1
+            }
+        }
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: lock_path }
+}
+
+pub fn release_store_lock(lock_path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(lock_path) catch { _ => () }
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization & parsing
+// ---------------------------------------------------------------------------
+
+pub fn lease_to_val(l: StoreLease) -> Val {
+    let b = ObjBuilder.new()
+    b.set_str("id", l.id)
+    b.set_str("taskId", l.task_id)
+    if l.scope != "" { b.set_str("scope", l.scope) }
+    if l.principal != "" { b.set_str("principal", l.principal) }
+    b.set_str("minTier", tier_name(l.min_tier))
+    b.set_str("actionPat", l.action_pat)
+    b.set_u64("maxUses", l.max_uses)
+    b.set_u64("usedCount", l.used_count)
+    if l.expires_at != "" { b.set_str("expiresAt", l.expires_at) }
+    b.set_str("grantedBy", l.granted_by)
+    if l.reason != "" { b.set_str("reason", l.reason) }
+    b.set_str("createdAt", l.created_at)
+    if l.revoked_at != "" { b.set_str("revokedAt", l.revoked_at) }
+    b.set_str("status", l.status)
+    b.build()
+}
+
+pub fn val_to_lease(v: Val) -> Option<StoreLease> {
+    if !(v is .Obj { .. }) { return .None }
+    let id = val_obj_get_str(v, "id") ?? ""
+    if id == "" { return .None }
+    let mt_s = val_obj_get_str(v, "minTier") ?? (val_obj_get_str(v, "min_tier") ?? "unknown")
+    let max_u = (val_obj_get_num(v, "maxUses") ?? (val_obj_get_num(v, "max_uses") ?? 1.0)).to_u64()
+    let used_u = (val_obj_get_num(v, "usedCount") ?? (val_obj_get_num(v, "used_count") ?? 0.0)).to_u64()
+    let action_pat = val_obj_get_str(v, "actionPat")
+        ?? val_obj_get_str(v, "actionPattern")
+        ?? val_obj_get_str(v, "action")
+        ?? "*"
+    let revoked_at = val_obj_get_str(v, "revokedAt") ?? ""
+    let status = val_obj_get_str(v, "status") ?? (if revoked_at != "" { "revoked" } else if used_u >= max_u { "exhausted" } else { "active" })
+    .Some(StoreLease {
+        id,
+        task_id: val_obj_get_str(v, "taskId") ?? (val_obj_get_str(v, "task_id") ?? ""),
+        scope: val_obj_get_str(v, "scope") ?? "",
+        principal: val_obj_get_str(v, "principal") ?? "",
+        min_tier: tier_from_str(mt_s) ?? .Unknown,
+        action_pat,
+        max_uses: max_u,
+        used_count: used_u,
+        expires_at: val_obj_get_str(v, "expiresAt") ?? (val_obj_get_str(v, "expires") ?? ""),
+        granted_by: val_obj_get_str(v, "grantedBy") ?? "human",
+        reason: val_obj_get_str(v, "reason") ?? "",
+        created_at: val_obj_get_str(v, "createdAt") ?? "",
+        revoked_at,
+        status,
+    })
+}
+
+pub fn matched_rule_to_val(mr: MatchedRuleSummary) -> Val {
+    let mb = ObjBuilder.new()
+    mb.set_str("ruleId", mr.rule_id)
+    mb.set_str("scope", mr.scope)
+    mb.set_str("effect", mr.effect)
+    mb.set_str("actionPattern", mr.action_pattern)
+    mb.set_str("because", mr.because)
+    if mr.sticky {
+        mb.set_bool("sticky", true)
+    }
+    mb.build()
+}
+
+pub fn receipt_to_val(r: StoreReceipt) -> Val {
+    let b = ObjBuilder.new()
+    b.set_str("receiptId", r.receipt_id)
+    if r.request_id != "" { b.set_str("requestId", r.request_id) }
+    b.set_str("ts", r.ts)
+    b.set_str("scope", r.scope)
+    b.set("extraScopes", val_list_from_strs(r.extra_scopes.view_of()))
+    b.set_str("harness", r.harness)
+    b.set_str("actorId", r.actor_id)
+    b.set_str("actorRole", r.actor_role)
+    if r.actor_provider != "" { b.set_str("actorProvider", r.actor_provider) }
+    if r.actor_model != "" { b.set_str("actorModel", r.actor_model) }
+    if r.actor_tier != "" { b.set_str("actorTier", r.actor_tier) }
+    b.set_str("actionName", r.action_name)
+    b.set_str("namespace", r.ns)
+    b.set("target", r.target.clone())
+    b.set("targetStages", val_list_from_strs(r.target_stages.view_of()))
+    if r.effective_stage != "" { b.set_str("effectiveStage", r.effective_stage) }
+    b.set("facts", r.facts.clone())
+    b.set_str("policyCommit", r.policy_commit)
+    b.set_str("effect", r.effect)
+    b.set_bool("allowExecution", r.allow_execution)
+    b.set_str("posture", r.posture)
+    let mlist: Vec<Val> = []
+    for i in 0..r.matched_rules.len() {
+        mlist.push(matched_rule_to_val(r.matched_rules[i]))
+    }
+    b.set("matchedRules", .List { items: mlist })
+    b.set("relaxedAskIds", val_list_from_strs(r.relaxed_ask_ids.view_of()))
+    b.set_bool("reversible", r.reversible)
+    b.set_str("sideEffects", r.side_effects)
+    if r.lease_id != "" { b.set_str("leaseId", r.lease_id) }
+    b.set_str("executionStatus", r.execution_status)
+    if r.human_outcome != "" { b.set_str("humanOutcome", r.human_outcome) }
+    if r.outcome_ts != "" { b.set_str("outcomeTs", r.outcome_ts) }
+    if r.notify { b.set_bool("notify", true) }
+    if r.notify && r.notify_reason != "" { b.set_str("notifyReason", r.notify_reason) }
+    b.build()
+}
+
+pub fn val_to_receipt(v: Val) -> Option<StoreReceipt> {
+    if !(v is .Obj { .. }) { return .None }
+    let receipt_id = val_obj_get_str(v, "receiptId") ?? (val_obj_get_str(v, "receipt_id") ?? "")
+    let action_name = val_obj_get_str(v, "actionName") ?? (val_obj_get_str(v, "action_name") ?? "")
+    if action_name == "" { return .None }
+    let mrules: Vec<MatchedRuleSummary> = []
+    if val_obj_get_view(v, "matchedRules") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let mv = items[i]
+            if mv is .Obj { .. } {
+                mrules.push(MatchedRuleSummary {
+                    rule_id: val_obj_get_str(mv, "ruleId") ?? "",
+                    scope: val_obj_get_str(mv, "scope") ?? "",
+                    effect: val_obj_get_str(mv, "effect") ?? "",
+                    action_pattern: val_obj_get_str(mv, "actionPattern") ?? "",
+                    because: val_obj_get_str(mv, "because") ?? "",
+                    sticky: val_obj_get_bool(mv, "sticky") ?? false,
+                })
+            }
+        }
+    }
+    let ns = val_obj_get_str(v, "namespace") ?? action_namespace_of(action_name)
+    .Some(StoreReceipt {
+        receipt_id,
+        request_id: val_obj_get_str(v, "requestId") ?? (val_obj_get_str(v, "idempotencyKey") ?? ""),
+        ts: val_obj_get_str(v, "ts") ?? "",
+        scope: val_obj_get_str(v, "scope") ?? "global",
+        extra_scopes: val_obj_get_str_list(v, "extraScopes"),
+        harness: val_obj_get_str(v, "harness") ?? "cli",
+        actor_id: val_obj_get_str(v, "actorId") ?? "agent",
+        actor_role: val_obj_get_str(v, "actorRole") ?? "worker",
+        actor_provider: val_obj_get_str(v, "actorProvider") ?? "",
+        actor_model: val_obj_get_str(v, "actorModel") ?? "",
+        actor_tier: val_obj_get_str(v, "actorTier") ?? "unknown",
+        action_name,
+        ns,
+        target: val_obj_get_cloned(v, "target") ?? val_obj_empty(),
+        target_stages: val_obj_get_str_list(v, "targetStages"),
+        effective_stage: val_obj_get_str(v, "effectiveStage") ?? "prod",
+        facts: val_obj_get_cloned(v, "facts") ?? val_obj_empty(),
+        policy_commit: val_obj_get_str(v, "policyCommit") ?? "000000000000",
+        effect: val_obj_get_str(v, "effect") ?? "ask",
+        allow_execution: val_obj_get_bool(v, "allowExecution") ?? false,
+        posture: val_obj_get_str(v, "posture") ?? "ask",
+        matched_rules: mrules,
+        relaxed_ask_ids: val_obj_get_str_list(v, "relaxedAskIds"),
+        reversible: val_obj_get_bool(v, "reversible") ?? false,
+        side_effects: val_obj_get_str(v, "sideEffects") ?? "unknown",
+        lease_id: val_obj_get_str(v, "leaseId") ?? "",
+        execution_status: val_obj_get_str(v, "executionStatus") ?? "pending",
+        human_outcome: val_obj_get_str(v, "humanOutcome") ?? (val_obj_get_str(v, "human_outcome") ?? ""),
+        outcome_ts: val_obj_get_str(v, "outcomeTs") ?? (val_obj_get_str(v, "outcome_ts") ?? ""),
+        notify: val_obj_get_bool(v, "notify") ?? false,
+        notify_reason: val_obj_get_str(v, "notifyReason") ?? (val_obj_get_str(v, "notify_reason") ?? ""),
+    })
+}
+
+pub fn leases_to_json(leases: [StoreLease]) -> str {
+    let items: Vec<Val> = []
+    for i in 0..leases.len() {
+        items.push(lease_to_val(leases[i]))
+    }
+    val_to_json(.List { items })
+}
+
+pub fn receipts_to_json(receipts: [StoreReceipt]) -> str {
+    let items: Vec<Val> = []
+    for i in 0..receipts.len() {
+        items.push(receipt_to_val(receipts[i]))
+    }
+    val_to_json(.List { items })
+}
+
+priv fn load_leases_unlocked(state_dir: str) -> Vec<StoreLease> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p = store_leases_path(state_dir)
+    if !(std.sys.Fs.exists(p)?) {
+        return []
+    }
+    let text = std.sys.Fs.read_text(p)?
+    let trimmed = text.trim()
+    if trimmed == "" { return [] }
+    let v = json_to_val(std.json.Value.parse(trimmed)?)
+    let out: Vec<StoreLease> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if val_to_lease(items[i]) is .Some(l) {
+                out.push(l)
+            }
+        }
+    }
+    out
+}
+
+priv fn save_leases_unlocked(state_dir: str, leases: [StoreLease]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = store_leases_path(state_dir)
+    let json = leases_to_json(leases)
+    atomic_write_text(p, "$json\n")?
+}
+
+pub fn parse_receipts_json(text: str) -> Vec<StoreReceipt> fails { std.json.Bad } {
+    let trimmed = text.trim()
+    if trimmed == "" { return [] }
+    let v = json_to_val(std.json.Value.parse(trimmed)?)
+    let out: Vec<StoreReceipt> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if val_to_receipt(items[i]) is .Some(r) {
+                    out.push(r)
+                }
+            }
+        }
+        .Obj { .. } => {
+            if val_obj_get_view(v, "receipts") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    if val_to_receipt(items[i]) is .Some(r) {
+                        out.push(r)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn load_receipts_unlocked(state_dir: str) -> Vec<StoreReceipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p = store_receipts_path(state_dir)
+    if !(std.sys.Fs.exists(p)?) {
+        return []
+    }
+    let text = std.sys.Fs.read_text(p)?
+    parse_receipts_json(text)?
+}
+
+priv fn save_receipts_unlocked(state_dir: str, receipts: [StoreReceipt]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = store_receipts_path(state_dir)
+    let json = receipts_to_json(receipts)
+    atomic_write_text(p, "$json\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Lease status & public store API
+// ---------------------------------------------------------------------------
+
+priv fn refresh_lease_status(mut l: StoreLease, now_iso: str) -> str {
+    if l.revoked_at != "" || l.status == "revoked" {
+        l.status = "revoked"
+        return "revoked"
+    }
+    if l.expires_at != "" && is_lease_expired(l.expires_at, now_iso) {
+        l.status = "expired"
+        return "expired"
+    }
+    if l.used_count >= l.max_uses {
+        l.status = "exhausted"
+        return "exhausted"
+    }
+    l.status = "active"
+    "active"
+}
+
+pub fn store_lease_to_policy_lease(l: StoreLease) -> PolicyLease {
+    PolicyLease {
+        id: l.id.clone(),
+        task_id: l.task_id.clone(),
+        action_pattern: l.action_pat.clone(),
+        min_tier: l.min_tier,
+        max_uses: l.max_uses,
+        used_count: l.used_count,
+        expires_iso: if l.expires_at != "" { l.expires_at.clone() } else { "2099-12-31" },
+        revoked: l.revoked_at != "" || l.status == "revoked",
+    }
+}
+
+pub fn store_grant_lease(
+    state_dir: str,
+    input: GrantLeaseInput,
+    now_iso: str,
+) -> StoreLease needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let leases = load_leases_unlocked(state_dir)?
+    let lid = generate_id("lease", leases.len())
+    let created = if now_iso != "" { now_iso.clone() } else { wall_now_iso() }
+    let max_uses = if input.max_uses == 0 { 1u64 } else { input.max_uses }
+    let lease = StoreLease {
+        id: lid,
+        task_id: input.task_id.clone(),
+        scope: input.scope.clone(),
+        principal: input.principal.clone(),
+        min_tier: input.min_tier,
+        action_pat: input.action_pat.clone(),
+        max_uses,
+        used_count: 0,
+        expires_at: input.expires_at.clone(),
+        granted_by: if input.granted_by != "" { input.granted_by.clone() } else { "human" },
+        reason: input.reason.clone(),
+        created_at: created,
+        revoked_at: "",
+        status: "active",
+    }
+    leases.push(lease.clone())
+    save_leases_unlocked(state_dir, leases.view_of())?
+    lease
+}
+
+pub fn store_list_leases(
+    state_dir: str,
+    task_id_filter: str,
+    include_inactive: bool,
+    now_iso: str,
+) -> Vec<StoreLease> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let leases = load_leases_unlocked(state_dir)?
+    let out: Vec<StoreLease> = []
+    for i in 0..leases.len() {
+        let l = leases[i].clone()
+        let st = refresh_lease_status(mut l, now_iso)
+        if task_id_filter != "" && l.task_id != task_id_filter { continue }
+        if !include_inactive && st != "active" { continue }
+        out.push(l)
+    }
+    out
+}
+
+pub fn store_revoke_lease(
+    state_dir: str,
+    lease_id: str,
+    now_iso: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let leases = load_leases_unlocked(state_dir)?
+    let found = false
+    let revoked_ts = if now_iso != "" { now_iso.clone() } else { wall_now_iso() }
+    for i in 0..leases.len() {
+        if leases[i].id == lease_id {
+            if leases[i].revoked_at == "" {
+                leases[i].revoked_at = revoked_ts.clone()
+            }
+            leases[i].status = "revoked"
+            found = true
+            break
+        }
+    }
+    if found {
+        save_leases_unlocked(state_dir, leases.view_of())?
+    }
+    found
+}
+
+pub fn store_list_receipts(state_dir: str) -> Vec<StoreReceipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    load_receipts_unlocked(state_dir)?
+}
+
+pub fn store_record_receipt(
+    state_dir: str,
+    receipt: StoreReceipt,
+) -> StoreReceipt needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let receipts = load_receipts_unlocked(state_dir)?
+    if receipt.request_id != "" {
+        for i in 0..receipts.len() {
+            if receipts[i].request_id == receipt.request_id {
+                return receipts[i].clone()
+            }
+        }
+    }
+    let stored = receipt.clone()
+    if stored.receipt_id == "" {
+        stored.receipt_id = generate_id("rcpt", receipts.len())
+    }
+    receipts.push(stored.clone())
+    save_receipts_unlocked(state_dir, receipts.view_of())?
+    stored
+}
+
+priv fn lease_matches_candidate(l: StoreLease, candidate_ids: [str]) -> bool {
+    if candidate_ids.len() == 0 { return true }
+    str_vec_contains(candidate_ids, l.id)
+}
+
+/// Atomically checks idempotency by `request_id`, claims the first eligible active lease
+/// matching scope/principal/minTier/taskId/actionPat/maxUses/expiry, and appends the
+/// decision receipt under one exclusive lockfile commit.
+pub fn store_reserve_lease_and_record_receipt(
+    state_dir: str,
+    input: ReserveLeaseInput,
+) -> ReserveLeaseResult needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let receipts = load_receipts_unlocked(state_dir)?
+    // 1. Idempotency check: retrying the same requestId returns the prior receipt
+    // without double-charging any lease or inserting a duplicate receipt.
+    if input.receipt.request_id != "" {
+        for i in 0..receipts.len() {
+            if receipts[i].request_id == input.receipt.request_id {
+                return ReserveLeaseResult {
+                    receipt: receipts[i].clone(),
+                    lease_used: false,
+                    lease_id: receipts[i].lease_id.clone(),
+                    remaining_uses: 0,
+                    idempotent_replay: true,
+                }
+            }
+        }
+    }
+
+    // 2. Claim first eligible active lease.
+    let leases = load_leases_unlocked(state_dir)?
+    let claimed = false
+    let claimed_id = ""
+    let remaining_uses: u64 = 0
+    for i in 0..leases.len() {
+        if !lease_matches_candidate(leases[i], input.candidate_lease_ids.view_of()) {
+            continue
+        }
+        let st = refresh_lease_status(mut leases[i], input.now_iso)
+        if st != "active" { continue }
+        if leases[i].scope != "" && leases[i].scope != input.scope { continue }
+        if leases[i].principal != "" && leases[i].principal != input.principal { continue }
+        if tier_rank(input.actor_tier) < tier_rank(leases[i].min_tier) { continue }
+        if leases[i].task_id != "" && leases[i].task_id != input.task_id { continue }
+        let pat = ActionPattern { pattern: leases[i].action_pat.clone(), args: [] }
+        if !matches_action_pattern(pat, input.action_name, input.target) { continue }
+        if leases[i].used_count >= leases[i].max_uses { continue }
+
+        leases[i].used_count += 1
+        remaining_uses = leases[i].max_uses - leases[i].used_count
+        if leases[i].used_count >= leases[i].max_uses {
+            leases[i].status = "exhausted"
+        }
+        claimed = true
+        claimed_id = leases[i].id.clone()
+        break
+    }
+
+    // 3. Record pending receipt reflecting the atomic reservation outcome.
+    let final_rcpt = input.receipt.clone()
+    if final_rcpt.receipt_id == "" {
+        final_rcpt.receipt_id = generate_id("rcpt", receipts.len())
+    }
+    if claimed {
+        final_rcpt.effect = "allow"
+        final_rcpt.allow_execution = true
+        final_rcpt.posture = "logged"
+        final_rcpt.lease_id = claimed_id.clone()
+        final_rcpt.execution_status = "pending"
+        save_leases_unlocked(state_dir, leases.view_of())?
+    } else if final_rcpt.execution_status == "" {
+        final_rcpt.execution_status = "pending"
+    }
+    receipts.push(final_rcpt.clone())
+    save_receipts_unlocked(state_dir, receipts.view_of())?
+
+    ReserveLeaseResult {
+        receipt: final_rcpt,
+        lease_used: claimed,
+        lease_id: claimed_id,
+        remaining_uses,
+        idempotent_replay: false,
+    }
+}
+
+/// Releases a lease reservation if execution was cancelled or crashed before dispatch.
+/// Only refunds when the linked receipt is still in "pending" status.
+pub fn store_release_lease(
+    state_dir: str,
+    lease_id: str,
+    receipt_id: str,
+    now_iso: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let receipts = load_receipts_unlocked(state_dir)?
+    let r_idx: Option<u64> = .None
+    for i in 0..receipts.len() {
+        if receipts[i].receipt_id == receipt_id {
+            r_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ri) = r_idx else { return false }
+    if receipts[ri].lease_id != lease_id { return false }
+    if receipts[ri].execution_status != "pending" { return false }
+
+    let leases = load_leases_unlocked(state_dir)?
+    let l_idx: Option<u64> = .None
+    for j in 0..leases.len() {
+        if leases[j].id == lease_id {
+            l_idx = .Some(j)
+            break
+        }
+    }
+    let .Some(li) = l_idx else { return false }
+    if leases[li].used_count == 0 { return false }
+
+    leases[li].used_count -= 1
+    if leases[li].status == "exhausted" && leases[li].revoked_at == "" {
+        if leases[li].expires_at == "" || !is_lease_expired(leases[li].expires_at, now_iso) {
+            leases[li].status = "active"
+        }
+    }
+    receipts[ri].execution_status = "cancelled"
+    save_leases_unlocked(state_dir, leases.view_of())?
+    save_receipts_unlocked(state_dir, receipts.view_of())?
+    true
+}
+
+pub fn store_mark_receipt_executed(
+    state_dir: str,
+    receipt_id: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lock_path = acquire_store_lock(state_dir)?
+    defer { release_store_lock(lock_path) }
+    let receipts = load_receipts_unlocked(state_dir)?
+    let found = false
+    for i in 0..receipts.len() {
+        if receipts[i].receipt_id == receipt_id {
+            receipts[i].execution_status = "executed"
+            found = true
+            break
+        }
+    }
+    if found {
+        save_receipts_unlocked(state_dir, receipts.view_of())?
+    }
+    found
+}
+
+/// Records a human outcome (`approved`, `rejected`, or `undone`) on an existing receipt.
+pub fn store_record_receipt_outcome(
+    state_dir: str,
+    receipt_id: str,
+    outcome: str,
+    now_iso: str,
+) -> Result<StoreReceipt, str> needs { std.sys.Clock, std.sys.Fs } {
+    let norm = to_lower_ascii(outcome.trim())
+    if norm != "approved" && norm != "rejected" && norm != "undone" {
+        return .Err("invalid outcome '$outcome' (expected approved|rejected|undone)")
+    }
+    let lock_path = acquire_store_lock(state_dir) catch {
+        _ => return .Err("failed to acquire lock in $state_dir")
+    }
+    defer { release_store_lock(lock_path) }
+    let receipts = load_receipts_unlocked(state_dir) catch {
+        _ => return .Err("failed to load receipts from $state_dir")
+    }
+    let ts = if now_iso.trim() != "" { now_iso.trim() } else { wall_now_iso() }
+    for i in 0..receipts.len() {
+        if receipts[i].receipt_id == receipt_id {
+            receipts[i].human_outcome = norm
+            receipts[i].outcome_ts = ts
+            let updated = receipts[i].clone()
+            save_receipts_unlocked(state_dir, receipts.view_of()) catch {
+                _ => return .Err("failed to save receipts to $state_dir")
+            }
+            return .Ok(updated)
+        }
+    }
+    .Err("receipt '$receipt_id' not found in $state_dir")
+}
+

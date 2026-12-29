@@ -1,0 +1,31 @@
+scope "pack:base:git-safe" {
+  autonomy check-in
+    from pack:base
+
+  allow git.status
+    because "Inspecting working tree status is read-only."
+    from pack:base
+
+  allow git.diff
+    because "Inspecting diffs is read-only."
+    from pack:base
+
+  allow git.log
+    because "Reading commit history is read-only."
+    from pack:base
+
+  forbid git.push
+    when target.force == true and target.branch in ["main", "master"]
+    because "Never force-push to main or master from an agent session."
+    from pack:base
+
+  ask git.push
+    when target.force == true
+    because "Confirm force-pushes even on feature branches."
+    from pack:base
+
+  ask git.push
+    when target.branch in ["main", "master"]
+    because "Confirm pushes to default branches."
+    from pack:base
+}

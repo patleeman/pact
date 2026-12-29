@@ -1,0 +1,38 @@
+{
+  "cwd": "/tmp/pact-solo",
+  "repoRoot": "/tmp/pact-solo",
+  "cases": [
+    {
+      "name": "allows fs.read",
+      "action": "fs.read",
+      "scope": "pack:role:solo-builder",
+      "raw": { "path": "src/main.ts" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows reversible fs.write under check-in autonomy",
+      "action": "fs.write",
+      "scope": "pack:role:solo-builder",
+      "raw": { "path": "src/main.ts" },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged" }
+    },
+    {
+      "name": "asks before git.push",
+      "action": "git.push",
+      "scope": "pack:role:solo-builder",
+      "raw": { "branch": "main", "remote": "origin" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "sets check-in autonomy and pushes reply.style in chat",
+      "kind": "context",
+      "scope": "pack:role:solo-builder",
+      "surface": "chat",
+      "expect": {
+        "autonomy": "check-in",
+        "facts": { "role.profile": "solo-builder" },
+        "prefs": ["reply.style"]
+      }
+    }
+  ]
+}

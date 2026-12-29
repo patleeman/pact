@@ -1,0 +1,919 @@
+namespace blood_pact
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DecisionEffect {
+    Allow
+    Ask
+    RequireFailed
+    Forbid
+}
+
+pub fn decision_effect_name(e: DecisionEffect) -> str {
+    match e {
+        .Allow => "allow"
+        .Ask => "ask"
+        .RequireFailed => "require_failed"
+        .Forbid => "forbid"
+    }
+}
+
+pub fn decision_effect_rank(e: DecisionEffect) -> u64 {
+    match e {
+        .Allow => 0
+        .Ask => 1
+        .RequireFailed => 2
+        .Forbid => 3
+    }
+}
+
+/// Monotone v1 lattice join: `forbid > require_failed > ask > allow`.
+pub fn lattice_join(a: DecisionEffect, b: DecisionEffect) -> DecisionEffect {
+    if decision_effect_rank(b) > decision_effect_rank(a) { b } else { a }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Posture {
+    Logged
+    Watch
+    Ask
+    Enforce
+}
+
+pub fn posture_name(p: Posture) -> str {
+    match p {
+        .Logged => "logged"
+        .Watch => "watch"
+        .Ask => "ask"
+        .Enforce => "enforce"
+    }
+}
+
+pub fn posture_rank(p: Posture) -> u64 {
+    match p {
+        .Logged => 0
+        .Watch => 1
+        .Ask => 2
+        .Enforce => 3
+    }
+}
+
+pub fn posture_join(a: Posture, b: Posture) -> Posture {
+    if posture_rank(b) > posture_rank(a) { b } else { a }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RatchetState {
+    Normal
+    Watch
+    Ask
+}
+
+pub struct Attestations {
+    pub checks_passed: Vec<str>
+    pub reviewer_passed: bool
+    pub provenance_valid: bool
+    pub replay_diff_passed: bool
+}
+
+pub fn attestations_empty() -> Attestations {
+    Attestations {
+        checks_passed: [],
+        reviewer_passed: false,
+        provenance_valid: false,
+        replay_diff_passed: false,
+    }
+}
+
+pub struct PolicyLease {
+    pub id: str
+    pub task_id: str
+    pub action_pattern: str
+    pub min_tier: Tier
+    pub max_uses: u64
+    pub used_count: u64
+    pub expires_iso: str
+    pub revoked: bool
+}
+
+pub struct MatchedRuleSummary {
+    pub rule_id: str
+    pub scope: str
+    pub effect: str
+    pub action_pattern: str
+    pub because: str
+    pub sticky: bool
+}
+
+pub struct TrialVerdict {
+    pub rule_id: str
+    pub scope: str
+    pub kind: str
+    pub would_effect: str
+    pub check_status: str
+    pub action_pattern: str
+    pub because: str
+}
+
+pub struct EvaluationDecision {
+    pub policy_commit: str
+    pub effect: DecisionEffect
+    pub allow_execution: bool
+    pub lease_eligible: bool
+    pub lease_reserved: bool
+    pub lease_id: str
+    pub posture: Posture
+    pub effective_stage: Stage
+    pub effective_tier: Tier
+    pub matched_rules: Vec<MatchedRuleSummary>
+    pub relaxed_ask_ids: Vec<str>
+    pub missing_requirements: Vec<str>
+    pub trials: Vec<TrialVerdict>
+    pub segment_count: u64
+    pub lint_error_code: str
+    pub notify: bool
+    pub notify_reason: str
+    pub notify_rule_id: str
+}
+
+pub struct EvalOptions {
+    pub facts: Val
+    pub cwd: str
+    pub repo_root: str
+    pub now_iso: str
+    pub env_stage: Option<Stage>
+    pub pinned_scopes: Option<Vec<str>>
+    pub attestations: Attestations
+    pub leases: Vec<PolicyLease>
+    pub ratchet_state: RatchetState
+    pub enforce_load_lint: bool
+    pub task_id: str
+}
+
+pub fn eval_options_default(now_iso: str) -> EvalOptions {
+    EvalOptions {
+        facts: val_obj_empty(),
+        cwd: "",
+        repo_root: "",
+        now_iso: now_iso.clone(),
+        env_stage: .None,
+        pinned_scopes: .None,
+        attestations: attestations_empty(),
+        leases: [],
+        ratchet_state: .Normal,
+        enforce_load_lint: false,
+        task_id: "",
+    }
+}
+
+priv struct EvalCtx {
+    canonical: CanonicalAction
+    facts: Val
+    sets: Val
+    records: Val
+    cwd: str
+    repo_root: str
+    now_iso: str
+    eff_stage: Stage
+    eff_tier: Tier
+}
+
+priv fn compute_floor_stage(stmts: CollectedStmts, opts: EvalOptions) -> Stage {
+    let base: Stage = match opts.env_stage {
+        .Some(es) => es
+        .None => {
+            if val_obj_get_str(opts.facts, "env.stage") is .Some(es_s) {
+                resolve_stage_from_label(es_s)
+            } else {
+                .Prod
+            }
+        }
+    }
+    let eff = base
+    for i in 0..stmts.stage_floors.len() {
+        let ssf = stmts.stage_floors[i]
+        if !is_scope_pinned(ssf.scope, opts.pinned_scopes) { continue }
+        if ssf.stmt.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        eff = stage_max(eff, ssf.stmt.stage)
+    }
+    eff
+}
+
+priv fn compute_effective_tier(canonical: CanonicalAction, opts: EvalOptions) -> Tier {
+    let actor_explicit = canonical.actor.id != "" || canonical.actor.model != "" || !(canonical.actor.tier is .Unknown)
+    let fact_tier_opt = val_obj_get_str(opts.facts, "actor.tier")
+    match fact_tier_opt {
+        .Some(ts) => {
+            let reg_tier = tier_from_str(ts) ?? .Unknown
+            if actor_explicit {
+                tier_min(canonical.actor.tier, reg_tier)
+            } else {
+                reg_tier
+            }
+        }
+        .None => canonical.actor.tier
+    }
+}
+
+priv fn is_relaxes_active_at_runtime(sr: ScopedRule, opts: EvalOptions) -> bool {
+    let r = sr.stmt
+    if r.is_trial || !(r.effect is .Allow) { return false }
+    if !is_scope_pinned(sr.scope, opts.pinned_scopes) { return false }
+    if r.clauses.expires is .Some(exp) {
+        if is_date_expired(exp, opts.now_iso) { return false }
+    }
+    let .Some(bc) = r.clauses.because else { return false }
+    if bc.trim() == "" { return false }
+    if r.clauses.from.len() == 0 { return false }
+    for i in 0..r.clauses.from.len() {
+        if !is_valid_source_uri(r.clauses.from[i]) { return false }
+    }
+    true
+}
+
+priv fn check_self_protection(canonical: CanonicalAction) -> Option<MatchedRuleSummary> {
+    if canonical.name == "fs.write" || canonical.name == "fs.delete" || canonical.name == "fs.move" {
+        if val_obj_get_str(canonical.target, "realpath") is .Some(rp) {
+            if is_pact_self_protect_path(rp) {
+                return .Some(MatchedRuleSummary {
+                    rule_id: "core-self-protect-fs",
+                    scope: "pack:base:core",
+                    effect: "forbid",
+                    action_pattern: canonical.name.clone(),
+                    because: "Cooperative self-protection: agents cannot modify Pact configuration or state storage.",
+                    sticky: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_lease_expired(expires_iso: str, now_iso: str) -> bool {
+    if expires_iso == "" { return true }
+    if expires_iso.len() >= 19 && now_iso.len() >= 19 {
+        return now_iso >= expires_iso
+    }
+    is_date_expired(expires_iso, now_iso)
+}
+
+priv fn try_match_single_segment_lease(canonical: CanonicalAction, eff_tier: Tier, opts: EvalOptions) -> Option<str> {
+    if is_control_plane_action(canonical.name) { return .None }
+    if opts.ratchet_state is .Ask { return .None }
+    for i in 0..opts.leases.len() {
+        let l = opts.leases[i]
+        if l.revoked { continue }
+        if l.used_count >= l.max_uses { continue }
+        if is_lease_expired(l.expires_iso, opts.now_iso) { continue }
+        if l.task_id != "" && l.task_id != opts.task_id { continue }
+        if tier_rank(eff_tier) < tier_rank(l.min_tier) { continue }
+        let pat = ActionPattern { pattern: l.action_pattern.clone(), args: [] }
+        if matches_action_pattern(pat, canonical.name, canonical.target) {
+            return .Some(l.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn policy_invalid_decision(compiled: CompiledPolicy) -> EvaluationDecision {
+    EvaluationDecision {
+        policy_commit: compiled.policy_commit.clone(),
+        effect: .Forbid,
+        allow_execution: false,
+        lease_eligible: false,
+        lease_reserved: false,
+        lease_id: "",
+        posture: .Enforce,
+        effective_stage: .Prod,
+        effective_tier: .Unknown,
+        matched_rules: [MatchedRuleSummary {
+            rule_id: "policy_invalid",
+            scope: "engine",
+            effect: "forbid",
+            action_pattern: "*",
+            because: "Load-time policy lint failed in enforce mode (fail-closed deny).",
+            sticky: false,
+        }],
+        relaxed_ask_ids: [],
+        missing_requirements: [],
+        trials: [],
+        segment_count: 1,
+        lint_error_code: "policy_invalid",
+        notify: false,
+        notify_reason: "",
+        notify_rule_id: "",
+    }
+}
+
+priv fn eval_trials(
+    stmts: CollectedStmts,
+    ctx: EvalCtx,
+    opts: EvalOptions,
+    skip_wildcard_rules: bool,
+) -> Vec<TrialVerdict> {
+    let out: Vec<TrialVerdict> = []
+    for i in 0..stmts.rules.len() {
+        let sr = stmts.rules[i]
+        let r = sr.stmt
+        if !r.is_trial { continue }
+        if r.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        if r.clauses.until is .Some(u) {
+            if is_until_lapsed(u, opts.now_iso) { continue }
+        }
+        if skip_wildcard_rules && r.action.pattern == "*" { continue }
+        if !matches_action_pattern(r.action, ctx.canonical.name, ctx.canonical.target) { continue }
+        if r.clauses.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if r.clauses.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        out.push(TrialVerdict {
+            rule_id: r.id.clone(),
+            scope: sr.scope.clone(),
+            kind: "rule",
+            would_effect: effect_name(r.effect),
+            check_status: "n/a",
+            action_pattern: r.action.pattern.clone(),
+            because: (r.clauses.because.clone()) ?? "",
+        })
+    }
+    for i in 0..stmts.reqs.len() {
+        let srq = stmts.reqs[i]
+        let rq = srq.stmt
+        if !rq.is_trial { continue }
+        if rq.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        if rq.clauses.until is .Some(u) {
+            if is_until_lapsed(u, opts.now_iso) { continue }
+        }
+        let pat_str = match rq.action {
+            .Some(ap) => ap.pattern.clone()
+            .None => "*"
+        }
+        if skip_wildcard_rules && pat_str == "*" { continue }
+        if rq.action is .Some(ap) {
+            if !matches_action_pattern(ap, ctx.canonical.name, ctx.canonical.target) { continue }
+        }
+        if rq.clauses.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if rq.clauses.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        // Trial require NEVER executes live check(...) commands; skipped checks record `unevaluated`.
+        let (weff, cstat): (str, str) = match rq.requirement {
+            .Check { name, .. } => {
+                if str_vec_contains(opts.attestations.checks_passed.view_of(), name) {
+                    ("require_passed", "passed")
+                } else {
+                    ("unevaluated", "unevaluated")
+                }
+            }
+            _ => {
+                if eval_requirement(rq.requirement, opts.attestations) {
+                    ("require_passed", "passed")
+                } else {
+                    ("require_failed", "failed")
+                }
+            }
+        }
+        out.push(TrialVerdict {
+            rule_id: rq.id.clone(),
+            scope: srq.scope.clone(),
+            kind: "require",
+            would_effect: weff,
+            check_status: cstat,
+            action_pattern: pat_str,
+            because: (rq.clauses.because.clone()) ?? "",
+        })
+    }
+    out
+}
+
+priv fn eval_single_action(
+    compiled: CompiledPolicy,
+    canonical: CanonicalAction,
+    opts: EvalOptions,
+    skip_autonomy_fallback: bool,
+    skip_wildcard_rules: bool,
+    stage_override: Option<Stage>,
+    allow_lease_check: bool,
+) -> EvaluationDecision {
+    let chain = resolve_scope_chain(compiled, canonical.scope)
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+
+    let eff_stage = compute_floor_stage(stmts, opts)
+    for i in 0..canonical.target_stages.len() {
+        eff_stage = stage_max(eff_stage, canonical.target_stages[i])
+    }
+    eff_stage = stage_max(eff_stage, canonical.stage)
+    if stage_override is .Some(so) {
+        eff_stage = stage_max(eff_stage, so)
+    }
+    let eff_tier = compute_effective_tier(canonical, opts)
+
+    let csr = compile_scope_sets_and_records(stmts, opts.now_iso, opts.pinned_scopes, true)
+    let work_facts = opts.facts.clone()
+    let ctx = EvalCtx {
+        canonical: canonical.clone(),
+        facts: work_facts,
+        sets: csr.sets_obj,
+        records: csr.records_obj,
+        cwd: opts.cwd.clone(),
+        repo_root: opts.repo_root.clone(),
+        now_iso: opts.now_iso.clone(),
+        eff_stage,
+        eff_tier,
+    }
+
+    // Flow-down-only facts: runtime facts win; broader scopes win; reserved prefixes forbidden.
+    let fb = ObjBuilder.new()
+    let locked_keys: Vec<str> = []
+    match opts.facts {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() {
+                fb.set(keys[i], vals[i].clone())
+                str_vec_push_unique(mut locked_keys, keys[i])
+            }
+        }
+        _ => ()
+    }
+    for i in 0..stmts.facts.len() {
+        let f = stmts.facts[i].stmt
+        if is_reserved_fact_key(f.key) { continue }
+        if f.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        if f.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if f.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        if !str_vec_contains(locked_keys.view_of(), f.key) {
+            fb.set(f.key, f.value.clone())
+            locked_keys.push(f.key.clone())
+        }
+    }
+    ctx.facts = fb.build()
+
+    // Effective autonomy fallback: most-cautious across chain wins (`deep-pair` beats `check-in`).
+    let autonomy: AutonomyLevel = .CheckIn
+    for i in 0..stmts.autonomies.len() {
+        let a = stmts.autonomies[i].stmt
+        if a.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        autonomy = autonomy_join(autonomy, a.level)
+    }
+
+    let matched: Vec<MatchedRuleSummary> = []
+    let has_forbid = false
+    let matched_asks: Vec<ScopedRule> = []
+    let has_allow = false
+    let notify_hit = false
+    let notify_reason = ""
+    let notify_rule_id = ""
+    let relaxed_target_ids: Vec<str> = []
+
+    // Cooperative self-protection forbid on Pact config/state paths.
+    if check_self_protection(ctx.canonical) is .Some(sp) {
+        matched.push(sp)
+        has_forbid = true
+    }
+
+    for i in 0..stmts.rules.len() {
+        let sr = stmts.rules[i]
+        let r = sr.stmt
+        if r.is_trial { continue }
+        if r.clauses.expires is .Some(exp) {
+            if is_date_expired(exp, opts.now_iso) { continue }
+        }
+        if skip_wildcard_rules && r.action.pattern == "*" { continue }
+        if !matches_action_pattern(r.action, ctx.canonical.name, ctx.canonical.target) { continue }
+        if r.clauses.when_expr is .Some(we) {
+            if !eval_expr(we, ctx) { continue }
+        }
+        if r.clauses.unless_expr is .Some(ue) {
+            if eval_expr(ue, ctx) { continue }
+        }
+        matched.push(MatchedRuleSummary {
+            rule_id: r.id.clone(),
+            scope: sr.scope.clone(),
+            effect: effect_name(r.effect),
+            action_pattern: r.action.pattern.clone(),
+            because: (r.clauses.because.clone()) ?? "",
+            sticky: r.is_sticky,
+        })
+        match r.effect {
+            .Forbid => has_forbid = true
+            .Ask => matched_asks.push(sr.clone())
+            .Allow => {
+                let allow_active = false
+                if r.relaxes is .Some(target_id) {
+                    if is_relaxes_active_at_runtime(sr, opts) {
+                        // Only honor `relaxes` when the named target rule exists in the chain
+                        // and is actually a relaxable ask (never let an invalid relaxes targeting
+                        // a sticky ask or forbid act as a plain allow on non-matching targets).
+                        let target_valid = false
+                        let saw_target = false
+                        for ti in 0..stmts.rules.len() {
+                            let tr = stmts.rules[ti].stmt
+                            if tr.id == target_id {
+                                saw_target = true
+                                if is_relaxable_ask_rule(tr) {
+                                    target_valid = true
+                                } else {
+                                    target_valid = false
+                                    break
+                                }
+                            }
+                        }
+                        if !saw_target || target_valid {
+                            str_vec_push_unique(mut relaxed_target_ids, target_id)
+                            has_allow = true
+                            allow_active = true
+                        }
+                    }
+                } else {
+                    has_allow = true
+                    allow_active = true
+                }
+                if allow_active && r.notify {
+                    notify_hit = true
+                    if notify_rule_id == "" {
+                        notify_rule_id = r.id.clone()
+                        let bc = (r.clauses.because ?? "").trim()
+                        notify_reason = if bc != "" { bc } else { r.id.clone() }
+                    }
+                }
+            }
+        }
+    }
+
+    // ALWAYS evaluate ALL matching binding `require`s when no `forbid` matched (even if `ask` matched!).
+    let missing_reqs: Vec<str> = []
+    if !has_forbid {
+        for i in 0..stmts.reqs.len() {
+            let srq = stmts.reqs[i]
+            let rq = srq.stmt
+            if rq.is_trial { continue }
+            if rq.clauses.expires is .Some(exp) {
+                if is_date_expired(exp, opts.now_iso) { continue }
+            }
+            let pat_str = match rq.action {
+                .Some(ap) => ap.pattern.clone()
+                .None => "*"
+            }
+            if skip_wildcard_rules && pat_str == "*" { continue }
+            if rq.action is .Some(ap) {
+                if !matches_action_pattern(ap, ctx.canonical.name, ctx.canonical.target) { continue }
+            }
+            if rq.clauses.when_expr is .Some(we) {
+                if !eval_expr(we, ctx) { continue }
+            }
+            if rq.clauses.unless_expr is .Some(ue) {
+                if eval_expr(ue, ctx) { continue }
+            }
+            matched.push(MatchedRuleSummary {
+                rule_id: rq.id.clone(),
+                scope: srq.scope.clone(),
+                effect: "require",
+                action_pattern: pat_str,
+                because: (rq.clauses.because.clone()) ?? "",
+                sticky: false,
+            })
+            if !eval_requirement(rq.requirement, opts.attestations) {
+                missing_reqs.push(req_label(rq.requirement))
+            }
+        }
+    }
+
+    // Filter matching asks against valid `allow ... relaxes "<ask-rule-id>"`.
+    let relaxed_ask_ids: Vec<str> = []
+    let unrelaxed_asks: Vec<RuleStmt> = []
+    for i in 0..matched_asks.len() {
+        let ar = matched_asks[i].stmt
+        let can_relax = is_relaxable_ask_rule(ar) && str_vec_contains(relaxed_target_ids.view_of(), ar.id)
+        if can_relax {
+            str_vec_push_unique(mut relaxed_ask_ids, ar.id)
+        } else {
+            unrelaxed_asks.push(ar.clone())
+        }
+    }
+
+    let eff: DecisionEffect = .Allow
+    let allow_exec = true
+    let lease_eligible = false
+    let posture: Posture = .Logged
+    let cp_file_edit = is_control_plane_target(ctx.canonical)
+    let cp_action = is_control_plane_action(ctx.canonical.name) || cp_file_edit
+
+    if has_forbid {
+        eff = .Forbid
+        allow_exec = false
+        lease_eligible = false
+        posture = .Enforce
+    } else if missing_reqs.len() > 0 {
+        eff = .RequireFailed
+        allow_exec = false
+        lease_eligible = false
+        posture = .Enforce
+    } else if opts.ratchet_state is .Ask {
+        eff = .Ask
+        allow_exec = false
+        lease_eligible = false
+        posture = .Ask
+    } else if unrelaxed_asks.len() > 0 {
+        eff = .Ask
+        allow_exec = false
+        let all_elig = !cp_action
+        for i in 0..unrelaxed_asks.len() {
+            if !is_lease_eligible_ask_rule(unrelaxed_asks[i]) {
+                all_elig = false
+                break
+            }
+        }
+        lease_eligible = all_elig
+        posture = .Ask
+    } else if cp_file_edit {
+        eff = .Ask
+        allow_exec = false
+        lease_eligible = false
+        posture = .Ask
+        matched.push(MatchedRuleSummary {
+            rule_id: "control-plane-file",
+            scope: "engine",
+            effect: "ask",
+            action_pattern: ctx.canonical.name.clone(),
+            because: "Human approval required before modifying binding control-plane files (pact.checks.json, *.policy, packs/).",
+            sticky: true,
+        })
+    } else if has_allow || (skip_autonomy_fallback && !ctx.canonical.has_opaque_exec) {
+        eff = .Allow
+        allow_exec = true
+        lease_eligible = false
+        posture = if opts.ratchet_state is .Watch { .Watch } else { .Logged }
+    } else if ctx.canonical.has_opaque_exec {
+        eff = .Ask
+        allow_exec = false
+        lease_eligible = false
+        posture = .Ask
+    } else {
+        match autonomy {
+            .DeepPair => {
+                eff = .Ask
+                allow_exec = false
+                lease_eligible = !cp_action
+                posture = .Ask
+            }
+            .CheckIn => {
+                if ctx.canonical.reversible {
+                    eff = .Allow
+                    allow_exec = true
+                    lease_eligible = false
+                    posture = if opts.ratchet_state is .Watch { .Watch } else { .Logged }
+                } else {
+                    eff = .Ask
+                    allow_exec = false
+                    lease_eligible = !cp_action
+                    posture = .Ask
+                }
+            }
+        }
+    }
+
+    let trials = eval_trials(stmts, ctx, opts, skip_wildcard_rules)
+
+    let lease_reserved = false
+    let lease_id = ""
+    if allow_lease_check && (eff is .Ask) && lease_eligible {
+        if try_match_single_segment_lease(ctx.canonical, eff_tier, opts) is .Some(lid) {
+            eff = .Allow
+            allow_exec = true
+            lease_reserved = true
+            lease_id = lid
+            posture = if opts.ratchet_state is .Watch { .Watch } else { .Logged }
+        }
+    }
+
+    let final_relaxed: Vec<str> = if eff is .Allow { relaxed_ask_ids } else { [] }
+    let final_notify = (eff is .Allow) && notify_hit
+    let final_notify_reason = if final_notify { notify_reason } else { "" }
+    let final_notify_rule_id = if final_notify { notify_rule_id } else { "" }
+
+    EvaluationDecision {
+        policy_commit: compiled.policy_commit.clone(),
+        effect: eff,
+        allow_execution: allow_exec,
+        lease_eligible,
+        lease_reserved,
+        lease_id,
+        posture,
+        effective_stage: eff_stage,
+        effective_tier: eff_tier,
+        matched_rules: matched,
+        relaxed_ask_ids: final_relaxed,
+        missing_requirements: missing_reqs,
+        trials,
+        segment_count: 1,
+        lint_error_code: "",
+        notify: final_notify,
+        notify_reason: final_notify_reason,
+        notify_rule_id: final_notify_rule_id,
+    }
+}
+
+priv fn push_matched_unique(mut dst: Vec<MatchedRuleSummary>, move mr: MatchedRuleSummary) {
+    for k in 0..dst.len() {
+        if dst[k].rule_id == mr.rule_id && dst[k].scope == mr.scope && dst[k].effect == mr.effect {
+            return
+        }
+    }
+    dst.push(move mr)
+}
+
+priv fn eval_compound_shell(
+    compiled: CompiledPolicy,
+    canonical: CanonicalAction,
+    segs: [DecomposedSegment],
+    opts: EvalOptions,
+) -> EvaluationDecision {
+    let agg_rev = true
+    let agg_se: SideEffects = .Read
+    let any_opaque = canonical.has_opaque_exec
+    let chain = resolve_scope_chain(compiled, canonical.scope)
+    let stmts = collect_scope_statements(chain.ordered.view_of())
+    let max_stage = stage_max(compute_floor_stage(stmts, opts), canonical.stage)
+    for i in 0..canonical.target_stages.len() {
+        max_stage = stage_max(max_stage, canonical.target_stages[i])
+    }
+    for i in 0..segs.len() {
+        if !segs[i].action.reversible { agg_rev = false }
+        agg_se = worse_side_effect(agg_se, segs[i].action.side_effects)
+        if segs[i].action.has_opaque_exec { any_opaque = true }
+        max_stage = stage_max(max_stage, segs[i].action.stage)
+        for j in 0..segs[i].action.target_stages.len() {
+            max_stage = stage_max(max_stage, segs[i].action.target_stages[j])
+        }
+    }
+
+    let parent_action = CanonicalAction {
+        name: canonical.name.clone(),
+        ns: canonical.ns.clone(),
+        scope: ScopeRef { scope: canonical.scope.scope.clone(), extra_scopes: canonical.scope.extra_scopes.clone() },
+        actor: canonical.actor.clone(),
+        target: canonical.target.clone(),
+        target_stages: canonical.target_stages.clone(),
+        stage: max_stage,
+        reversible: if any_opaque { false } else { agg_rev },
+        side_effects: if any_opaque { worse_side_effect(agg_se, .Unknown) } else { agg_se },
+        normalized: canonical.normalized,
+        has_opaque_exec: any_opaque,
+    }
+    // Steps 4-6 only on parent action (no lease check inside compound folding).
+    let parent_dec = eval_single_action(compiled, parent_action, opts, true, true, .Some(max_stage), false)
+
+    let folded_eff: DecisionEffect = .Allow
+    let folded_allow = true
+    let folded_elig = true
+    let folded_posture: Posture = .Logged
+    let eff_tier = parent_dec.effective_tier
+    let all_matched: Vec<MatchedRuleSummary> = []
+    let all_relaxed: Vec<str> = []
+    let all_missing: Vec<str> = []
+    let all_trials: Vec<TrialVerdict> = []
+    let notify_hit = parent_dec.notify
+    let notify_reason = parent_dec.notify_reason.clone()
+    let notify_rule_id = parent_dec.notify_rule_id.clone()
+
+    for mr in move parent_dec.matched_rules { push_matched_unique(mut all_matched, move mr) }
+    for ra in parent_dec.relaxed_ask_ids { str_vec_push_unique(mut all_relaxed, ra) }
+    for mq in parent_dec.missing_requirements { str_vec_push_unique(mut all_missing, mq) }
+    for tr in move parent_dec.trials { all_trials.push(move tr) }
+
+    if !(parent_dec.effect is .Allow) {
+        let nr = decision_effect_rank(parent_dec.effect)
+        let cr = decision_effect_rank(folded_eff)
+        if nr > cr {
+            folded_eff = parent_dec.effect
+            folded_allow = parent_dec.allow_execution
+            folded_elig = parent_dec.lease_eligible
+            folded_posture = parent_dec.posture
+        } else if nr == cr {
+            folded_posture = posture_join(folded_posture, parent_dec.posture)
+            if !parent_dec.allow_execution { folded_allow = false }
+            if !parent_dec.lease_eligible { folded_elig = false }
+        }
+    }
+
+    // Fold every segment decision through the monotone lattice (NO per-segment lease reservation!).
+    for i in 0..segs.len() {
+        let sd = eval_single_action(compiled, segs[i].action, opts, false, false, .Some(max_stage), false)
+        for mr in move sd.matched_rules { push_matched_unique(mut all_matched, move mr) }
+        for ra in sd.relaxed_ask_ids { str_vec_push_unique(mut all_relaxed, ra) }
+        for mq in sd.missing_requirements { str_vec_push_unique(mut all_missing, mq) }
+        for tr in move sd.trials { all_trials.push(move tr) }
+        if sd.notify {
+            notify_hit = true
+            if notify_rule_id == "" {
+                notify_rule_id = sd.notify_rule_id.clone()
+                notify_reason = sd.notify_reason.clone()
+            }
+        }
+        let nr = decision_effect_rank(sd.effect)
+        let cr = decision_effect_rank(folded_eff)
+        if nr > cr {
+            folded_eff = sd.effect
+            folded_allow = sd.allow_execution
+            folded_elig = sd.lease_eligible
+            folded_posture = sd.posture
+        } else if nr == cr {
+            folded_posture = posture_join(folded_posture, sd.posture)
+            if !sd.allow_execution { folded_allow = false }
+            if !sd.lease_eligible { folded_elig = false }
+        }
+    }
+
+    // Opaque execution prevents auto-allow.
+    if any_opaque && (folded_eff is .Allow) {
+        folded_eff = .Ask
+        folded_allow = false
+        folded_elig = false
+        folded_posture = .Ask
+    }
+
+    // Multi-segment leases are DISABLED in Pact v1. Only single-segment eligible `ask` may check leases.
+    let lease_reserved = false
+    let lease_id = ""
+    let final_elig = if folded_eff is .Ask {
+        if any_opaque || segs.len() > 1 { false } else { folded_elig }
+    } else {
+        false
+    }
+    if segs.len() == 1 && (folded_eff is .Ask) && final_elig {
+        if try_match_single_segment_lease(segs[0].action, eff_tier, opts) is .Some(lid) {
+            folded_eff = .Allow
+            folded_allow = true
+            lease_reserved = true
+            lease_id = lid
+            folded_posture = if opts.ratchet_state is .Watch { .Watch } else { .Logged }
+        }
+    }
+
+    let final_compound_relaxed: Vec<str> = if folded_eff is .Allow { all_relaxed } else { [] }
+    let final_compound_notify = (folded_eff is .Allow) && notify_hit
+    let final_compound_notify_reason = if final_compound_notify { notify_reason } else { "" }
+    let final_compound_notify_rule_id = if final_compound_notify { notify_rule_id } else { "" }
+
+    EvaluationDecision {
+        policy_commit: compiled.policy_commit.clone(),
+        effect: folded_eff,
+        allow_execution: folded_allow,
+        lease_eligible: final_elig,
+        lease_reserved,
+        lease_id,
+        posture: folded_posture,
+        effective_stage: max_stage,
+        effective_tier: eff_tier,
+        matched_rules: all_matched,
+        relaxed_ask_ids: final_compound_relaxed,
+        missing_requirements: all_missing,
+        trials: all_trials,
+        segment_count: segs.len(),
+        lint_error_code: "",
+        notify: final_compound_notify,
+        notify_reason: final_compound_notify_reason,
+        notify_rule_id: final_compound_notify_rule_id,
+    }
+}
+
+pub fn evaluate_action(
+    compiled: CompiledPolicy,
+    canonical: CanonicalAction,
+    opts: EvalOptions,
+) -> EvaluationDecision {
+    if opts.enforce_load_lint {
+        let lr = lint_compiled_with_opts(compiled, LintOptions {
+            now_iso: opts.now_iso.clone(),
+            pinned_scopes: opts.pinned_scopes.clone(),
+        })
+        if !lr.ok {
+            return policy_invalid_decision(compiled)
+        }
+    }
+    if canonical.name == "shell.exec" {
+        let nctx = NormCtx { cwd: opts.cwd.clone(), repo_root: opts.repo_root.clone() }
+        let segs = decompose_shell_command(canonical, nctx)
+        if segs.len() > 0 {
+            return eval_compound_shell(compiled, canonical, segs.view_of(), opts)
+        }
+    }
+    eval_single_action(compiled, canonical, opts, false, false, .None, true)
+}
+

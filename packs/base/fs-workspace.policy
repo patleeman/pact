@@ -1,0 +1,32 @@
+scope "pack:base:fs-workspace" {
+  autonomy check-in
+    from pack:base
+
+  forbid fs.delete
+    when target.realpath matches "*/docs/*"
+    because "Keep repository documentation intact unless explicitly waived."
+    from pack:base
+
+  allow fs.read
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Reading workspace files outside secrets is safe."
+    from pack:base
+
+  allow fs.write
+    when target.realpath within repo.root
+      and not (target.realpath within repo.secrets_dir)
+    because "Edits inside the workspace outside secrets are reversible."
+    from pack:base
+
+  ask fs.write
+    when not (target.realpath within repo.root)
+      or target.realpath within repo.secrets_dir
+    because "Review writes outside the repository root or inside the secrets directory."
+    from pack:base
+
+  ask fs.delete
+    when not (target.realpath matches "*/docs/*")
+    because "Confirm file deletions before execution."
+    from pack:base
+}

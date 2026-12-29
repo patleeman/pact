@@ -1,0 +1,117 @@
+{
+  "cwd": "/tmp/pact-orchestrator",
+  "repoRoot": "/tmp/pact-orchestrator",
+  "cases": [
+    {
+      "name": "allows clean Pitchfork human-triggered fork with verbatim user ref",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Add agent normalizer",
+        "goal": "Normalize agent.fork payloads across harnesses and add shadow handoff pack.",
+        "role": "supervisor",
+        "prompt": "Inspect src/normalizers.ts and packs/roles/ first. Add an advisory/shadow-first orchestrator-handoff role pack with zero forbids and fixture tests. Keep edits disjoint from src/cli.ts. Verify typecheck, build, test, pack check, and pack tests pass.",
+        "trigger": "human",
+        "triggerEntryIds": ["ent_example_01"],
+        "wiki_paths": ["/domains/doctrine.md"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged" }
+    },
+    {
+      "name": "allows clean handoff with inline backticks, file paths, and URLs",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "description": "Update normalizers",
+        "subagent_type": "worker",
+        "prompt": "Edit `/workspace/pact/src/normalizers.ts` and check https://example.com/thread/1 for context. Keep advisory/shadow posture first and avoid hard-blocking.",
+        "trigger": "human",
+        "context_refs": ["ledger:ent_example_01", "page:pg_example_01"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged" }
+    },
+    {
+      "name": "allows automation-triggered fork without user ref",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Nightly pack audit",
+        "prompt": "Run pack checks and report any lapsed shadow rules or lint errors.",
+        "trigger": "automation",
+        "context_refs": ["file:packs/catalog.yaml"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged" }
+    },
+    {
+      "name": "shadows human-triggered fork missing verbatim user ref",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Harden secret scanner",
+        "prompt": "Update the secret scanner in src/linter.ts based on what the user asked for.",
+        "trigger": "human",
+        "context_refs": ["page:pg_example_01"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged", "trialVerdictCount": 1 }
+    },
+    {
+      "name": "shadows delegation prompt exceeding 250 words",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Verbose spec handoff",
+        "prompt": "Implement this exact spec carefully without skipping any detail.",
+        "trigger": "human",
+        "context_refs": ["ledger:ent_example_01"],
+        "prompt_words": 265
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged", "trialVerdictCount": 1 }
+    },
+    {
+      "name": "shadows delegation prompt with fenced code block",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Inline snippet handoff",
+        "prompt": "Paste this exact helper into src/normalizers.ts:\n```ts\nexport function helper() { return true; }\n```",
+        "trigger": "human",
+        "context_refs": ["ledger:ent_example_01"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged", "trialVerdictCount": 1 }
+    },
+    {
+      "name": "shadows delegation prompt with inline regex",
+      "action": "agent.fork",
+      "scope": "pack:role:orchestrator-handoff",
+      "raw": {
+        "title": "Inline regex handoff",
+        "prompt": "Add the pattern /\\b(drop|truncate)\\b/i to src/linter.ts and test edge cases.",
+        "trigger": "human",
+        "context_refs": ["ledger:ent_example_01"]
+      },
+      "expect": { "effect": "allow", "allowExecution": true, "posture": "logged", "trialVerdictCount": 1 }
+    },
+    {
+      "name": "sets check-in autonomy and emits handoff.style pref in chat",
+      "kind": "context",
+      "scope": "pack:role:orchestrator-handoff",
+      "surface": "chat",
+      "expect": {
+        "autonomy": "check-in",
+        "facts": { "role.profile": "orchestrator-handoff" },
+        "prefs": ["handoff.style"]
+      }
+    },
+    {
+      "name": "emits handoff.style pref for agent.fork actionHint in background",
+      "kind": "context",
+      "scope": "pack:role:orchestrator-handoff",
+      "surface": "background",
+      "actionHint": "agent.fork",
+      "expect": {
+        "autonomy": "check-in",
+        "prefs": ["handoff.style"]
+      }
+    }
+  ]
+}

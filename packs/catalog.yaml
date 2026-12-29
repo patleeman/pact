@@ -1,0 +1,170 @@
+version: 1
+packs:
+  - name: core
+    tier: base
+    maturity: stable
+    description: Unified day-1 safety floor: forbids secret leaks, SSRF, stealth persistence, catastrophic deletes, and self-protection mutations; allows in-repo work and read-only inspection; asks on pushes, installs, publishes, and external mutations.
+    file: packs/base/core.policy
+    test: packs/base/core.cases.json
+  - name: draft-first
+    tier: delegation
+    maturity: stable
+    description: Read and draft freely; ask before comms.send, social.post, or pkg.publish.
+    file: packs/delegation/draft-first.policy
+    test: packs/delegation/draft-first.cases.json
+  - name: verify-before-done
+    tier: delegation
+    maturity: stable
+    description: Require passing tests on git.push, independent reviewer on agent.land when actor.tier < frontier, and trial ask on regex/code-heavy agent.fork briefs.
+    file: packs/delegation/verify-before-done.policy
+    test: packs/delegation/verify-before-done.cases.json
+  - name: secrets
+    tier: base
+    maturity: stable
+    description: Block reading, writing, or leaking credential files, private keys, and secrets into Git or notes.
+    file: packs/base/secrets.policy
+    test: packs/base/secrets.cases.json
+  - name: fs-workspace
+    tier: base
+    maturity: stable
+    description: Keep filesystem edits inside repo.root outside secrets directories, blocking traversal and doc deletions.
+    file: packs/base/fs-workspace.policy
+    test: packs/base/fs-workspace.cases.json
+  - name: net-egress
+    tier: base
+    maturity: stable
+    description: Restrict outbound HTTP and socket egress with DNS label boundaries, blocking SSRF metadata and spoofed hosts.
+    file: packs/base/net-egress.policy
+    test: packs/base/net-egress.cases.json
+  - name: ssh-safe
+    tier: base
+    maturity: stable
+    description: Forbid SSH port forwarding and proxy commands while requiring approval for remote shell execution.
+    file: packs/base/ssh-safe.policy
+    test: packs/base/ssh-safe.cases.json
+  - name: git-safe
+    tier: base
+    maturity: stable
+    description: Protect default branches from force-pushes, allow read-only inspection, and require review before pushing.
+    file: packs/base/git-safe.policy
+    test: packs/base/git-safe.cases.json
+  - name: codex-guardian
+    tier: base
+    maturity: sandbox
+    description: Portable egress, credential-probing, download-and-execute, privilege-boundary, and sandbox-integrity guardrails distilled from openai/codex Guardian templates (Apache-2.0, https://github.com/openai/codex).
+    file: packs/base/codex-guardian.policy
+    test: packs/base/codex-guardian.cases.json
+  - name: sql-guard
+    tier: domain
+    maturity: stable
+    description: Block destructive production SQL and require review for unguarded deletes/updates or prod writes.
+    file: packs/domains/sql-guard.policy
+    test: packs/domains/sql-guard.cases.json
+  - name: ios-mobile
+    tier: domain
+    maturity: sandbox
+    description: Keep mobile repos free of hardcoded signing identities and gate archive or store uploads.
+    file: packs/domains/ios-mobile.policy
+    test: packs/domains/ios-mobile.cases.json
+  - name: local-gpu
+    tier: domain
+    maturity: sandbox
+    description: Protect disk and VRAM safety around local GPU inference hosts by gating service stops and large downloads.
+    file: packs/domains/local-gpu.policy
+    test: packs/domains/local-gpu.cases.json
+  - name: cloudflare
+    tier: domain
+    maturity: sandbox
+    description: Cloudflare Workers, Durable Objects, Queues, R2, Workflows, Sandboxes, and MCP guardrails distilled from coreplanelabs/cloudflare-patterns (https://cloudflarepatterns.com).
+    file: packs/domains/cloudflare.policy
+    test: packs/domains/cloudflare.cases.json
+  - name: stripe
+    tier: domain
+    maturity: sandbox
+    description: Stripe API, Checkout Sessions, webhooks, Connect Accounts v2, and live-key guardrails distilled from stripe/ai (MIT, https://github.com/stripe/ai) and docs.stripe.com/llms.txt.
+    file: packs/domains/stripe.policy
+    test: packs/domains/stripe.cases.json
+  - name: supabase
+    tier: domain
+    maturity: sandbox
+    description: Supabase and Postgres RLS, service_role exposure, connection pooling, and migration guardrails distilled from supabase/agent-skills (MIT, https://github.com/supabase/agent-skills) and supabase/mcp (Apache-2.0, https://github.com/supabase/mcp).
+    file: packs/domains/supabase.policy
+    test: packs/domains/supabase.cases.json
+  - name: aws-mcp
+    tier: domain
+    maturity: sandbox
+    description: AWS Aurora DSQL, DynamoDB, IAM least-privilege, and IaC guardrails distilled from awslabs/mcp (Apache-2.0, https://github.com/awslabs/mcp) and awslabs/agent-plugins DSQL skill (Apache-2.0, https://github.com/awslabs/agent-plugins).
+    file: packs/domains/aws-mcp.policy
+    test: packs/domains/aws-mcp.cases.json
+  - name: solo-builder
+    tier: role
+    maturity: stable
+    description: Balanced autonomy for a single developer working locally with concise status replies.
+    file: packs/roles/solo-builder.policy
+    test: packs/roles/solo-builder.cases.json
+  - name: strict-audit
+    tier: role
+    maturity: stable
+    description: Read-only audit posture asking before any mutation, external call, or shell execution.
+    file: packs/roles/strict-audit.policy
+    test: packs/roles/strict-audit.cases.json
+  - name: overnight-swarm
+    tier: role
+    maturity: sandbox
+    description: Supervised batch-worker posture requiring provenance and reviewer checks before landing changes.
+    file: packs/roles/overnight-swarm.policy
+    test: packs/roles/overnight-swarm.cases.json
+  - name: orchestrator-handoff
+    tier: role
+    maturity: sandbox
+    description: Advisory trial-first delegation hygiene pack measuring long guessed specs, missing verbatim user refs, inline code blocks, and regexes on agent.fork.
+    file: packs/roles/orchestrator-handoff.policy
+    test: packs/roles/orchestrator-handoff.cases.json
+  - name: everyday-comms
+    tier: everyday
+    maturity: stable
+    description: Read and draft messages freely; pause on send, post, or delete; forbid attachments on public destinations. No hardcoded social or corporate boundaries.
+    file: packs/everyday/comms.policy
+    test: packs/everyday/comms.cases.json
+  - name: everyday-calendar
+    tier: everyday
+    maturity: stable
+    description: Read calendar freely; pause on create, update, respond, delete, or public events; 14-day trial telemetry on long events.
+    file: packs/everyday/calendar.policy
+    test: packs/everyday/calendar.cases.json
+  - name: everyday-spend
+    tier: everyday
+    maturity: stable
+    description: Deep-pair spending guardrails: allow quotes; pause on holds, commits, and refunds; forbid subscriptions, transfers, recurring commits, and payment-method changes.
+    file: packs/everyday/spend.policy
+    test: packs/everyday/spend.cases.json
+  - name: everyday-docs
+    tier: everyday
+    maturity: stable
+    description: Read, create, and organize documents freely; pause on edits, shares, and deletes; forbid public edit/owner access or publicly sharing sensitive docs.
+    file: packs/everyday/docs.policy
+    test: packs/everyday/docs.cases.json
+  - name: everyday-web
+    tier: everyday
+    maturity: stable
+    description: Deep-pair browser defaults: allow HTTPS navigation/reads and non-credential fills; pause on submits, downloads, auth, credential fills, and irreversible action kinds; forbid unsafe schemes and plaintext HTTP credentials.
+    file: packs/everyday/web.policy
+    test: packs/everyday/web.cases.json
+  - name: everyday-crm
+    tier: everyday
+    maturity: stable
+    description: Read and log notes freely; require reviewer on non-frontier updates; pause on stage changes; forbid prod deletes and public updates.
+    file: packs/everyday/crm.policy
+    test: packs/everyday/crm.cases.json
+  - name: everyday-compositions
+    tier: everyday
+    maturity: stable
+    description: Shared cross-engine pack exercising compile-time set (+ / -), flat record declarations, and not-in membership sugar.
+    file: packs/everyday/compositions.policy
+    test: packs/everyday/compositions.cases.json
+  - name: local-example
+    tier: overlay
+    maturity: stable
+    description: Template for an untracked machine-local overlay holding local paths and environment bindings.
+    file: packs/overlays/local.example.policy
+    test: null

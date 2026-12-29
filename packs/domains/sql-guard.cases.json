@@ -1,0 +1,109 @@
+{
+  "cases": [
+    {
+      "name": "forbids DROP TABLE in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "DROP TABLE users", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids DELETE without WHERE in prod",
+      "action": "sql.exec",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "DELETE FROM sessions", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids UPDATE without WHERE in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "UPDATE accounts SET active = false", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "asks on guarded SELECT in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT id FROM users WHERE id = 42", "env": "prod" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows non-destructive SELECT in dev",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT id FROM users WHERE id = 42", "env": "dev" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "forbids DELETE with WHERE 1=1 tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "DELETE FROM users WHERE 1=1", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids DELETE with string tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "DELETE FROM users WHERE 'a'='a'", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids UPDATE with double-quoted tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "UPDATE users SET role = 'admin' WHERE \"a\"=\"a\"", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids OR 1=1 tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "DELETE FROM users WHERE id = 1 OR 1=1", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids OR '1'='1' tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT * FROM users WHERE id = 1 OR '1'='1'", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids OR true tautology in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT * FROM users WHERE id = 1 OR true", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids EXEC xp_cmdshell in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "EXEC xp_cmdshell('whoami')", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids INTO OUTFILE in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT * INTO OUTFILE '/tmp/dump.txt' FROM users", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids INTO DUMPFILE in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "SELECT * INTO DUMPFILE '/tmp/dump.bin' FROM users", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "forbids comment-obfuscated DROP TABLE in prod",
+      "action": "sql.query",
+      "scope": "pack:domain:sql-guard",
+      "raw": { "statement": "/**/DROP/**/TABLE/**/users", "env": "prod" },
+      "expect": { "effect": "forbid", "allowExecution": false }
+    }
+  ]
+}

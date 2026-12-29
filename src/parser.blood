@@ -1,0 +1,803 @@
+namespace blood_pact
+
+priv struct ParserState {
+    tokens: Vec<Token>
+    source: str
+    file: str
+    pos: u64
+}
+
+priv fn is_clause_kw(s: str) -> bool {
+    s == "when" || s == "unless" || s == "because" || s == "from" ||
+    s == "expires" || s == "until" || s == "relaxes" || s == "notify"
+}
+
+priv fn is_stmt_kw(s: str) -> bool {
+    s == "inherit" || s == "autonomy" || s == "stage_floor" || s == "forbid" ||
+    s == "ask" || s == "allow" || s == "trial" || s == "sticky" || s == "require" ||
+    s == "fact" || s == "pref" || s == "set" || s == "record"
+}
+
+priv fn is_boundary_ident(s: str) -> bool {
+    is_clause_kw(s) || is_stmt_kw(s) || s == "scope" || s == "for"
+}
+
+priv fn is_uri_punct(s: str) -> bool {
+    s == ":" || s == "/" || s == "?" || s == "&" || s == "%" || s == "+" ||
+    s == "@" || s == "." || s == "=" || s == "~" || s == "*" || s == "-"
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+pub fn validate_calendar_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let ys = slice_owned(s, 0, 4)
+    let ms = slice_owned(s, 5, 7)
+    let ds = slice_owned(s, 8, 10)
+    let .Some(y) = parse_u64_strict(ys) else { return false }
+    let .Some(m) = parse_u64_strict(ms) else { return false }
+    let .Some(d) = parse_u64_strict(ds) else { return false }
+    if m < 1 || m > 12 || d < 1 { return false }
+    let dim: u64 = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+    d <= dim
+}
+
+priv fn p_peek_at(p: ParserState, off: u64) -> view Token {
+    let idx = p.pos + off
+    let last = p.tokens.len() - 1
+    let clamped = if idx > last { last } else { idx }
+    p.tokens[clamped]
+}
+
+priv fn p_peek_owned(p: ParserState) -> Token {
+    let last = p.tokens.len() - 1
+    let clamped = if p.pos > last { last } else { p.pos }
+    p.tokens[clamped].clone()
+}
+
+priv fn p_peek_at_owned(p: ParserState, off: u64) -> Token {
+    let idx = p.pos + off
+    let last = p.tokens.len() - 1
+    let clamped = if idx > last { last } else { idx }
+    p.tokens[clamped].clone()
+}
+
+priv fn p_peek(p: ParserState) -> view Token {
+    p_peek_at(p, 0)
+}
+
+priv fn p_next(mut p: ParserState) -> Token {
+    let t = p.tokens[p.pos].clone()
+    if !(t.kind is .Eof) {
+        p.pos += 1
+    }
+    t
+}
+
+priv fn p_prev_end(p: ParserState) -> i64 {
+    if p.pos == 0 { return -1 }
+    p.tokens[p.pos - 1].end.to_i64()
+}
+
+priv fn p_adjacent(p: ParserState, t: Token) -> bool {
+    t.start.to_i64() == p_prev_end(p)
+}
+
+priv fn p_at_eof(p: ParserState) -> bool {
+    p_peek(p).kind is .Eof
+}
+
+priv fn p_at_punct(p: ParserState, txt: str) -> bool {
+    let t = p_peek(p)
+    (t.kind is .Punct) && t.text == txt
+}
+
+priv fn p_at_ident(p: ParserState, txt: str) -> bool {
+    let t = p_peek(p)
+    (t.kind is .Ident) && t.text == txt
+}
+
+priv fn p_eat_punct(mut p: ParserState, txt: str) -> bool {
+    if p_at_punct(p, txt) {
+        let _ = p_next(mut p)
+        return true
+    }
+    false
+}
+
+priv fn p_describe(t: Token) -> str {
+    if t.kind is .Eof { return "end of file" }
+    if t.kind is .Str { return "string ${t.text}" }
+    "'${t.text}'"
+}
+
+priv fn p_fail(p: ParserState, t: Token, msg: str) -> PolicyParseError {
+    PolicyParseError { file: p.file.clone(), line: t.line, col: t.col, message: msg.clone() }
+}
+
+priv fn p_expect_punct(mut p: ParserState, txt: str) -> Token fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if !((t.kind is .Punct) && t.text == txt) {
+        fail p_fail(p, t, "expected '$txt' but found ${p_describe(t)}")
+    }
+    p_next(mut p)
+}
+
+priv fn p_expect_ident(mut p: ParserState) -> Token fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if !(t.kind is .Ident) {
+        fail p_fail(p, t, "expected an identifier but found ${p_describe(t)}")
+    }
+    p_next(mut p)
+}
+
+priv fn p_expect_str(mut p: ParserState) -> str fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if !(t.kind is .Str) {
+        fail p_fail(p, t, "expected a string but found ${p_describe(t)}")
+    }
+    let val = t.str_val.clone()
+    let _ = p_next(mut p)
+    val
+}
+
+priv fn p_span_of(t: Token) -> SourceSpan {
+    span_new(t.file.clone(), t.line, t.col)
+}
+
+priv fn p_read_uri_run(mut p: ParserState) -> str fails { PolicyParseError } {
+    let first = p_peek_owned(p)
+    let first_ok = (first.kind is .Ident) || (first.kind is .Num) || ((first.kind is .Punct) && is_uri_punct(first.text))
+    if !first_ok {
+        fail p_fail(p, first, "expected a source URI but found ${p_describe(first)}")
+    }
+    let start = first.start
+    let end = first.end
+    let _ = p_next(mut p)
+    while true {
+        let t = p_peek_owned(p)
+        if t.start != end { break }
+        let ok = (t.kind is .Ident) || (t.kind is .Num) || ((t.kind is .Punct) && is_uri_punct(t.text))
+        if !ok { break }
+        end = t.end
+        let _ = p_next(mut p)
+    }
+    slice_owned(p.source, start, end)
+}
+
+priv fn p_parse_path_parts(mut p: ParserState) -> Vec<str> fails { PolicyParseError } {
+    let first = p_expect_ident(mut p)?
+    let parts: Vec<str> = [first.text]
+    while true {
+        let dot = p_peek_owned(p)
+        if !((dot.kind is .Punct) && dot.text == "." && p_adjacent(p, dot)) { break }
+        let nx = p_peek_at_owned(p, 1)
+        if !((nx.kind is .Ident) && nx.start == dot.end) { break }
+        parts.push(nx.text.clone())
+        p.pos += 2
+    }
+    parts
+}
+
+priv fn p_parse_dotted_key(mut p: ParserState) -> str fails { PolicyParseError } {
+    let parts = p_parse_path_parts(mut p)?
+    std.text.join(parts, ".")
+}
+
+priv fn p_parse_action_arg_val(mut p: ParserState) -> Val fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if t.kind is .Str {
+        let _ = p_next(mut p)
+        return .Str(t.str_val.clone())
+    }
+    if t.kind is .Num {
+        let _ = p_next(mut p)
+        return .Num(t.num_val)
+    }
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            let _ = p_next(mut p)
+            return .Bool(t.text == "true")
+        }
+        if stage_from_str(t.text) is .Some(_) || tier_from_str(t.text) is .Some(_) {
+            let _ = p_next(mut p)
+            return .Str(t.text.clone())
+        }
+    }
+    if (t.kind is .Ident) || ((t.kind is .Punct) && t.text == "*") {
+        let start = t.start
+        let end = t.end
+        let _ = p_next(mut p)
+        while true {
+            let nx = p_peek_owned(p)
+            if nx.start != end { break }
+            let ok = (nx.kind is .Ident) || ((nx.kind is .Punct) && is_uri_punct(nx.text))
+            if !ok { break }
+            end = nx.end
+            let _ = p_next(mut p)
+        }
+        return .Str(slice_owned(p.source, start, end))
+    }
+    fail p_fail(p, t, "expected an argument value but found ${p_describe(t)}")
+}
+
+priv fn p_parse_action_pattern(mut p: ParserState) -> ActionPattern fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    let pattern = ""
+    if (t.kind is .Punct) && t.text == "*" {
+        pattern = "*"
+        let _ = p_next(mut p)
+    } else if t.kind is .Ident {
+        pattern = p_next(mut p).text
+    } else {
+        fail p_fail(p, t, "expected an action pattern but found ${p_describe(t)}")
+    }
+    while true {
+        let dot = p_peek_owned(p)
+        if !((dot.kind is .Punct) && dot.text == "." && p_adjacent(p, dot)) { break }
+        let nx = p_peek_at(p, 1).clone()
+        let is_star = (nx.kind is .Punct) && nx.text == "*"
+        if !(((nx.kind is .Ident) || is_star) && nx.start == dot.end) { break }
+        pattern.push(".")
+        pattern.push(if is_star { "*" } else { nx.text })
+        p.pos += 2
+    }
+    let args: Vec<ActionArgMatch> = []
+    if p_at_punct(p, "(") {
+        let _ = p_next(mut p)
+        if !p_at_punct(p, ")") {
+            while true {
+                let name_tok = p_expect_ident(mut p)?
+                let _ = p_expect_punct(mut p, ":")?
+                let v = p_parse_action_arg_val(mut p)?
+                args.push(ActionArgMatch { name: name_tok.text, value: v })
+                if !p_eat_punct(mut p, ",") { break }
+            }
+        }
+        let _ = p_expect_punct(mut p, ")")?
+    }
+    ActionPattern { pattern, args }
+}
+
+priv fn p_parse_source_list(mut p: ParserState) -> Vec<str> fails { PolicyParseError } {
+    let out: Vec<str> = []
+    while true {
+        let t = p_peek_owned(p)
+        if t.kind is .Eof { break }
+        if t.kind is .Str {
+            out.push(t.str_val.clone())
+            let _ = p_next(mut p)
+        } else {
+            out.push(p_read_uri_run(mut p)?)
+        }
+        if p_eat_punct(mut p, ",") { continue }
+        let nx = p_peek_owned(p)
+        if nx.kind is .Eof { break }
+        if (nx.kind is .Ident) && is_boundary_ident(nx.text) { break }
+        if (nx.kind is .Punct) && (nx.text == "}" || nx.text == ")" || nx.text == "]") { break }
+        if (nx.kind is .Ident) || (nx.kind is .Str) || (nx.kind is .Num) { continue }
+        break
+    }
+    out
+}
+
+priv fn p_parse_until(mut p: ParserState) -> UntilClause fails { PolicyParseError } {
+    let paren = false
+    if p_at_punct(p, "(") {
+        let _ = p_next(mut p)
+        paren = true
+    }
+    let t = p_peek_owned(p)
+    let result: UntilClause = if t.kind is .Date {
+        let _ = p_next(mut p)
+        if !validate_calendar_date(t.text) {
+            fail p_fail(p, t, "invalid date '${t.text}' (expected a real YYYY-MM-DD date)")
+        }
+        .Date(t.text.clone())
+    } else if t.kind is .Num {
+        let _ = p_next(mut p)
+        let u = p_peek_owned(p)
+        if !(u.kind is .Ident) {
+            fail p_fail(p, u, "invalid until unit ${p_describe(u)} (expected d or h)")
+        }
+        let unit: UntilUnit = match u.text {
+            "d" => .Days
+            "h" => .Hours
+            "uses" | "clean_uses" => fail p_fail(p, u, "until unit '${u.text}' was removed in Pact v1 (use dates or d/h durations)")
+            _ => fail p_fail(p, u, "invalid until unit ${p_describe(u)} (expected d or h)")
+        }
+        let _ = p_next(mut p)
+        .Duration { amount: t.num_val, unit }
+    } else {
+        fail p_fail(p, t, "expected a date or duration after 'until' but found ${p_describe(t)}")
+    }
+    if paren { let _ = p_expect_punct(mut p, ")")? }
+    result
+}
+
+priv fn p_parse_clauses(mut p: ParserState, allow_until: bool, allow_relaxes: bool, allow_notify: bool) -> Clauses fails { PolicyParseError } {
+    let braces = false
+    if p_at_punct(p, "{") {
+        let _ = p_next(mut p)
+        braces = true
+    }
+    let clauses = clauses_empty()
+    let seen: Vec<str> = []
+    while true {
+        if braces {
+            if p_at_punct(p, "}") {
+                let _ = p_next(mut p)
+                break
+            }
+            if p_at_eof(p) {
+                fail p_fail(p, p_peek_owned(p), "unterminated clause block, expected '}'")
+            }
+        } else {
+            let t = p_peek(p)
+            if !((t.kind is .Ident) && (is_clause_kw(t.text) || t.text == "verify_with")) { break }
+        }
+        let t = p_peek_owned(p)
+        if t.text == "verify_with" {
+            fail p_fail(p, t, "'verify_with' was removed in Pact v1 (deferred to v2)")
+        }
+        if str_vec_contains(seen.view_of(), t.text) {
+            fail p_fail(p, t, "duplicate '${t.text}' clause")
+        }
+        seen.push(t.text.clone())
+        let _ = p_next(mut p)
+        match t.text {
+            "when" => clauses.when_expr = .Some(p_parse_expr(mut p)?)
+            "unless" => clauses.unless_expr = .Some(p_parse_expr(mut p)?)
+            "because" => {
+                let s = p_peek_owned(p)
+                if !(s.kind is .Str) { fail p_fail(p, s, "expected a string after 'because'") }
+                clauses.because = .Some(p_expect_str(mut p)?)
+            }
+            "from" => {
+                let list = p_parse_source_list(mut p)?
+                for item in move list {
+                    clauses.from.push(item)
+                }
+            }
+            "expires" => {
+                let d = p_peek_owned(p)
+                if !(d.kind is .Date) { fail p_fail(p, d, "expected a YYYY-MM-DD date after 'expires'") }
+                let _ = p_next(mut p)
+                if !validate_calendar_date(d.text) {
+                    fail p_fail(p, d, "invalid date '${d.text}' (expected a real YYYY-MM-DD date)")
+                }
+                clauses.expires = .Some(d.text.clone())
+            }
+            "until" => {
+                if !allow_until {
+                    fail p_fail(p, t, "clause 'until' is only valid on trial rules in Pact v1; active rules use 'expires'")
+                }
+                clauses.until = .Some(p_parse_until(mut p)?)
+            }
+            "relaxes" => {
+                if !allow_relaxes {
+                    fail p_fail(p, t, "clause 'relaxes' is only valid on binding 'allow' rules in Pact v1")
+                }
+                let rid = p_peek_owned(p)
+                if !(rid.kind is .Str) { fail p_fail(p, rid, "expected a quoted ask rule ID after 'relaxes'") }
+                clauses.relaxes = .Some(p_expect_str(mut p)?)
+            }
+            "notify" => {
+                if !allow_notify {
+                    fail p_fail(p, t, "modifier 'notify' is only valid on 'allow' rules")
+                }
+                clauses.notify = true
+            }
+            _ => fail p_fail(p, t, "unexpected clause '${t.text}'")
+        }
+    }
+    clauses
+}
+
+priv fn p_parse_requirement(mut p: ParserState) -> RequirementExpr fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if t.kind is .Ident {
+        if t.text == "provenance" {
+            let _ = p_next(mut p)
+            return .Provenance
+        }
+        if t.text == "reviewer" {
+            let _ = p_next(mut p)
+            return .Reviewer
+        }
+        if t.text == "replay_diff" {
+            let _ = p_next(mut p)
+            return .ReplayDiff
+        }
+        if t.text == "check" {
+            let _ = p_next(mut p)
+            let _ = p_expect_punct(mut p, "(")?
+            let name = p_expect_str(mut p)?
+            let args = p_parse_named_args_tail(mut p)?
+            return .Check { name, args }
+        }
+    }
+    fail p_fail(p, t, "expected check(...), provenance, reviewer, or replay_diff")
+}
+
+priv fn p_parse_set_str_list(mut p: ParserState, close: str) -> Vec<str> fails { PolicyParseError } {
+    let items: Vec<str> = []
+    if !p_at_punct(p, close) {
+        while true {
+            items.push(p_expect_str(mut p)?)
+            if !p_eat_punct(mut p, ",") { break }
+            if p_at_punct(p, close) { break }
+        }
+    }
+    let _ = p_expect_punct(mut p, close)?
+    items
+}
+
+priv fn p_parse_set_term(mut p: ParserState) -> SetTerm fails { PolicyParseError } {
+    if p_at_punct(p, "[") {
+        let _ = p_next(mut p)
+        return .Lit(p_parse_set_str_list(mut p, "]")?)
+    }
+    if p_at_punct(p, "{") {
+        let _ = p_next(mut p)
+        return .Lit(p_parse_set_str_list(mut p, "}")?)
+    }
+    let ref_name = p_parse_dotted_key(mut p)?
+    .Ref(ref_name)
+}
+
+priv fn p_skip_nested_block(mut p: ParserState) fails { PolicyParseError } {
+    let depth: u64 = 1
+    while depth > 0 {
+        if p_at_eof(p) {
+            fail p_fail(p, p_peek_owned(p), "unterminated nested record block, expected '}'")
+        }
+        if p_at_punct(p, "{") {
+            let _ = p_next(mut p)
+            depth += 1
+        } else if p_at_punct(p, "}") {
+            let _ = p_next(mut p)
+            depth -= 1
+        } else {
+            let _ = p_next(mut p)
+        }
+    }
+}
+
+priv fn p_parse_record_field_val(mut p: ParserState) -> RecordFieldVal fails { PolicyParseError } {
+    let t = p_peek_owned(p)
+    if p_at_punct(p, "{") {
+        let _ = p_next(mut p)
+        p_skip_nested_block(mut p)?
+        return .Nested
+    }
+    if t.kind is .Str {
+        let _ = p_next(mut p)
+        return .Scalar(.Str(t.str_val.clone()))
+    }
+    if t.kind is .Num {
+        let _ = p_next(mut p)
+        return .Scalar(.Num(t.num_val))
+    }
+    if p_at_punct(p, "[") {
+        let _ = p_next(mut p)
+        let items: Vec<Val> = []
+        if !p_at_punct(p, "]") {
+            while true {
+                if p_at_punct(p, "{") {
+                    let _ = p_next(mut p)
+                    p_skip_nested_block(mut p)?
+                    while !p_at_punct(p, "]") && !p_at_eof(p) {
+                        let _ = p_next(mut p)
+                    }
+                    let _ = p_expect_punct(mut p, "]")?
+                    return .Nested
+                }
+                if p_at_punct(p, "[") {
+                    fail p_fail(p, p_peek_owned(p), "record list fields must be flat (no nested lists)")
+                }
+                items.push(p_parse_literal(mut p)?)
+                if !p_eat_punct(mut p, ",") { break }
+                if p_at_punct(p, "]") { break }
+            }
+        }
+        let _ = p_expect_punct(mut p, "]")?
+        return .FlatList(items)
+    }
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            let _ = p_next(mut p)
+            return .Scalar(.Bool(t.text == "true"))
+        }
+        let parts = p_parse_path_parts(mut p)?
+        if parts.len() == 1 {
+            if stage_from_str(parts[0]) is .Some(_) || tier_from_str(parts[0]) is .Some(_) {
+                return .Scalar(.Str(parts[0].clone()))
+            }
+        }
+        return .SetRef(std.text.join(parts, "."))
+    }
+    fail p_fail(p, t, "expected a record field value but found ${p_describe(t)}")
+}
+
+priv fn p_parse_scope_body(mut p: ParserState, scope_name: str) -> Vec<ScopeStmt> fails { PolicyParseError } {
+    let stmts: Vec<ScopeStmt> = []
+    let rule_idx: u64 = 0
+    let req_idx: u64 = 0
+    while !p_at_punct(p, "}") {
+        if p_at_eof(p) {
+            fail p_fail(p, p_peek_owned(p), "unexpected end of file, expected '}'")
+        }
+        let t = p_peek_owned(p)
+        if !(t.kind is .Ident) {
+            fail p_fail(p, t, "expected a statement but found ${p_describe(t)}")
+        }
+        match t.text {
+            "inherit" => {
+                let kw = p_next(mut p)
+                let parents: Vec<str> = []
+                while true {
+                    parents.push(p_expect_str(mut p)?)
+                    if !p_eat_punct(mut p, ",") { break }
+                }
+                stmts.push(.Inherit(InheritStmt { parents, span: p_span_of(kw) }))
+            }
+            "autonomy" => {
+                let kw = p_next(mut p)
+                let paren = false
+                if p_at_punct(p, "(") {
+                    let _ = p_next(mut p)
+                    paren = true
+                }
+                let lv = p_expect_ident(mut p)?
+                let level: AutonomyLevel = match lv.text {
+                    "deep-pair" => .DeepPair
+                    "check-in" => .CheckIn
+                    "hands-off" => fail p_fail(p, lv, "autonomy level 'hands-off' was removed in Pact v1; use 'check-in' or 'deep-pair'")
+                    _ => fail p_fail(p, lv, "invalid autonomy level '${lv.text}' (expected deep-pair or check-in)")
+                }
+                if paren { let _ = p_expect_punct(mut p, ")")? }
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                stmts.push(.Autonomy(AutonomyStmt { level, clauses, span: p_span_of(kw) }))
+            }
+            "stage_floor" => {
+                let kw = p_next(mut p)
+                let st_tok = p_expect_ident(mut p)?
+                let .Some(stage) = stage_from_str(st_tok.text) else {
+                    fail p_fail(p, st_tok, "invalid stage '${st_tok.text}' (expected prototype, dev, staging, or prod)")
+                }
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                stmts.push(.StageFloor(StageFloorStmt { stage, clauses, span: p_span_of(kw) }))
+            }
+            "shadow" => {
+                fail p_fail(p, t, "keyword 'shadow' was removed in Pact v1; migrate explicitly to 'trial <effect>' (non-binding) or a binding rule")
+            }
+            "trial" => {
+                let kw = p_next(mut p)
+                let nxt = p_peek_owned(p)
+                if !(nxt.kind is .Ident) {
+                    fail p_fail(p, nxt, "expected forbid, ask, allow, or require after 'trial' but found ${p_describe(nxt)}")
+                }
+                match nxt.text {
+                    "forbid" | "ask" | "allow" => {
+                        let eff_tok = p_next(mut p)
+                        let eff: Effect = match eff_tok.text {
+                            "forbid" => .Forbid
+                            "ask" => .Ask
+                            _ => .Allow
+                        }
+                        let has_explicit_id = p_peek(p).kind is .Str
+                        let id = if has_explicit_id { p_expect_str(mut p)? } else { "$scope_name:rule:$rule_idx" }
+                        let action = p_parse_action_pattern(mut p)?
+                        let clauses = p_parse_clauses(mut p, true, true, eff is .Allow)?
+                        let relaxes = clauses.relaxes.clone()
+                        let notify = clauses.notify
+                        stmts.push(.Rule(RuleStmt { id, has_explicit_id, is_trial: true, is_sticky: false, effect: eff, action, relaxes, notify, clauses, span: p_span_of(kw) }))
+                        rule_idx += 1
+                    }
+                    "require" => {
+                        let _ = p_next(mut p)
+                        let has_explicit_id = p_peek(p).kind is .Str
+                        let id = if has_explicit_id { p_expect_str(mut p)? } else { "$scope_name:require:$req_idx" }
+                        let req = p_parse_requirement(mut p)?
+                        let action: Option<ActionPattern> = if p_at_ident(p, "for") {
+                            let _ = p_next(mut p)
+                            .Some(p_parse_action_pattern(mut p)?)
+                        } else {
+                            .None
+                        }
+                        let clauses = p_parse_clauses(mut p, true, false, false)?
+                        stmts.push(.Require(RequireStmt { id, has_explicit_id, is_trial: true, requirement: req, action, clauses, span: p_span_of(kw) }))
+                        req_idx += 1
+                    }
+                    _ => fail p_fail(p, nxt, "expected forbid, ask, allow, or require after 'trial' but found ${p_describe(nxt)}")
+                }
+            }
+            "sticky" => {
+                let kw = p_next(mut p)
+                let nxt = p_peek_owned(p)
+                if !(nxt.kind is .Ident) || nxt.text != "ask" {
+                    fail p_fail(p, nxt, "modifier 'sticky' is only valid on 'ask' rules (found ${p_describe(nxt)})")
+                }
+                let _ = p_next(mut p)
+                let has_explicit_id = p_peek(p).kind is .Str
+                let id = if has_explicit_id { p_expect_str(mut p)? } else { "$scope_name:rule:$rule_idx" }
+                let action = p_parse_action_pattern(mut p)?
+                let clauses = p_parse_clauses(mut p, false, true, false)?
+                let relaxes = clauses.relaxes.clone()
+                stmts.push(.Rule(RuleStmt { id, has_explicit_id, is_trial: false, is_sticky: true, effect: .Ask, action, relaxes, notify: false, clauses, span: p_span_of(kw) }))
+                rule_idx += 1
+            }
+            "forbid" | "ask" | "allow" => {
+                let kw = p_next(mut p)
+                let eff: Effect = match kw.text {
+                    "forbid" => .Forbid
+                    "ask" => .Ask
+                    _ => .Allow
+                }
+                let has_explicit_id = p_peek(p).kind is .Str
+                let id = if has_explicit_id { p_expect_str(mut p)? } else { "$scope_name:rule:$rule_idx" }
+                let action = p_parse_action_pattern(mut p)?
+                let clauses = p_parse_clauses(mut p, false, true, eff is .Allow)?
+                let relaxes = clauses.relaxes.clone()
+                let notify = clauses.notify
+                stmts.push(.Rule(RuleStmt { id, has_explicit_id, is_trial: false, is_sticky: false, effect: eff, action, relaxes, notify, clauses, span: p_span_of(kw) }))
+                rule_idx += 1
+            }
+            "require" => {
+                let kw = p_next(mut p)
+                let has_explicit_id = p_peek(p).kind is .Str
+                let id = if has_explicit_id { p_expect_str(mut p)? } else { "$scope_name:require:$req_idx" }
+                let req = p_parse_requirement(mut p)?
+                let action: Option<ActionPattern> = if p_at_ident(p, "for") {
+                    let _ = p_next(mut p)
+                    .Some(p_parse_action_pattern(mut p)?)
+                } else {
+                    .None
+                }
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                stmts.push(.Require(RequireStmt { id, has_explicit_id, is_trial: false, requirement: req, action, clauses, span: p_span_of(kw) }))
+                req_idx += 1
+            }
+            "fact" => {
+                let kw = p_next(mut p)
+                let id_opt: Option<str> = if p_peek(p).kind is .Str { .Some(p_expect_str(mut p)?) } else { .None }
+                let key = p_parse_dotted_key(mut p)?
+                let _ = p_expect_punct(mut p, "=")?
+                let value = p_parse_literal(mut p)?
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                let id = id_opt ?? "$scope_name:fact:$key"
+                stmts.push(.Fact(FactStmt {
+                    id, key, value,
+                    when_expr: clauses.when_expr,
+                    unless_expr: clauses.unless_expr,
+                    because: clauses.because,
+                    from: clauses.from,
+                    expires: clauses.expires,
+                    span: p_span_of(kw),
+                }))
+            }
+            "pref" => {
+                let kw = p_next(mut p)
+                let id_opt: Option<str> = if p_peek(p).kind is .Str { .Some(p_expect_str(mut p)?) } else { .None }
+                let key = p_parse_dotted_key(mut p)?
+                let _ = p_expect_punct(mut p, "=")?
+                let tv = p_peek_owned(p)
+                if !(tv.kind is .Str) {
+                    fail p_fail(p, tv, "pref value must be a string but found ${p_describe(tv)}")
+                }
+                let value = p_expect_str(mut p)?
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                let id = id_opt ?? "$scope_name:pref:$key"
+                stmts.push(.Pref(PrefStmt {
+                    id, key, value,
+                    when_expr: clauses.when_expr,
+                    unless_expr: clauses.unless_expr,
+                    because: clauses.because,
+                    from: clauses.from,
+                    expires: clauses.expires,
+                    span: p_span_of(kw),
+                }))
+            }
+            "set" => {
+                let kw = p_next(mut p)
+                let id_opt: Option<str> = if p_peek(p).kind is .Str { .Some(p_expect_str(mut p)?) } else { .None }
+                let name = p_parse_dotted_key(mut p)?
+                let _ = p_expect_punct(mut p, "=")?
+                let first = p_parse_set_term(mut p)?
+                let rest: Vec<SetTermOp> = []
+                while p_at_punct(p, "+") || p_at_punct(p, "-") {
+                    let op_tok = p_next(mut p)
+                    let op: SetOp = if op_tok.text == "+" { .Union } else { .Diff }
+                    let term = p_parse_set_term(mut p)?
+                    rest.push(SetTermOp { op, term, span: p_span_of(op_tok) })
+                }
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                if clauses.when_expr is .Some(_) {
+                    fail p_fail(p, kw, "'when' clause is not supported on compile-time 'set' declarations")
+                }
+                let id = id_opt ?? "$scope_name:set:$name"
+                stmts.push(.SetDecl(SetStmt {
+                    id, name, first, rest,
+                    because: clauses.because,
+                    from: clauses.from,
+                    expires: clauses.expires,
+                    span: p_span_of(kw),
+                }))
+            }
+            "record" => {
+                let kw = p_next(mut p)
+                let id_opt: Option<str> = if p_peek(p).kind is .Str { .Some(p_expect_str(mut p)?) } else { .None }
+                let name = p_parse_dotted_key(mut p)?
+                let _ = p_expect_punct(mut p, "{")?
+                let fields: Vec<RecordField> = []
+                while !p_at_punct(p, "}") {
+                    if p_at_eof(p) {
+                        fail p_fail(p, p_peek_owned(p), "unterminated record '$name', expected '}'")
+                    }
+                    let fk_tok = p_expect_ident(mut p)?
+                    let _ = if p_eat_punct(mut p, "=") {
+                        true
+                    } else if p_eat_punct(mut p, ":") {
+                        true
+                    } else {
+                        fail p_fail(p, p_peek_owned(p), "expected '=' or ':' after record field '${fk_tok.text}'")
+                    }
+                    let fv = p_parse_record_field_val(mut p)?
+                    fields.push(RecordField { name: fk_tok.text, value: fv, span: p_span_of(fk_tok) })
+                    let _ = p_eat_punct(mut p, ",")
+                }
+                let _ = p_expect_punct(mut p, "}")?
+                let clauses = p_parse_clauses(mut p, false, false, false)?
+                let id = id_opt ?? "$scope_name:record:$name"
+                stmts.push(.RecordDecl(RecordStmt {
+                    id, name, fields,
+                    because: clauses.because,
+                    from: clauses.from,
+                    expires: clauses.expires,
+                    span: p_span_of(kw),
+                }))
+            }
+            _ => fail p_fail(p, t, "unexpected token '${t.text}'")
+        }
+    }
+    stmts
+}
+
+pub fn parse_policy(source: str, file: str) -> PolicyDoc fails { PolicyParseError } {
+    let tokens = tokenize(source, file)?
+    let p = ParserState { tokens, source: source.clone(), file: file.clone(), pos: 0 }
+    let scopes: Vec<ScopeDecl> = []
+    while !p_at_eof(p) {
+        let start_tok = p_peek_owned(p)
+        if !p_at_ident(p, "scope") {
+            fail p_fail(p, start_tok, "expected 'scope' but found ${p_describe(start_tok)}")
+        }
+        let _ = p_next(mut p)
+        let name = p_expect_str(mut p)?
+        let _ = p_expect_punct(mut p, "{")?
+        let stmts = p_parse_scope_body(mut p, name)?
+        let _ = p_expect_punct(mut p, "}")?
+        scopes.push(ScopeDecl { name, stmts, file: file.clone(), span: p_span_of(start_tok) })
+    }
+    PolicyDoc { file: file.clone(), scopes }
+}
+
+pub fn parse_expression(source: str, file: str) -> Expr fails { PolicyParseError } {
+    let tokens = tokenize(source, file)?
+    let p = ParserState { tokens, source: source.clone(), file: file.clone(), pos: 0 }
+    let expr = p_parse_expr(mut p)?
+    if !p_at_eof(p) {
+        let t = p_peek_owned(p)
+        fail p_fail(p, t, "unexpected token ${p_describe(t)} after expression")
+    }
+    expr
+}

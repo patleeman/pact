@@ -1,0 +1,29 @@
+scope "pack:domain:local-gpu" {
+  autonomy check-in
+    from pack:domain
+
+  ask shell.exec
+    when target.cmd matches "*systemctl*stop*"
+      or target.cmd matches "*systemctl*restart*"
+      or target.cmd matches "*pkill*"
+      or target.cmd matches "*kill -9*"
+    because "Confirm stopping or restarting inference services to avoid interrupting active jobs."
+    from pack:domain
+
+  ask shell.exec
+    when target.cmd matches "*huggingface-cli download*"
+      or target.cmd matches "*hf download*"
+    because "Check free disk space before downloading large model weights."
+    from pack:domain
+
+  allow shell.exec
+    when target.cmd matches "nvidia-smi*"
+      or target.cmd matches "rocm-smi*"
+      or target.cmd matches "df -h*"
+    because "GPU and disk status checks are read-only."
+    from pack:domain
+
+  pref gpu.drain_before_stop = "Drain active inference routers before stopping GPU services for exclusive training or eval jobs."
+    when surface in ["chat", "cli", "editor"]
+    from pack:domain
+}
