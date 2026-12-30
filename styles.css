@@ -295,6 +295,7 @@ pre code {
 
 .hero-meta {
   margin: 0;
+  max-width: 56ch;
   font-size: 0.88rem;
   line-height: 1.55;
   color: var(--ink-faint);
@@ -385,11 +386,11 @@ pre code {
   background: var(--code-bg);
   border: 1px solid var(--code-border);
   border-radius: var(--radius);
-  font-size: 0.81rem;
+  font-size: 0.78rem;
   line-height: 1.58;
   color: var(--code-ink);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: break-word;
   overflow-x: auto;
 }
 
@@ -1235,6 +1236,11 @@ pre code {
 
   .hero-meta {
     font-size: 0.83rem;
+  }
+
+  .handoff-pre {
+    padding: 0.8rem 0.75rem;
+    font-size: 0.71rem;
   }
 
   .handoff-head {

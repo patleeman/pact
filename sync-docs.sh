@@ -12,7 +12,7 @@ cp "$REPO_ROOT/SKILL.md" "$SITE_DIR/SKILL.md"
 cp "$REPO_ROOT/llms.txt" "$SITE_DIR/llms.txt"
 
 for doc in \
-  why-blood-pact.md \
+  why-pact.md \
   quickstart.md \
   how-to-delegate.md \
   language-and-packs.md \
