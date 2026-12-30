@@ -648,6 +648,181 @@
       "scope": "pack:base:core",
       "raw": { "cmd": "pact promote --scope global --action git.push" },
       "expect": { "effect": "forbid", "allowExecution": false }
+    },
+    {
+      "name": "allows git mv inside repo",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "git mv src/old.ts src/new.ts" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "sticky ask on git mv targeting pact.checks.json",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "git mv evil.json pact.checks.json" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "sticky ask on env git mv targeting pact.checks.json",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "env git mv evil.json pact.checks.json" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows blood check",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "blood --db .blood-db check" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows blood test",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "blood --db .blood-db test" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows blood build in repo",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "blood --db .blood-db build -o blood-pact" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "sticky ask on blood build writing pact.checks.json",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "blood --db .blood-db build -o pact.checks.json" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows sh -n syntax check",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "sh -n install.sh" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on sh -n -c execution",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "sh -n -c \"echo hi\"" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows headless chrome dump-dom",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "google-chrome --headless --dump-dom http://127.0.0.1:8080" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows headless chrome screenshot",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "google-chrome --headless --screenshot=/tmp/p.png http://127.0.0.1:8080" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows gh repo view",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh repo view org/repo" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows gh pr view",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh pr view 12" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows gh issue list",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh issue list" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows gh status",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh status" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on gh repo delete",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh repo delete org/repo" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on gh release create",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh release create v1.0" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "asks on gh auth status --show-token",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "gh auth status --show-token" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows python3 --version",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "python3 --version" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows python3 -m pytest",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "python3 -m pytest" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on python3 -c",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "python3 -c \"import os; print(1)\"" },
+      "expect": { "effect": "ask", "allowExecution": false }
+    },
+    {
+      "name": "allows node --version",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "node --version" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows node --check",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "node --check app.js" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "allows node --test",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "node --test" },
+      "expect": { "effect": "allow", "allowExecution": true }
+    },
+    {
+      "name": "asks on node -e",
+      "action": "shell.exec",
+      "scope": "pack:base:core",
+      "raw": { "cmd": "node -e \"console.log(1)\"" },
+      "expect": { "effect": "ask", "allowExecution": false }
     }
   ]
 }

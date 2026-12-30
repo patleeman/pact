@@ -31,13 +31,36 @@ pub fn is_nested_interpreter_call(bin: str, argv: [str]) -> bool {
         return extract_shell_c_inner(bin, argv) is .Some(_)
     }
     if bin == "python" || bin == "python3" || bin == "python2" {
-        for i in 1..argv.len() {
-            if argv[i] == "-c" || argv[i].starts_with("-c") { return true }
+        let i: u64 = 1
+        while i < argv.len() {
+            let t = argv[i]
+            if t == "--" || t == "-m" { break }
+            if t == "-X" || t == "-W" || t == "--check-hash-based-pycs" {
+                i += 2
+                continue
+            }
+            if t == "-c" || t.starts_with("-c") { return true }
+            if t.starts_with("-") && !t.starts_with("--") && t.len() >= 2 {
+                for j in 1..t.len() {
+                    if t.byte(j) == 'c' { return true }
+                }
+                i += 1
+                continue
+            }
+            if !t.starts_with("-") { break }
+            i += 1
         }
     }
     if bin == "node" || bin == "deno" || bin == "bun" || bin == "perl" || bin == "ruby" || bin == "php" || bin == "lua" {
         for i in 1..argv.len() {
-            if argv[i] == "-e" || argv[i] == "--eval" || argv[i] == "-r" || argv[i] == "-p" { return true }
+            let t = argv[i]
+            if t == "--" { break }
+            if t == "-e" || t == "--eval" || t.starts_with("--eval=") ||
+               t == "-r" || t == "--require" || t.starts_with("--require=") ||
+               t == "-p" || t == "--print" || t.starts_with("--print=") ||
+               ((bin == "node" || bin == "deno" || bin == "bun") && (t == "--import" || t.starts_with("--import="))) {
+                return true
+            }
         }
     }
     if bin == "pwsh" || bin == "powershell" {
@@ -980,7 +1003,7 @@ pub fn unwrap_shell_wrappers(argv_in: [str]) -> UnwrappedCmd {
 
 priv fn is_subcommand_bin(bin: str) -> bool {
     bin == "pnpm" || bin == "npm" || bin == "yarn" || bin == "bun" || bin == "npx" || bin == "pnpx" ||
-    bin == "bunx" || bin == "cargo" || bin == "go" || bin == "rustup" || bin == "docker" || bin == "podman" ||
+    bin == "bunx" || bin == "cargo" || bin == "blood" || bin == "go" || bin == "rustup" || bin == "docker" || bin == "podman" ||
     bin == "kubectl" || bin == "helm" || bin == "systemctl" || bin == "journalctl" || bin == "launchctl" ||
     bin == "service" || bin == "gh" || bin == "git" || bin == "hg" || bin == "jj" || bin == "brew" ||
     bin == "apt" || bin == "apt-get" || bin == "pip" || bin == "pip3" || bin == "uv" || bin == "poetry" ||
@@ -1022,10 +1045,18 @@ pub fn extract_shell_subcommand(bin: str, argv: [str]) -> str {
         if t == "--" { break }
         let takes_arg = if bin == "git" {
             t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--exec-path" || t == "--config-env"
+        } else if bin == "blood" {
+            t == "--db" || t == "-o" || t == "--output" || t == "--manifest-path" || t == "--target" || t == "--features"
+        } else if bin == "gh" {
+            t == "-R" || t == "--repo" || t == "-H" || t == "--hostname"
         } else {
             t == "-C" || t == "--dir" || t == "--filter" || t == "-F" || t == "--prefix" || t == "--manifest-path" || t == "--config"
         }
         if bin == "git" && ((t.starts_with("-C") && t.len() > 2) || (t.starts_with("-c") && t.len() > 2)) {
+            i += 1
+            continue
+        }
+        if bin == "gh" && ((t.starts_with("-R") && t.len() > 2) || (t.starts_with("-H") && t.len() > 2)) {
             i += 1
             continue
         }

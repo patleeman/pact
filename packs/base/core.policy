@@ -340,6 +340,10 @@ scope "pack:base:core" {
     because "Local commits are reversible; --no-verify is caught by the shell gate above."
     from pack:base
 
+  allow git.mv
+    because "Moving files inside the repo is reversible; control-plane and secret targets remain gated by fs.move."
+    from pack:base
+
   allow git.branch
     because "Listing and creating branches is reversible."
     from pack:base
@@ -363,8 +367,16 @@ scope "pack:base:core" {
     when (target.bin in ["cd", "ls", "ll", "la", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "egrep", "fgrep", "find", "which", "echo", "stat", "file", "diff", "basename", "dirname", "realpath", "readlink", "true", "false", "pytest", "vitest", "jest", "tsc", "eslint", "mypy"]
       or (target.bin in ["pnpm", "npm", "yarn", "bun"] and target.subcommand in ["test", "typecheck", "check", "lint", "build"])
       or (target.bin in ["pnpm", "npm", "yarn", "bun"] and target.subcommand == "run"
-        and (target.cmd matches "* run test*" or target.cmd matches "* run typecheck*" or target.cmd matches "* run lint*" or target.cmd matches "* run build*"))
-      or (target.bin == "cargo" and target.subcommand in ["test", "check", "clippy"]))
+        and (target.cmd matches "* run test*" or target.cmd matches "* run typecheck*" or target.cmd matches "* run check*" or target.cmd matches "* run lint*" or target.cmd matches "* run build*"))
+      or (target.bin == "cargo" and target.subcommand in ["test", "check", "clippy", "build", "doc", "metadata"])
+      or (target.bin == "blood" and target.subcommand in ["check", "test", "build", "fmt", "doc", "verify", "version"])
+      or (target.bin == "blood" and target.cmd matches "* --version*")
+      or (target.bin == "gh" and target.subcommand in ["status", "auth", "repo", "pr", "issue", "run", "release", "workflow"])
+      or (target.bin in ["sh", "bash", "dash", "zsh"] and (target.cmd matches "* -n *" or target.cmd matches "* --noexec *"))
+      or (target.bin in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] and target.cmd matches "*--headless*")
+      or (target.bin in ["python", "python3", "python2"] and (target.cmd matches "* -m *" or target.cmd matches "* --version*" or target.cmd matches "* -V*"))
+      or (target.bin == "node" and (target.cmd matches "* --check*" or target.cmd matches "* -c *" or target.cmd matches "* --test*" or target.cmd matches "* --version*" or target.cmd matches "* -v*"))
+      or (target.bin in ["pnpm", "npm", "yarn", "bun", "cargo", "go", "vitest", "tsc", "git"] and target.cmd matches "* --version*"))
       and reversible == true
     because "Read-only inspection and standard test/type/lint runs are safe to execute without review."
     from pack:base
@@ -410,6 +422,8 @@ scope "pack:base:core" {
 
   ask "core-ask-publish-merge" shell.exec
     when target.cmd matches "*gh pr merge*"
+      or target.cmd matches "*gh repo delete*"
+      or target.cmd matches "*gh release create*"
       or target.cmd matches "*npm publish*"
       or target.cmd matches "*pnpm publish*"
       or target.cmd matches "*yarn publish*"

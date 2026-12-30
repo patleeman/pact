@@ -396,3 +396,103 @@ scope "repo:my-app" {
         assert j.contains("\"loadedScopes\"")
     }
 }
+
+test "worktree repo-scope auto-detection resolves common git dir and origin fallback" {
+    // Pure URL / common-dir / config parsing helpers.
+    assert repo_scope_name_from_common_dir("/workspace/blood-pact/.git") == "repo:blood-pact"
+    assert repo_scope_name_from_common_dir("/workspace/blood-pact/.git/") == "repo:blood-pact"
+    assert repo_scope_name_from_common_dir("/workspace/blood-pact.git") == "repo:blood-pact"
+    assert repo_name_from_remote_url("git@github.com:example-org/pact.git") == "pact"
+    assert repo_name_from_remote_url("https://github.com/example-org/pact.git") == "pact"
+    assert repo_name_from_remote_url("https://github.com/example-org/pact/") == "pact"
+    assert repo_name_from_remote_url("ssh://git@github.com:22/org/my-repo.git") == "my-repo"
+    assert repo_name_from_remote_url("file:///srv/repos/demo.git") == "demo"
+
+    let cfg_txt = r#"
+[core]
+    bare = false
+[remote "upstream"]
+    url = git@github.com:other/upstream.git
+[remote "origin"]
+    # comment
+    url = git@github.com:example-org/pact.git
+[branch "main"]
+    url = https://wrong.example/nope.git
+"#
+    assert parse_git_origin_url(cfg_txt) == .Some("git@github.com:example-org/pact.git")
+    assert parse_git_origin_url("[core]\n\tbare = false\n") is .None
+
+    let pol_both = r#"
+scope "global" {
+  autonomy check-in
+    from human:test
+}
+scope "repo:blood-pact" {
+  inherit "global"
+}
+scope "repo:pact" {
+  inherit "global"
+}
+"#
+    let pol_origin_only = r#"
+scope "global" {
+  autonomy check-in
+    from human:test
+}
+scope "repo:pact" {
+  inherit "global"
+}
+"#
+    let pol_global_only = r#"
+scope "global" {
+  autonomy check-in
+    from human:test
+}
+"#
+    let comp_both = compile_policies([parse_policy(pol_both, "both.policy")?])
+    let comp_origin = compile_policies([parse_policy(pol_origin_only, "origin.policy")?])
+    let comp_global = compile_policies([parse_policy(pol_global_only, "global.policy")?])
+
+    provide { std.sys.MemFs } {
+        // 1. Linked worktree with commondir + origin config.
+        let main_git = "/workspace/blood-pact/.git"
+        let wt_meta = "$main_git/worktrees/wt_01TEST"
+        let wt_dir = "/home/user/.local/share/worktrees/wt_01TEST"
+        let wt_sub = "$wt_dir/src/nested"
+        std.sys.Fs.make_dir_all(wt_meta)?
+        std.sys.Fs.make_dir_all(wt_sub)?
+        std.sys.Fs.write("$main_git/config", std.bytes.of_str(cfg_txt))?
+        std.sys.Fs.write("$wt_meta/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("$wt_dir/.git", std.bytes.of_str("gitdir: $wt_meta\n"))?
+
+        let cands = resolve_repo_scope_candidates(wt_sub)
+        assert cands.len() == 2
+        assert cands[0] == "repo:blood-pact"
+        assert cands[1] == "repo:pact"
+        assert select_hook_scope_from_candidates(.None, comp_both, cands.view_of()) == "repo:blood-pact"
+        assert select_hook_scope_from_candidates(.None, comp_origin, cands.view_of()) == "repo:pact"
+        assert select_hook_scope_from_candidates(.None, comp_global, cands.view_of()) == "global"
+        assert select_hook_scope_from_candidates(.Some("global"), comp_both, cands.view_of()) == "global"
+
+        // 2. Linked worktree without commondir file (infer from /worktrees/ path) and relative gitdir.
+        let rel_main = "/ws/demo-app/.git"
+        let rel_wt_meta = "$rel_main/worktrees/wt_02TEST"
+        let rel_wt = "/ws/worktrees/wt_02TEST"
+        std.sys.Fs.make_dir_all(rel_wt_meta)?
+        std.sys.Fs.make_dir_all(rel_wt)?
+        std.sys.Fs.write("$rel_wt/.git", std.bytes.of_str("gitdir: ../../demo-app/.git/worktrees/wt_02TEST\n"))?
+        let rel_cands = resolve_repo_scope_candidates(rel_wt)
+        assert rel_cands.len() == 1
+        assert rel_cands[0] == "repo:demo-app"
+
+        // 3. init --status reports the resolved origin fallback scope inside the worktree.
+        std.sys.Fs.make_dir_all("/wtst/.config/pact")?
+        std.sys.Fs.write("/wtst/.config/pact/scopes.policy", std.bytes.of_str(pol_origin_only))?
+        std.sys.Fs.make_dir_all("/wtst/.claude")?
+        let opts = make_init_opts("/wtst", "/wtst/.config/pact", "/wtst/.local/state/pact/blood-store", wt_dir, .CheckIn)
+        opts.status_only = true
+        let rep = run_init(opts)
+        assert rep.detected_repo_scope == "repo:pact"
+        assert rep.repo_scope_loaded
+    }
+}

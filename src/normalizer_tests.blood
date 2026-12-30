@@ -806,3 +806,126 @@ test "round 3 fuzzer parity fixes and safety gaps" {
     assert r3vl.ok
     assert !has_diag_code(r3vl, "unknown_action_verb")
 }
+
+priv fn norm_test_shell_cmd(cmd: str, nctx: NormCtx) -> CanonicalAction {
+    let b = ObjBuilder.new()
+    b.set_str("cmd", cmd)
+    normalize_action(
+        RawActionInput {
+            action: "shell.exec",
+            scope: ScopeRef { scope: "global", extra_scopes: [] },
+            raw: b.build(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        nctx,
+    )
+}
+
+test "normalizes git mv and routine local dev tools without weakening interpreter or gh floors" {
+    let nctx = NormCtx { cwd: "/repo", repo_root: "/repo" }
+
+    // 1. Direct git.mv is reversible write.
+    let gmv_direct = normalize_action(
+        RawActionInput {
+            action: "git.mv",
+            scope: ScopeRef { scope: "global", extra_scopes: [] },
+            raw: val_obj_empty(),
+            target: val_obj_empty(),
+            reversible: .None,
+            side_effects: .None,
+            actor: .None,
+            target_stages: [],
+        },
+        nctx,
+    )
+    assert gmv_direct.reversible
+    assert gmv_direct.side_effects is .Write
+
+    // 2. Shell `git mv` and `env git mv` decompose into git.mv + fs.move segments.
+    let gmv_segs = decompose_shell_command(norm_test_shell_cmd("git mv src/a.txt pact.checks.json", nctx), nctx)
+    assert gmv_segs.len() == 3
+    assert gmv_segs[0].action.name == "git.mv"
+    assert gmv_segs[0].action.reversible
+    assert gmv_segs[1].action.name == "fs.move"
+    assert gmv_segs[2].action.name == "fs.move"
+    assert is_control_plane_target(gmv_segs[2].action)
+
+    let env_gmv = norm_test_shell_cmd("env git mv src/a.txt pact.checks.json", nctx)
+    assert env_gmv.name == "shell.exec"
+    let env_gmv_segs = decompose_shell_command(env_gmv, nctx)
+    assert env_gmv_segs.len() == 3
+    assert env_gmv_segs[0].action.name == "git.mv"
+    assert is_control_plane_target(env_gmv_segs[2].action)
+
+    // 3. Routine safe dev tools classify cleanly (reversible, non-unknown).
+    let safe_cmds: [str] = [
+        "blood --db .blood-db check",
+        "blood --db .blood-db test",
+        "blood --db .blood-db build -o blood-pact",
+        "blood --version",
+        "sh -n install.sh",
+        "bash -n scripts/check.sh",
+        "google-chrome --headless --dump-dom http://127.0.0.1:8080",
+        "google-chrome --headless --screenshot=/tmp/page.png http://127.0.0.1:8080",
+        "gh status",
+        "gh auth status",
+        "gh repo view org/repo",
+        "gh pr view 42 --json title",
+        "gh issue list --state open",
+        "python3 --version",
+        "python3 -m pytest -q",
+        "python3 -m py_compile scripts/foo.py",
+        "node --version",
+        "node --check src/app.js",
+        "node --test",
+    ]
+    for ci in 0..safe_cmds.len() {
+        let segs = decompose_shell_command(norm_test_shell_cmd(safe_cmds[ci], nctx), nctx)
+        assert segs.len() == 1
+        assert segs[0].action.reversible
+        assert !(segs[0].action.side_effects is .Unknown)
+        assert !segs[0].action.has_opaque_exec
+    }
+
+    // 4. blood build -o targeting a control-plane file emits synthetic fs.write.
+    let blood_cp_segs = decompose_shell_command(norm_test_shell_cmd("blood --db .blood-db build -o pact.checks.json", nctx), nctx)
+    assert blood_cp_segs.len() == 2
+    assert blood_cp_segs[1].action.name == "fs.write"
+    assert is_control_plane_target(blood_cp_segs[1].action)
+
+    // 5. Subcommand extraction skips blood --db and gh -R.
+    let blood_segs = decompose_shell_command(norm_test_shell_cmd("blood --db .blood-db check", nctx), nctx)
+    assert blood_segs[0].subcommand == "check"
+    let gh_segs = decompose_shell_command(norm_test_shell_cmd("gh -R org/repo pr view 12", nctx), nctx)
+    assert gh_segs[0].subcommand == "pr"
+
+    // 6. Unsafe interpreter, shell, chrome, and gh calls stay non-reversible / unknown.
+    let unsafe_cmds: [str] = [
+        "sh -c 'rm -rf /'",
+        "sh -n -c 'rm -rf /'",
+        "sh <<< 'rm -rf /'",
+        "python3 -c 'import os; print(1)'",
+        "python3 -uc 'import os'",
+        "python3 -m pip install requests",
+        "python3 scripts/unknown.py",
+        "node -e 'console.log(1)'",
+        "node --eval='process.exit(1)'",
+        "node --import=./evil.mjs app.js",
+        "node scripts/unknown.mjs",
+        "google-chrome --headless --load-extension=/tmp/ext",
+        "gh repo delete org/repo",
+        "gh release create v1.0",
+        "gh pr merge 12",
+        "gh auth status --show-token",
+    ]
+    for ui in 0..unsafe_cmds.len() {
+        let segs = decompose_shell_command(norm_test_shell_cmd(unsafe_cmds[ui], nctx), nctx)
+        assert segs.len() >= 1
+        assert !segs[0].action.reversible
+        assert segs[0].action.side_effects is .Unknown
+    }
+}

@@ -562,12 +562,297 @@ priv fn extract_xargs_cmd(argv: [str]) -> Vec<str> {
     out
 }
 
+priv fn is_shell_syntax_check(bin: str, argv: [str], raw_seg: str) -> bool {
+    if bin != "sh" && bin != "bash" && bin != "zsh" && bin != "dash" { return false }
+    if has_shell_herestring(raw_seg, bin) { return false }
+    if has_unquoted_cmd_substitution(raw_seg) { return false }
+    if extract_shell_c_inner(bin, argv) is .Some(_) { return false }
+    let has_noexec = false
+    let has_file = false
+    let after_dd = false
+    for i in 1..argv.len() {
+        let t = argv[i]
+        if !after_dd && t == "--" {
+            after_dd = true
+            continue
+        }
+        if !after_dd && (t == "-n" || t == "--noexec") {
+            has_noexec = true
+            continue
+        }
+        if !after_dd && (t == "-c" || t == "--command" || t == "-i" || t == "-s") {
+            return false
+        }
+        if !after_dd && t.starts_with("-") && t.len() > 1 {
+            // Allow only benign syntax-check flags alongside -n.
+            if t == "-u" || t == "-e" || t == "-x" || t == "-v" { continue }
+            return false
+        }
+        if t == "-" || t == "" { return false }
+        has_file = true
+    }
+    has_noexec && has_file
+}
+
+priv fn is_safe_python_cmd(argv: [str], raw_seg: str) -> bool {
+    if has_unquoted_cmd_substitution(raw_seg) { return false }
+    if argv.len() == 2 && (argv[1] == "--version" || argv[1] == "-V") {
+        return true
+    }
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "--" { return false }
+        if t == "-c" || t.starts_with("-c") { return false }
+        if t == "-X" || t == "-W" || t == "--check-hash-based-pycs" {
+            i += 2
+            continue
+        }
+        if t == "-m" {
+            if i + 1 >= n { return false }
+            let m = argv[i + 1]
+            return m == "pytest" || m == "unittest" || m == "mypy" || m == "ruff" ||
+                m == "flake8" || m == "py_compile" || m == "compileall" || m == "json.tool"
+        }
+        if t == "-u" || t == "-B" || t == "-E" || t == "-s" || t == "-S" ||
+           t == "-I" || t == "-q" || t == "-v" || t == "-O" || t == "-OO" {
+            i += 1
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn is_safe_node_cmd(argv: [str], raw_seg: str) -> bool {
+    if has_unquoted_cmd_substitution(raw_seg) { return false }
+    if argv.len() == 2 && (argv[1] == "--version" || argv[1] == "-v") {
+        return true
+    }
+    let has_check = false
+    let has_test = false
+    let has_file = false
+    let after_dd = false
+    for i in 1..argv.len() {
+        let t = argv[i]
+        if !after_dd && t == "--" {
+            after_dd = true
+            continue
+        }
+        if !after_dd && (
+            t == "-e" || t == "--eval" || t.starts_with("--eval=") ||
+            t == "-r" || t == "--require" || t.starts_with("--require=") ||
+            t == "-p" || t == "--print" || t.starts_with("--print=") ||
+            t == "--import" || t.starts_with("--import=")
+        ) {
+            return false
+        }
+        if !after_dd && (t == "--check" || t == "-c") {
+            has_check = true
+            continue
+        }
+        if !after_dd && t == "--test" {
+            has_test = true
+            continue
+        }
+        if !after_dd && t.starts_with("-") && t.len() > 1 {
+            if t == "--test-reporter" || t == "--test-name-pattern" || t == "--no-warnings" ||
+               t.starts_with("--test-") || t.starts_with("--experimental-") {
+                continue
+            }
+            return false
+        }
+        if t == "-" || t == "" { return false }
+        has_file = true
+    }
+    (has_check && has_file) || has_test
+}
+
+priv fn is_headless_chrome_bin(bin: str) -> bool {
+    bin == "google-chrome" || bin == "google-chrome-stable" || bin == "chromium" || bin == "chromium-browser"
+}
+
+priv fn is_headless_chrome_cmd(bin: str, argv: [str], raw_seg: str) -> (bool, bool) {
+    if !is_headless_chrome_bin(bin) { return (false, false) }
+    if has_unquoted_cmd_substitution(raw_seg) { return (false, false) }
+    let has_headless = false
+    let writes_file = false
+    for i in 1..argv.len() {
+        let t = argv[i]
+        if t == "--headless" || t.starts_with("--headless=") {
+            has_headless = true
+        }
+        if t.starts_with("--screenshot") || t.starts_with("--print-to-pdf") {
+            writes_file = true
+        }
+        if t.starts_with("--load-extension") {
+            return (false, false)
+        }
+    }
+    (has_headless, writes_file)
+}
+
+priv fn is_readonly_gh_cmd(argv: [str]) -> bool {
+    let v1 = ""
+    let v2 = ""
+    let show_token = false
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "--" { break }
+        if t == "--show-token" || (v1 == "auth" && t == "-t") {
+            show_token = true
+            i += 1
+            continue
+        }
+        if t == "-R" || t == "--repo" || t == "-H" || t == "--hostname" ||
+           t == "--json" || t == "-q" || t == "--jq" || t == "-t" || t == "--template" ||
+           t == "-L" || t == "--limit" || t == "-S" || t == "--search" || t == "-l" || t == "--label" ||
+           t == "-s" || t == "--state" || t == "-a" || t == "--assignee" || t == "-A" || t == "--author" {
+            i += 2
+            continue
+        }
+        if t.starts_with("-") {
+            i += 1
+            continue
+        }
+        if v1 == "" {
+            v1 = t.clone()
+        } else if v2 == "" {
+            v2 = t.clone()
+        }
+        i += 1
+    }
+    if show_token { return false }
+    if v1 == "status" { return true }
+    if v1 == "auth" && v2 == "status" { return true }
+    if v1 == "repo" && (v2 == "view" || v2 == "list") { return true }
+    if v1 == "pr" && (v2 == "view" || v2 == "list" || v2 == "status" || v2 == "diff" || v2 == "checks") { return true }
+    if v1 == "issue" && (v2 == "view" || v2 == "list" || v2 == "status") { return true }
+    if v1 == "run" && (v2 == "view" || v2 == "list") { return true }
+    if v1 == "release" && (v2 == "view" || v2 == "list") { return true }
+    if v1 == "workflow" && (v2 == "view" || v2 == "list") { return true }
+    false
+}
+
+priv fn parse_git_mv_paths(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let saw_mv = false
+    let after_dd = false
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if !saw_mv {
+            if t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--exec-path" || t == "--config-env" {
+                i += 2
+                continue
+            }
+            if t.starts_with("-") {
+                i += 1
+                continue
+            }
+            if t == "mv" { saw_mv = true }
+            i += 1
+            continue
+        }
+        if !after_dd && t == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if !after_dd && t.starts_with("-") && t.len() > 1 {
+            i += 1
+            continue
+        }
+        if t != "" { out.push(t.clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn extract_blood_output_paths(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    let n = argv.len()
+    while i < n {
+        let t = argv[i]
+        if t == "--" { break }
+        if (t == "-o" || t == "--output") && i + 1 < n {
+            let p = argv[i + 1].trim()
+            if p != "" { out.push(p) }
+            i += 2
+            continue
+        }
+        if t.starts_with("--output=") {
+            let p = slice_owned(t, 9, t.len()).trim()
+            if p != "" { out.push(p) }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn classify_shell_safety(bin: str, sub: str, argv: [str], raw_seg: str) -> ShellSafety {
+    if has_unsafe_redirect(raw_seg) {
+        return ShellSafety { reversible: false, side_effects: .Write }
+    }
+    if is_shell_syntax_check(bin, argv, raw_seg) {
+        return ShellSafety { reversible: true, side_effects: .Read }
+    }
     if is_destructive_bin(bin) {
         return ShellSafety { reversible: false, side_effects: .Unknown }
     }
-    if has_unsafe_redirect(raw_seg) {
-        return ShellSafety { reversible: false, side_effects: .Write }
+    if bin == "python" || bin == "python3" || bin == "python2" {
+        return if is_safe_python_cmd(argv, raw_seg) {
+            ShellSafety { reversible: true, side_effects: .Read }
+        } else {
+            ShellSafety { reversible: false, side_effects: .Unknown }
+        }
+    }
+    if bin == "node" {
+        return if is_safe_node_cmd(argv, raw_seg) {
+            ShellSafety { reversible: true, side_effects: .Read }
+        } else {
+            ShellSafety { reversible: false, side_effects: .Unknown }
+        }
+    }
+    if is_headless_chrome_bin(bin) {
+        let (ok, writes_file) = is_headless_chrome_cmd(bin, argv, raw_seg)
+        return if ok {
+            ShellSafety { reversible: true, side_effects: if writes_file { .Write } else { .Read } }
+        } else {
+            ShellSafety { reversible: false, side_effects: .Unknown }
+        }
+    }
+    if bin == "gh" {
+        return if is_readonly_gh_cmd(argv) {
+            ShellSafety { reversible: true, side_effects: .Read }
+        } else {
+            ShellSafety { reversible: false, side_effects: .Unknown }
+        }
+    }
+    if bin == "blood" {
+        if argv.len() == 2 && argv[1] == "--version" {
+            return ShellSafety { reversible: true, side_effects: .Read }
+        }
+        if sub == "check" || sub == "test" || sub == "fmt" || sub == "doc" || sub == "verify" || sub == "version" {
+            return ShellSafety { reversible: true, side_effects: .Read }
+        }
+        if sub == "build" {
+            return ShellSafety { reversible: true, side_effects: .Write }
+        }
+        return ShellSafety { reversible: false, side_effects: .Unknown }
+    }
+    if argv.len() == 2 && argv[1] == "--version" && (
+        bin == "pnpm" || bin == "npm" || bin == "yarn" || bin == "bun" ||
+        bin == "cargo" || bin == "go" || bin == "vitest" || bin == "tsc" || bin == "git"
+    ) {
+        return ShellSafety { reversible: true, side_effects: .Read }
     }
     if bin == "command" {
         let lookup = false
@@ -740,9 +1025,21 @@ priv fn classify_single_segment(
             let sub = slice_owned(gp.action_name, 4, gp.action_name.len())
             let opaque = has_unquoted_cmd_substitution(raw_seg) || gp.dangerous_config
             out.push(DecomposedSegment {
-                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub,
+                index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub.clone(),
                 action: make_seg_action(parent, gp.action_name, res.target, res.reversible ?? false, res.side_effects ?? .Write, opaque, []),
             })
+            if sub == "mv" {
+                let mv_paths = parse_git_mv_paths(eff.view_of())
+                for mpi in 0..mv_paths.len() {
+                    let fb = ObjBuilder.new()
+                    fb.set_str("path", mv_paths[mpi])
+                    let fres = norm_fs(fb.build(), "fs.move", seg_ctx)
+                    out.push(DecomposedSegment {
+                        index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub.clone(),
+                        action: make_seg_action(parent, "fs.move", fres.target, fres.reversible ?? true, fres.side_effects ?? .Write, opaque, []),
+                    })
+                }
+            }
             return cur_cwd.clone()
         }
     }
@@ -845,7 +1142,7 @@ priv fn classify_single_segment(
     b.set("env_keys", val_list_from_strs(merged_env.view_of()))
     if opaque { b.set_bool("has_opaque_exec", true) }
     out.push(DecomposedSegment {
-        index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub,
+        index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub.clone(),
         action: make_seg_action(parent, "shell.exec", b.build(), safety.reversible, safety.side_effects, opaque, seg_stages),
     })
 
@@ -861,8 +1158,23 @@ priv fn classify_single_segment(
         })
     }
 
-    // Emit synthetic fs.write segments for `tee <file>` and `sed -i <file>`.
-    if bin == "tee" {
+    // Emit synthetic fs.write segments for `tee <file>`, `sed -i <file>`, and protected `blood build -o <file>`.
+    if bin == "blood" && sub == "build" {
+        let bouts = extract_blood_output_paths(eff.view_of())
+        for bi in 0..bouts.len() {
+            let bp = bouts[bi]
+            let resolved_bp = canonicalize_path_pure(bp, cur_cwd)
+            if is_control_plane_file_path(bp) || is_control_plane_file_path(resolved_bp) || is_pact_self_protect_path(resolved_bp) {
+                let fb = ObjBuilder.new()
+                fb.set_str("path", bp)
+                let res = norm_fs(fb.build(), "fs.write", seg_ctx)
+                out.push(DecomposedSegment {
+                    index: seg_idx, raw: raw_seg.clone(), bin: bin.clone(), subcommand: sub.clone(),
+                    action: make_seg_action(parent, "fs.write", res.target, false, .Write, opaque, []),
+                })
+            }
+        }
+    } else if bin == "tee" {
         for ti in 1..eff.len() {
             let t = eff[ti]
             if t == "--" || (t.starts_with("-") && t.len() > 1) { continue }
@@ -1089,6 +1401,7 @@ priv fn try_promote_shell(input: RawActionInput, ctx: NormCtx) -> Option<Canonic
     }
     if bin == "git" {
         if parse_git_invocation(unwrapped.argv.view_of(), ctx) is .Some(gp) {
+            if gp.action_name == "git.mv" { return .None }
             let res = norm_git(gp.raw, gp.action_name, ctx)
             let eff_rev = if opaque { false } else { input.reversible ?? res.reversible ?? false }
             let eff_se: SideEffects = if opaque { .Unknown } else { input.side_effects ?? res.side_effects ?? .Write }

@@ -369,7 +369,7 @@ priv fn norm_git(raw: Val, action_name: str, ctx: NormCtx) -> NormRes {
     b.set("paths", val_list_from_strs(paths.view_of()))
     match action_name {
         "git.push" => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.External) }
-        "git.commit" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
+        "git.commit" | "git.mv" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Write) }
         "git.status" | "git.diff" | "git.log" => NormRes { target: b.build(), reversible: .Some(true), side_effects: .Some(.Read) }
         _ => NormRes { target: b.build(), reversible: .Some(false), side_effects: .Some(.Write) }
     }

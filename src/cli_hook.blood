@@ -112,11 +112,255 @@ priv fn order_policy_files(files: [str]) -> Vec<str> {
     out
 }
 
+pub struct GitWorktreeInfo {
+    pub toplevel: str
+    pub git_dir: str
+    pub common_dir: str
+    pub origin_url: str
+}
+
 pub fn repo_scope_name_from_root(repo_root: str) -> str {
     let clean = strip_trailing_slash(repo_root.trim())
     if clean == "" || clean == "/" { return "" }
     let base = path_basename(clean)
     if base == "" || base == "." || base == "/" { "" } else { "repo:$base" }
+}
+
+pub fn repo_scope_name_from_common_dir(common_dir: str) -> str {
+    let clean = strip_trailing_slash(common_dir.trim())
+    if clean == "" || clean == "/" { return "" }
+    let base = path_basename(clean)
+    if base == ".git" {
+        let parent = parent_dir_posix(clean)
+        return repo_scope_name_from_root(parent)
+    }
+    let name = if base.ends_with(".git") && base.len() > 4 {
+        slice_owned(base, 0, base.len() - 4)
+    } else {
+        base
+    }
+    if name == "" || name == "." || name == "/" || name == ".." { "" } else { "repo:$name" }
+}
+
+pub fn repo_name_from_remote_url(url_in: str) -> str {
+    let s = url_in.trim()
+    if s == "" { return "" }
+    while s.len() > 1 && s.ends_with("/") {
+        s = slice_owned(s, 0, s.len() - 1)
+    }
+    // Strip trailing `.git` suffix before extracting basename.
+    if s.ends_with(".git") && s.len() > 4 {
+        s = slice_owned(s, 0, s.len() - 4)
+    }
+    while s.len() > 1 && s.ends_with("/") {
+        s = slice_owned(s, 0, s.len() - 1)
+    }
+    let last_slash = rfind_byte(s, '/')
+    let last_colon = rfind_byte(s, ':')
+    let sep_opt: Option<u64> = match last_slash {
+        .Some(sl) => match last_colon {
+            .Some(cl) => if cl > sl { .Some(cl) } else { .Some(sl) }
+            .None => .Some(sl)
+        }
+        .None => last_colon
+    }
+    let name = match sep_opt {
+        .Some(idx) => slice_owned(s, idx + 1, s.len())
+        .None => s
+    }
+    let clean = name.trim()
+    if clean == "" || clean == "." || clean == ".." || clean == "/" { "" } else { clean }
+}
+
+pub fn parse_git_origin_url(config_text: str) -> Option<str> {
+    let in_origin = false
+    let lines = config_text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let low = to_lower_ascii(line)
+            in_origin = low == "[remote \"origin\"]"
+            continue
+        }
+        if !in_origin { continue }
+        if find_byte(line, '=', 0) is .Some(eq) {
+            let key = to_lower_ascii(slice_owned(line, 0, eq).trim())
+            if key == "url" {
+                let val = slice_owned(line, eq + 1, line.len()).trim()
+                if val != "" { return .Some(val) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn infer_common_dir_from_gitdir_path(git_dir: str) -> str {
+    let clean = strip_trailing_slash(git_dir)
+    if (try clean.find("/worktrees/")).ok() is .Some(idx) {
+        let prefix = slice_owned(clean, 0, idx)
+        if prefix != "" { return prefix }
+    }
+    clean
+}
+
+priv fn read_git_origin_from_dirs(common_dir: str, git_dir: str) -> str needs { std.sys.Fs } {
+    if common_dir != "" {
+        let cfg = std.path.join_in(.Posix, common_dir, "config")
+        let txt = try { std.sys.Fs.read_text(cfg)? } catch { _ => "" }
+        if txt != "" {
+            if parse_git_origin_url(txt) is .Some(u) { return u }
+        }
+    }
+    if git_dir != "" && git_dir != common_dir {
+        let cfg = std.path.join_in(.Posix, git_dir, "config")
+        let txt = try { std.sys.Fs.read_text(cfg)? } catch { _ => "" }
+        if txt != "" {
+            if parse_git_origin_url(txt) is .Some(u) { return u }
+        }
+    }
+    ""
+}
+
+priv fn parse_gitdir_file_text(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("gitdir:") {
+            let target = slice_owned(line, 7, line.len()).trim()
+            if target != "" { return .Some(target) }
+        }
+    }
+    .None
+}
+
+pub fn find_git_worktree_info_fs(start_dir: str) -> Option<GitWorktreeInfo> needs { std.sys.Fs } {
+    let cur = strip_trailing_slash(start_dir.trim())
+    if cur == "" { return .None }
+    let depth: u64 = 0
+    while depth < 64 {
+        let dot_git = std.path.join_in(.Posix, cur, ".git")
+        let st_opt: Option<std.sys.Stat> = match (try { std.sys.Fs.stat(dot_git)? }) {
+            .Ok(st) => .Some(st)
+            .Err(_) => .None
+        }
+        if st_opt is .Some(st) {
+            if st.kind is .Dir {
+                let origin_url = read_git_origin_from_dirs(dot_git, dot_git)
+                return .Some(GitWorktreeInfo {
+                    toplevel: cur.clone(),
+                    git_dir: dot_git.clone(),
+                    common_dir: dot_git,
+                    origin_url,
+                })
+            }
+            if st.kind is .File {
+                let txt = try { std.sys.Fs.read_text(dot_git)? } catch { _ => "" }
+                if txt != "" {
+                    if parse_gitdir_file_text(txt) is .Some(raw_gd) {
+                        let gd = canonicalize_path_pure(raw_gd, cur)
+                        let common_dir = ""
+                        let cd_file = std.path.join_in(.Posix, gd, "commondir")
+                        let cd_txt = try { std.sys.Fs.read_text(cd_file)? } catch { _ => "" }
+                        if cd_txt != "" {
+                            let cd_line = cd_txt.trim()
+                            if cd_line != "" {
+                                common_dir = canonicalize_path_pure(cd_line, gd)
+                            }
+                        }
+                        if common_dir == "" {
+                            common_dir = infer_common_dir_from_gitdir_path(gd)
+                        }
+                        let origin_url = read_git_origin_from_dirs(common_dir, gd)
+                        return .Some(GitWorktreeInfo {
+                            toplevel: cur.clone(),
+                            git_dir: gd,
+                            common_dir,
+                            origin_url,
+                        })
+                    }
+                }
+                return .None
+            }
+        }
+        if cur == "/" || cur == "." { break }
+        let parent = parent_dir_posix(cur)
+        if parent == cur || parent == "" { break }
+        cur = strip_trailing_slash(parent)
+        depth += 1
+    }
+    .None
+}
+
+pub fn repo_scope_candidates_from_git_info(info: GitWorktreeInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    if info.common_dir != "" {
+        let sc = repo_scope_name_from_common_dir(info.common_dir)
+        if sc != "" { str_vec_push_unique(mut out, sc) }
+    }
+    if info.origin_url != "" {
+        let remote_name = repo_name_from_remote_url(info.origin_url)
+        if remote_name != "" { str_vec_push_unique(mut out, "repo:$remote_name") }
+    }
+    if out.len() == 0 && info.toplevel != "" {
+        let sc = repo_scope_name_from_root(info.toplevel)
+        if sc != "" { str_vec_push_unique(mut out, sc) }
+    }
+    out
+}
+
+pub fn resolve_repo_scope_candidates(repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    if repo_root.trim() == "" { return [] }
+    let clean = strip_trailing_slash(repo_root.trim())
+    if find_git_worktree_info_fs(clean) is .Some(info) {
+        return repo_scope_candidates_from_git_info(info)
+    }
+    let sc = repo_scope_name_from_root(clean)
+    if sc != "" { [sc] } else { [] }
+}
+
+priv fn resolve_repo_scope_candidates_with_git(repo_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    if repo_root.trim() == "" { return out }
+    let clean = strip_trailing_slash(repo_root.trim())
+    if find_git_worktree_info_fs(clean) is .Some(info) {
+        return repo_scope_candidates_from_git_info(info)
+    }
+    if run_git_status(clean, ["rev-parse", "--git-common-dir"], .None) is .Some(cd_out) {
+        if exit_is_zero(cd_out.status) {
+            let raw_cd = cd_out.stdout.trim()
+            if raw_cd != "" {
+                let cd = canonicalize_path_pure(raw_cd, clean)
+                let sc = repo_scope_name_from_common_dir(cd)
+                if sc != "" { str_vec_push_unique(mut out, sc) }
+            }
+        }
+    }
+    if run_git_status(clean, ["remote", "get-url", "origin"], .None) is .Some(or_out) {
+        if exit_is_zero(or_out.status) {
+            let remote_name = repo_name_from_remote_url(or_out.stdout)
+            if remote_name != "" { str_vec_push_unique(mut out, "repo:$remote_name") }
+        }
+    }
+    if out.len() == 0 {
+        let sc = repo_scope_name_from_root(clean)
+        if sc != "" { str_vec_push_unique(mut out, sc) }
+    }
+    out
+}
+
+pub fn select_hook_scope_from_candidates(explicit_scope: Option<str>, compiled: CompiledPolicy, candidates: [str]) -> str {
+    if explicit_scope is .Some(s) {
+        let t = s.trim()
+        if t != "" { return t }
+    }
+    for i in 0..candidates.len() {
+        let candidate = candidates[i]
+        if candidate != "" && compiled_has_scope(compiled, candidate) {
+            return candidate.clone()
+        }
+    }
+    "global"
 }
 
 pub fn select_hook_scope(explicit_scope: Option<str>, compiled: CompiledPolicy, repo_root: str) -> str {
@@ -367,10 +611,23 @@ priv fn cmd_hook_pre_tool_use(args: CliArgs) -> u8 needs { std.sys.Clock, std.sy
     }
 
     // Resolve cwd and repo_root canonically so symlinked workspaces compare cleanly.
+    // Prefer cheap filesystem `.git` / `commondir` / `config` reads before spawning `git`.
     let resolved_cwd = if cwd.trim() != "" { resolve_root_with_fs(cwd) } else { "" }
-    let detected_git_root = if resolved_cwd != "" { resolve_git_repo_root(resolved_cwd) ?? "" } else { "" }
+    let detected_git_root = ""
+    let scope_candidates: Vec<str> = []
+    if resolved_cwd != "" {
+        if find_git_worktree_info_fs(resolved_cwd) is .Some(ginfo) {
+            detected_git_root = ginfo.toplevel.clone()
+            scope_candidates = repo_scope_candidates_from_git_info(ginfo)
+        } else {
+            detected_git_root = resolve_git_repo_root(resolved_cwd) ?? ""
+            if detected_git_root != "" {
+                scope_candidates = resolve_repo_scope_candidates_with_git(detected_git_root)
+            }
+        }
+    }
     let resolved_repo_root = if detected_git_root != "" { resolve_root_with_fs(detected_git_root) } else { resolved_cwd.clone() }
-    let scope = select_hook_scope(explicit_scope, compiled, detected_git_root)
+    let scope = select_hook_scope_from_candidates(explicit_scope, compiled, scope_candidates.view_of())
 
     let (action_name, raw_obj) = map_claude_tool_to_action(tool_name, tool_input, resolved_cwd)
     // Never truncate tool inputs before policy evaluation (avoids >500-byte tail bypasses).

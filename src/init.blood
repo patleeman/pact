@@ -883,7 +883,21 @@ pub fn run_init(opts: InitOptions) -> InitReport needs { std.sys.Fs } {
 
     let loaded_scopes = list_loaded_scopes_safe(opts.config_dir)
     let detected_repo_scope = if opts.repo_dir.trim() != "" {
-        repo_scope_name_from_root(opts.repo_dir)
+        let candidates = resolve_repo_scope_candidates(opts.repo_dir)
+        let picked = ""
+        for ci in 0..candidates.len() {
+            if str_vec_contains(loaded_scopes.view_of(), candidates[ci]) {
+                picked = candidates[ci].clone()
+                break
+            }
+        }
+        if picked != "" {
+            picked
+        } else if candidates.len() > 0 {
+            candidates[0].clone()
+        } else {
+            repo_scope_name_from_root(opts.repo_dir)
+        }
     } else {
         ""
     }
