@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Pact: local trust rules and delegation for AI agents">
+  <defs>
+    <pattern id="grid-light" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#10161F" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Drafting paper base -->
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="6" fill="#F7F8FA" stroke="#CFD4DC" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="318" rx="5.5" fill="url(#grid-light)"/>
+
+  <!-- Subtle left-column backing for crisp reading contrast -->
+  <rect x="1" y="1" width="668" height="318" rx="5.5" fill="#F7F8FA" fill-opacity="0.72"/>
+
+  <!-- Architectural vertical divider -->
+  <line x1="669.5" y1="1" x2="669.5" y2="319" stroke="#CFD4DC" stroke-width="1"/>
+
+  <!-- Corner registration ticks -->
+  <g fill="none" stroke="#AAB2BE" stroke-width="1" stroke-linecap="square">
+    <path d="M 20 28 V 20 H 28"/>
+    <path d="M 1180 28 V 20 H 1172"/>
+    <path d="M 20 292 V 300 H 28"/>
+    <path d="M 1180 292 V 300 H 1172"/>
+    <path d="M 669.5 156 V 164 M 665.5 160 H 673.5"/>
+  </g>
+
+  <!-- Top architectural rule header -->
+  <text x="64" y="54" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5" font-weight="500" letter-spacing="1.4">PACT / LOCAL POLICY ENGINE</text>
+  <text x="636" y="54" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5" font-weight="500" letter-spacing="0.8">v0.1</text>
+  <line x1="64" y1="68" x2="636" y2="68" stroke="#CFD4DC" stroke-width="1"/>
+
+  <!-- Notary seal mark + Wordmark -->
+  <g transform="translate(64, 108)">
+    <rect x="0" y="0" width="64" height="64" rx="7" fill="#FDFDFE" stroke="#255099" stroke-width="3.2"/>
+    <path d="M 17.5 32.8 L 27.2 42.5 L 46.8 22.5" fill="none" stroke="#255099" stroke-width="4.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  </g>
+  <text x="150" y="163" fill="#10161F" font-family="'P052', 'Palatino Linotype', 'Book Antiqua', Palatino, Georgia, 'Liberation Serif', serif" font-size="68" font-weight="700" letter-spacing="-1.6">Pact</text>
+
+  <!-- Concise tagline -->
+  <text x="64" y="216" fill="#424B58" font-family="'Lato', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, 'Liberation Sans', sans-serif" font-size="20" font-weight="400" letter-spacing="-0.15">Portable local trust rules and delegation for AI agents</text>
+
+  <!-- Bottom spec hairline -->
+  <line x1="64" y1="256" x2="636" y2="256" stroke="#CFD4DC" stroke-width="1"/>
+  <text x="64" y="280" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="0.25">outside the model  ·  tree-sha proof  ·  cooperative local mode  ·  MIT</text>
+
+  <!-- Right panel: Architectural decision lattice schematic -->
+  <text x="708" y="54" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5" font-weight="500" letter-spacing="1.4">PRECEDENCE LATTICE</text>
+  <text x="1136" y="54" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5" font-weight="500">STRICT</text>
+  <line x1="708" y1="68" x2="1136" y2="68" stroke="#CFD4DC" stroke-width="1"/>
+
+  <!-- Vertical spine linking gate rungs -->
+  <line x1="726" y1="106" x2="726" y2="238" stroke="#AAB2BE" stroke-width="1"/>
+
+  <!-- Row 1: forbid -->
+  <rect x="748" y="88" width="388" height="36" rx="4" fill="#FDFDFE" stroke="#CFD4DC" stroke-width="1"/>
+  <circle cx="726" cy="106" r="4.5" fill="#A12622"/>
+  <line x1="730.5" y1="106" x2="748" y2="106" stroke="#AAB2BE" stroke-width="1"/>
+  <text x="766" y="111" fill="#A12622" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="13" font-weight="700">forbid</text>
+  <text x="854" y="110.5" fill="#424B58" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="12.5">secrets, force-push</text>
+  <text x="1122" y="110.5" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11">01</text>
+
+  <!-- Row 2: require -->
+  <rect x="748" y="132" width="388" height="36" rx="4" fill="#FDFDFE" stroke="#CFD4DC" stroke-width="1"/>
+  <circle cx="726" cy="150" r="4.5" fill="#8C5A00"/>
+  <line x1="730.5" y1="150" x2="748" y2="150" stroke="#AAB2BE" stroke-width="1"/>
+  <text x="766" y="155" fill="#8C5A00" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="13" font-weight="700">require</text>
+  <text x="854" y="154.5" fill="#424B58" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="12.5">tests == HEAD^{tree}</text>
+  <text x="1122" y="154.5" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11">02</text>
+
+  <!-- Row 3: ask -->
+  <rect x="748" y="176" width="388" height="36" rx="4" fill="#FDFDFE" stroke="#CFD4DC" stroke-width="1"/>
+  <circle cx="726" cy="194" r="4.5" fill="#255099"/>
+  <line x1="730.5" y1="194" x2="748" y2="194" stroke="#AAB2BE" stroke-width="1"/>
+  <text x="766" y="199" fill="#255099" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="13" font-weight="700">ask</text>
+  <text x="854" y="198.5" fill="#424B58" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="12.5">sticky · irreversible</text>
+  <text x="1122" y="198.5" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11">03</text>
+
+  <!-- Row 4: allow -->
+  <rect x="748" y="220" width="388" height="36" rx="4" fill="#FDFDFE" stroke="#CFD4DC" stroke-width="1"/>
+  <circle cx="726" cy="238" r="4.5" fill="#17684A"/>
+  <line x1="730.5" y1="238" x2="748" y2="238" stroke="#AAB2BE" stroke-width="1"/>
+  <text x="766" y="243" fill="#17684A" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="13" font-weight="700">allow</text>
+  <text x="854" y="242.5" fill="#424B58" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="12.5">notify + receipt</text>
+  <text x="1122" y="242.5" text-anchor="end" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11">04</text>
+
+  <!-- Footer bar right -->
+  <text x="708" y="280" fill="#5B6472" font-family="'Noto Sans Mono', ui-monospace, SFMono-Regular, Menlo, 'Liberation Mono', monospace" font-size="11.5">14 domains · undo ratchet · deterministic explain</text>
+</svg>

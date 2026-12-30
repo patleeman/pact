@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 
-# Install blood-pact binary and optionally install SKILL.md for local agents.
-# Usage: ./install.sh [--bin-dir <dir>] [--install-skill] [--skill-dir <dir>] [--dry-run] [--help]
+# Install blood-pact binary, optional pact symlink, and optional SKILL.md for local agents.
+# Usage: ./install.sh [--bin-dir <dir>] [--no-pact-alias] [--install-skill] [--skill-dir <dir>] [--dry-run] [--help]
 
 BIN_DIR="${BLOOD_PACT_BIN_DIR:-${HOME}/.local/bin}"
 SKILL_DIR="${BLOOD_PACT_SKILL_DIR:-${HOME}/.agents/skills/blood-pact}"
 INSTALL_SKILL=0
+INSTALL_PACT_ALIAS=1
 DRY_RUN=0
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -20,6 +21,7 @@ compiler) and optionally copy SKILL.md into a local agent skills directory.
 
 Options:
   --bin-dir <dir>     Install directory for blood-pact (default: ~/.local/bin)
+  --no-pact-alias     Do not create a pact -> blood-pact symlink in --bin-dir
   --install-skill     Install SKILL.md and linked docs (llms.txt, docs/agent-reference.md) into ~/.agents/skills/blood-pact/
   --skill-dir <dir>   Target directory for the skill bundle (implies --install-skill)
   --dry-run           Print planned actions without writing any files
@@ -49,6 +51,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --bin-dir=*)
       BIN_DIR="${1#*=}"
+      shift
+      ;;
+    --no-pact-alias)
+      INSTALL_PACT_ALIAS=0
       shift
       ;;
     --install-skill)
@@ -86,6 +92,8 @@ if [ "$INSTALL_SKILL" -eq 1 ]; then
 fi
 
 DEST_BIN="${BIN_DIR%/}/blood-pact"
+DEST_ALIAS="${BIN_DIR%/}/pact"
+ALIAS_INSTALLED=0
 HAS_SOURCE=0
 if [ -f "${SCRIPT_DIR}/package.blood" ] && [ -f "${SCRIPT_DIR}/src/main.blood" ]; then
   HAS_SOURCE=1
@@ -109,6 +117,20 @@ if [ "$HAS_SOURCE" -eq 1 ]; then
       printf '[dry-run] build %s/src/main.blood -> <temp>/blood-pact using blood --db <temp>/db build\n' "$SCRIPT_DIR"
       printf '[dry-run] mkdir -p %s\n' "$BIN_DIR"
       printf '[dry-run] install -m 0755 <temp>/blood-pact %s\n' "$DEST_BIN"
+      if [ "$INSTALL_PACT_ALIAS" -eq 1 ]; then
+        if [ ! -e "$DEST_ALIAS" ] && [ ! -L "$DEST_ALIAS" ]; then
+          printf '[dry-run] ln -s blood-pact %s\n' "$DEST_ALIAS"
+        elif [ -L "$DEST_ALIAS" ]; then
+          ALIAS_TARGET="$(readlink "$DEST_ALIAS" || true)"
+          if [ "$ALIAS_TARGET" = "blood-pact" ] || [ "$ALIAS_TARGET" = "$DEST_BIN" ]; then
+            printf '[dry-run] ln -sf blood-pact %s\n' "$DEST_ALIAS"
+          else
+            printf '[dry-run] note: %s already links to %s; leaving it untouched\n' "$DEST_ALIAS" "$ALIAS_TARGET"
+          fi
+        else
+          printf '[dry-run] note: %s already exists and is not a symlink to blood-pact; leaving it untouched\n' "$DEST_ALIAS"
+        fi
+      fi
     else
       WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/blood-pact-install.XXXXXX")"
       trap 'rm -rf "$WORK_TMP"' EXIT HUP INT TERM
@@ -122,6 +144,24 @@ if [ "$HAS_SOURCE" -eq 1 ]; then
       mkdir -p "$BIN_DIR"
       install -m 0755 "$TMP_BIN" "$DEST_BIN"
       printf 'installed: %s\n' "$DEST_BIN"
+      if [ "$INSTALL_PACT_ALIAS" -eq 1 ]; then
+        if [ ! -e "$DEST_ALIAS" ] && [ ! -L "$DEST_ALIAS" ]; then
+          ln -s blood-pact "$DEST_ALIAS"
+          ALIAS_INSTALLED=1
+          printf 'linked: %s -> blood-pact\n' "$DEST_ALIAS"
+        elif [ -L "$DEST_ALIAS" ]; then
+          ALIAS_TARGET="$(readlink "$DEST_ALIAS" || true)"
+          if [ "$ALIAS_TARGET" = "blood-pact" ] || [ "$ALIAS_TARGET" = "$DEST_BIN" ]; then
+            ln -sf blood-pact "$DEST_ALIAS"
+            ALIAS_INSTALLED=1
+            printf 'linked: %s -> blood-pact\n' "$DEST_ALIAS"
+          else
+            printf 'note: %s already links to %s; leaving it untouched\n' "$DEST_ALIAS" "$ALIAS_TARGET"
+          fi
+        else
+          printf 'note: %s already exists and is not a symlink to blood-pact; leaving it untouched\n' "$DEST_ALIAS"
+        fi
+      fi
     fi
   else
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -191,6 +231,10 @@ case ":${PATH:-}:" in
 esac
 
 if [ "$DRY_RUN" -eq 0 ]; then
+  NEXT_CMD="blood-pact"
+  if [ "$ALIAS_INSTALLED" -eq 1 ]; then
+    NEXT_CMD="pact"
+  fi
   printf '\nNext step: hand SKILL.md to your coding or personal agent, or run:\n'
-  printf '  blood-pact init --dry-run\n'
+  printf '  %s init --dry-run\n' "$NEXT_CMD"
 fi

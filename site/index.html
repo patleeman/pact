@@ -3,10 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pact — Local house rules for AI agents</title>
-  <meta name="description" content="Set house rules once. Every AI you use checks them. Pact enforces local rules outside the model with hard stops for irreversible actions and tests bound to exact Git tree SHAs.">
+  <title>Pact: local trust rules for AI agents</title>
+  <meta name="description" content="Portable local trust rules and delegation for AI agents. Hard stops never graduate; tests bind to the exact Git tree SHA.">
   <link rel="canonical" href="https://patleeman.github.io/pact/">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='3' y='3' width='18' height='18' rx='2.5' stroke='%23255099' stroke-width='2.2'/%3E%3Cpath d='M8 12.2l2.7 2.7L16.2 9.4' stroke='%23255099' stroke-width='2.2' stroke-linecap='square'/%3E%3C/svg%3E">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://patleeman.github.io/pact/">
+  <meta property="og:title" content="Pact: local trust rules for AI agents">
+  <meta property="og:description" content="Portable local trust rules and delegation for AI agents. Hard stops never graduate; tests bind to the exact Git tree SHA.">
+  <meta property="og:image" content="https://patleeman.github.io/pact/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Pact: portable local trust rules and delegation for AI agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pact: local trust rules for AI agents">
+  <meta name="twitter:description" content="Portable local trust rules and delegation for AI agents. Hard stops never graduate; tests bind to the exact Git tree SHA.">
+  <meta name="twitter:image" content="https://patleeman.github.io/pact/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -72,7 +84,8 @@
 
           <div class="handoff-body" id="panel-prompt" role="tabpanel" aria-labelledby="tab-prompt">
             <p class="handoff-note">Paste this into Claude Code, Codex, or your personal assistant. It previews config changes before touching anything.</p>
-            <pre class="handoff-pre" id="copy-prompt-text">Read https://patleeman.github.io/pact/SKILL.md (or https://patleeman.github.io/pact/llms.txt first if you want the routing index). Help me set up Pact locally: verify blood-pact, run `blood-pact init --dry-run`, ask me 3-5 plain-English questions about my boundaries, and show `blood-pact explain` before activating any rules.</pre>
+            <pre class="handoff-pre" id="copy-prompt-text">Read https://patleeman.github.io/pact/SKILL.md and set up Pact locally.
+Preview changes with `pact init --dry-run` and show `pact explain` before activating any rules.</pre>
             <div class="handoff-actions">
               <button
                 type="button"
@@ -137,8 +150,8 @@ blood-pact explain ~/.config/pact</pre>
     <section class="section" id="tracks">
       <div class="container">
         <div class="section-header">
-          <h2 class="section-title">Two ways people use Pact</h2>
-          <p class="section-lead">Same local rulebook underneath, pitched straight at what you actually need to protect — whether that is a production repo or your inbox.</p>
+          <h2 class="section-title">Code and everyday work</h2>
+          <p class="section-lead">One local rulebook underneath, whether you are protecting a production repo or your inbox.</p>
         </div>
 
         <div class="tracks-grid">
@@ -535,7 +548,7 @@ blood-pact explain ~/.config/pact</pre>
             <h3>For humans</h3>
             <ul class="doc-list">
               <li>
-                <a href="docs/why-blood-pact.md">
+                <a href="docs/why-pact.md">
                   <span class="doc-name">Why Pact</span>
                   <span class="doc-desc">Portable house rules vs <code>CLAUDE.md</code>, sandboxes, and approval dialogs</span>
                 </a>

@@ -14,7 +14,7 @@
 ## Human guides (plain English, low technical density)
 
 - Overview & 2-minute agent handoff: [README.md](https://github.com/patleeman/pact/blob/main/README.md)
-- Why Pact vs `CLAUDE.md`, sandboxes & approval dialogs: [docs/why-blood-pact.md](docs/why-blood-pact.md)
+- Why Pact vs `CLAUDE.md`, sandboxes & approval dialogs: [docs/why-pact.md](docs/why-pact.md)
 - Human quickstart & postures: [docs/quickstart.md](docs/quickstart.md)
 - Five-minute delegation ladder for first-time delegators (four stages, proof gates, recovering from misses): [docs/how-to-delegate.md](docs/how-to-delegate.md)
 - Concepts behind rules, sets, records, scopes & packs: [docs/language-and-packs.md](docs/language-and-packs.md)

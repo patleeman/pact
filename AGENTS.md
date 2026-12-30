@@ -7,7 +7,7 @@ Repository contract for coding agents contributing to `blood-pact` (standalone n
 - `src/` — Blood source: engine (`value`, `ast`, `lexer`, `parser`, `parser_expr`, `matchers`, `normalizers` + per-domain normalizers, `compiler`, `evaluator`, `evaluator_expr`, `linter`, `linter_checks`, `checks`, `explain`, `context`, `replay`, `trust`, `store`, `secret_scan`, `conformance`, `init`, `init_templates`, `watch`, `lattice_verify`, `main`), CLI (`cli_common`, `cli_runtime`, `cli_evidence`, `cli_help`, `cli_hook`, `cli_policy`), and `*_tests.blood`.
 - `packs/` — 27 tested starter packs (`base/`, `delegation/`, `domains/`, `roles/`, `everyday/`) + 1 overlay template (`overlays/local.example.policy`), indexed in `packs/catalog.yaml`.
 - `conformance/v1/` — canonical Pact v1 conformance suite (`fixtures.json`, 12 scenarios).
-- `docs/` — human guides (`why-blood-pact.md`, `quickstart.md`, `language-and-packs.md`, `trust-and-unbolting.md`, `formal-verification.md`) + dense agent spec (`agent-reference.md`).
+- `docs/` — human guides (`why-pact.md`, `quickstart.md`, `language-and-packs.md`, `trust-and-unbolting.md`, `formal-verification.md`) + dense agent spec (`agent-reference.md`).
 - `SKILL.md` — website-linked agent onboarding & authoring runbook.
 - `llms.txt` — tight agent routing index.
 - `install.sh` — portable POSIX installer (`--dry-run`, `--bin-dir`, `--install-skill`, `--skill-dir`, `--help`).
